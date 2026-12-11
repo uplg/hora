@@ -60,6 +60,9 @@ skip = [
     # lettre's email-encoding moved to base64 0.23; hyper-util, lettre itself
     # and x509-parser still pull 0.22.
     { crate = "base64" },
+    # Windows only: hickory-resolver's ipconfig moved to the windows-* 0.101
+    # line, while tokio, mio and the rest still link windows-link 0.2.
+    { crate = "windows-link" },
 ]
 skip-tree = [
     # ratatui 0.30 (`hora top`) rides strum 0.28 and darling 0.24 (via

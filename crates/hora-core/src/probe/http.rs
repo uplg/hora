@@ -392,8 +392,10 @@ pub(super) fn with_headers(
     mut request: RequestBuilder,
     headers: &HashMap<String, Secret>,
 ) -> RequestBuilder {
+    // As bytes: a value of UTF-8 goes out as it is (http 1.6 refuses any
+    // non-ASCII character in a `&str` value), control characters do not.
     for (name, value) in headers {
-        request = request.header(name, value.as_ref());
+        request = request.header(name, value.as_ref().as_bytes());
     }
     request
 }

@@ -29,7 +29,7 @@ impl NtfyNotifier {
     /// detail as the body.
     fn message(event: Event<'_>) -> Push {
         let message = Message::render(event).fit(HEAD_MAX, BODY_MAX, Unit::Bytes);
-        let (title, body) = match HeaderValue::from_str(&message.headline()) {
+        let (title, body) = match HeaderValue::from_bytes(message.headline().as_bytes()) {
             Ok(title) => (title, message.titled().1),
             // A header cannot carry a control character (a monitor name with
             // a newline or an escape in it): the title goes back to a fixed

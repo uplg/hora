@@ -118,12 +118,32 @@ fn parses_custom_headers() {
             name = "X"
             target = "https://crates.io"
             interval_secs = 60
-            headers = { Accept = "text/html", "X-Token" = "abc" }
+            headers = { Accept = "text/html", "X-Token" = "abc", "X-Site" = "Café" }
         "#,
     );
     let headers = &http_spec(&config.monitors[0]).headers;
     assert_eq!(headers.get("Accept").map(AsRef::as_ref), Some("text/html"));
     assert_eq!(headers.get("X-Token").map(AsRef::as_ref), Some("abc"));
+    // UTF-8 in a value loads (http 1.6 would refuse it as a `&str`)...
+    assert_eq!(headers.get("X-Site").map(AsRef::as_ref), Some("Café"));
+    // ...a line break does not.
+    let error = load(
+        r#"
+            [page]
+            [server]
+            [[monitors]]
+            id = "x"
+            name = "X"
+            target = "https://crates.io"
+            interval_secs = 60
+            headers = { "X-Token" = "abc\r\nX-Injected: 1" }
+        "#,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("invalid value for header"),
+        "{error:#}"
+    );
 }
 
 #[test]
@@ -1439,28 +1459,27 @@ fn cron_keeps_the_3x_shorthand_steps() {
     assert_eq!(next.0, 300);
 }
 
-/// Found by the `schedule` fuzz target: croner takes a field that lists
-/// nothing (a stray comma), and looking for the next run of such a schedule
-/// walks every day up to the year 5000 - eleven seconds of a scheduler
-/// thread, on each tick of the push monitor that carries it.
+/// Found by the `schedule` fuzz target: a field that lists nothing (a stray
+/// comma) made a schedule whose next run was searched for up to the year
+/// 5000 - eleven seconds of a scheduler thread, on each tick of the push
+/// monitor that carries it. croner 5.0.2 refuses it, beside a value too.
 #[test]
-fn cron_refuses_a_time_field_that_lists_nothing() {
-    for pattern in [", * * * *", ", * ? * *", "* , * * *", ", * * * * *"] {
-        let refusal = super::parse_cron(pattern)
-            .map(|_| ())
-            .map_err(|err| err.to_string());
-        assert!(
-            refusal
-                .as_ref()
-                .is_err_and(|err| err.contains("lists no value")),
-            "{pattern}: {refusal:?}"
-        );
-    }
-    // A stray comma beside a value is the value alone, as croner reads it.
-    let from = crate::clock::CronTime(0);
+fn cron_refuses_a_field_that_lists_nothing() {
     for pattern in [
+        ", * * * *",
+        ", * ? * *",
+        "* , * * *",
+        ", * * * * *",
         ",5 * * * *",
         "5, * * * *",
+        "1,,2 * * * *",
+        "0 0 , * *",
+        "0 0 * * ,",
+    ] {
+        assert!(super::parse_cron(pattern).is_err(), "{pattern}");
+    }
+    let from = crate::clock::CronTime(0);
+    for pattern in [
         "0 3 * * *",
         "30 0 3 * * *",
         "0 0 L * *",
@@ -1487,7 +1506,7 @@ fn cron_refuses_a_time_field_that_lists_nothing() {
     .unwrap_err();
     let err = format!("{err:#}");
     assert!(
-        err.contains("monitor backup: invalid schedule") && err.contains("minutes"),
+        err.contains("monitor backup: invalid schedule") && err.contains("Empty field"),
         "{err}"
     );
 }
