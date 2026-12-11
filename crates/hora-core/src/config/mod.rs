@@ -786,34 +786,19 @@ fn apply_env_overrides(config: &mut Config) {
 /// shorthand steps (`5/5`, `/10`) that 3.x accepted; `sloppy_ranges` keeps
 /// configs written for earlier releases loading.
 ///
-/// croner also takes a field that lists nothing (`, 3 * * *`, a stray comma).
-/// Such a schedule never runs, and finding that out is not free: with no
-/// second, minute or hour to run at, the search for the next run walks every
-/// day up to the year 5000 - seconds of a scheduler thread, on each tick.
-/// It is refused here like any other typo.
+/// A field or list entry that lists nothing (`, 3 * * *`, `5, * * * *`, a
+/// stray comma) is refused by croner itself since 5.0.2. Before, such a
+/// schedule never ran, and the search for its next run walked every day up
+/// to the year 5000 - seconds of a scheduler thread, on each tick.
 ///
 /// # Errors
 ///
-/// Returns croner's parse error for an invalid pattern, or one of the same
-/// kind for a time field without a value.
+/// Returns croner's parse error for an invalid pattern.
 pub fn parse_cron(schedule: &str) -> Result<croner::Cron, croner::errors::CronError> {
-    let cron = croner::parser::CronParser::builder()
+    croner::parser::CronParser::builder()
         .sloppy_ranges(true)
         .build()
-        .parse(schedule)?;
-    let pattern = &cron.pattern;
-    for (field, component) in [
-        ("seconds", &pattern.seconds),
-        ("minutes", &pattern.minutes),
-        ("hours", &pattern.hours),
-    ] {
-        if component.values().is_empty() {
-            return Err(croner::errors::CronError::InvalidPattern(format!(
-                "the {field} field lists no value, the schedule would never run"
-            )));
-        }
-    }
-    Ok(cron)
+        .parse(schedule)
 }
 
 /// The loader with a made-up environment, for the fuzz targets in `fuzz/`

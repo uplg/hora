@@ -377,7 +377,7 @@ fn validate_monitor_io(monitor: &RawMonitor) -> anyhow::Result<()> {
             monitor.id
         );
         anyhow::ensure!(
-            reqwest::header::HeaderValue::from_str(value.as_ref()).is_ok(),
+            reqwest::header::HeaderValue::from_bytes(value.as_ref().as_bytes()).is_ok(),
             "monitor {}: invalid value for header {name:?}",
             monitor.id
         );

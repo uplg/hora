@@ -243,10 +243,13 @@ mod tests {
                 reply.add_answer(Record::from_rdata(
                     name,
                     60,
-                    RData::TXT(TXT::new(vec![
-                        "v=spf1 include:example.com ~all".to_owned();
-                        30
-                    ])),
+                    RData::TXT(
+                        TXT::try_new(std::iter::repeat_n(
+                            b"v=spf1 include:example.com ~all".to_vec(),
+                            30,
+                        ))
+                        .unwrap(),
+                    ),
                 ));
             }
             reply.to_vec().unwrap()

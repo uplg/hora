@@ -782,6 +782,21 @@ fn json_query_assertion() {
 }
 
 #[test]
+fn json_assertion_survives_nested_raw_values() {
+    // RUSTSEC-2026-0650: a body nesting serde_json's private RawValue key
+    // went past the depth limit and overflowed the stack, which aborts the
+    // daemon. A monitored server chooses the body: it must only fail.
+    let mut nested = "1".to_owned();
+    for _ in 0..400 {
+        let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+            .replace('\\', "\\u005c")
+            .replace('"', "\\u0022");
+        nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+    }
+    assert!(json("$.x", None, &nested).is_some());
+}
+
+#[test]
 fn jq_assertion() {
     use JqOperator::{Eq, Ge, Gt, Le, Lt, Ne};
     // Arithmetic, counts and a number inside a string: what a JSONPath can't judge.
@@ -856,6 +871,21 @@ async fn applies_every_configured_header() {
     assert_eq!(
         built.headers().get("x-token").unwrap().to_str().unwrap(),
         "abc"
+    );
+}
+
+#[tokio::test]
+async fn a_header_value_of_utf8_goes_out_as_it_is() {
+    // http 1.6 refuses non-ASCII in a `&str` header value; such a value
+    // loaded and went out before, and still does, byte for byte.
+    let mut headers = HashMap::new();
+    headers.insert("X-Site".to_owned(), Secret("Café ☕".to_owned()));
+    let built = with_headers(Client::new().get("https://example.com"), &headers)
+        .build()
+        .expect("request builds");
+    assert_eq!(
+        built.headers().get("x-site").unwrap().as_bytes(),
+        "Café ☕".as_bytes()
     );
 }
 

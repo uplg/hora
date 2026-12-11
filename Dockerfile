@@ -24,7 +24,7 @@ RUN --mount=type=cache,id=hora-cargo-registry,target=/usr/local/cargo/registry,s
     && cp "target/${CARGO_BUILD_TARGET}/release/hora" /hora
 
 # --- Runtime stage: Alpine + CA certs (a few MB) --------------------------
-FROM alpine:3.24 AS runtime
+FROM alpine:3.25 AS runtime
 
 # A non-root user owns /data (a fresh named volume inherits this ownership).
 RUN apk add --no-cache ca-certificates \
