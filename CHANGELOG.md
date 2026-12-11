@@ -7,6 +7,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-11
+
+A security release for eight advisories. One lets a monitored server stop
+Hora; the seven others are in code paths Hora does not take. Every
+dependency is also at its latest, and two of them changed what they accept:
+a cron schedule with a stray comma is now refused. No migration.
+
+### Security
+
+- **serde_json 1.0.157.** Fixes RUSTSEC-2026-0650: a JSON document nesting
+  serde_json's private `RawValue` key went past the parser's depth limit
+  and overflowed the stack, which aborts the process. Hora parses into a
+  JSON value what a monitored server answers to an HTTP monitor with a
+  `json` assertion, what an MQTT monitor with one receives, and the RDAP
+  replies of domain checks, so a monitored server (or whoever publishes on
+  the topic) could stop Hora with one response. Also fixes
+  RUSTSEC-2026-0649 (a `RawValue` read from a map skipped validation) and
+  RUSTSEC-2026-0659 (an error message that was not UTF-8 for a
+  `bool`-keyed map), which Hora does not reach: it reads no `RawValue` from
+  a map and has no such map.
+- **lettre 0.11.26.** Fixes five advisories in the SMTP client of the
+  e-mail channel, none of which Hora was exposed to: RUSTSEC-2026-0669
+  (SMTP command injection through `VRFY`, `EXPN`, `HELP`, `hello_name` or
+  custom `MAIL FROM`/`RCPT TO` parameters, which Hora never sets),
+  RUSTSEC-2026-0668 (header injection through custom header names, which
+  Hora does not use), RUSTSEC-2026-0665 (path traversal in the file
+  transport, unused), RUSTSEC-2026-0667 (predictable MIME boundaries, on
+  `wasm32` only) and RUSTSEC-2026-0666 (line endings converted in quadratic
+  time: an alert body is capped at 60 000 characters, some 50 ms of work
+  at worst).
+
+### Changed
+
+- **A cron schedule with a stray comma is refused** (croner 5.0.2), beside
+  a value too: `5, * * * *` used to run as `5 * * * *` and is now an
+  invalid `schedule` or `cron`, as `, 3 * * *` already was. The empty
+  day-of-month, month or day-of-week fields that parsed but never ran
+  (`0 0 , * *`) are refused as well. `hora check` names the entry; the
+  daemon leaves it out and `hora-config` reports it.
+- **Dependencies at their latest**, among them http 1.6, hickory 0.26.4,
+  jiff 1.1, rustls 0.23.48 and Astro 7.5 for the documentation; the
+  container image is now built on Alpine 3.25.
+
+### Fixed
+
+- **UTF-8 in a header, kept.** http 1.6 refuses any non-ASCII character in
+  a header value given as text. An ntfy title holding a monitor name such
+  as "Café" would have fallen back to "Hora Alert", and a monitor
+  `headers` value with an accent would have been refused at load: both
+  are handed to http as bytes, so they go out as before. A line break or
+  a control character is still refused.
+
 ## [0.13.0] - 2026-11-24
 
 MQTT monitors, jq assertions, "still down" reminders, recurring maintenance
@@ -2143,7 +2195,8 @@ Initial release.
   amd64/arm64), with GitHub Actions for CI (fmt, clippy, tests, cargo-deny) and
   publishing to GHCR.
 
-[Unreleased]: https://github.com/uplg/hora/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/uplg/hora/compare/v0.13.1...HEAD
+[0.13.1]: https://github.com/uplg/hora/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/uplg/hora/compare/v0.12.3...v0.13.0
 [0.12.3]: https://github.com/uplg/hora/compare/v0.12.2...v0.12.3
 [0.12.2]: https://github.com/uplg/hora/compare/v0.12.1...v0.12.2

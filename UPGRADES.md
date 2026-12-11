@@ -4,6 +4,14 @@ Version-specific notes when moving between Hora releases. The general
 procedure (pull the new image, recreate the container, history lives on the
 `hora-data` volume) is in the [upgrading guide](https://uplg.github.io/hora/upgrading/).
 
+## 0.13.0 → 0.13.1
+
+No migration and no new config key. One thing is refused that loaded
+before: a cron `schedule` (push monitors, `[digest]`) or maintenance `cron`
+with a stray comma, such as `5, * * * *`, which ran as `5 * * * *`. Run
+`hora check` before pulling the new image; a schedule it names needs the
+comma removed. Then pull the new image and recreate the container.
+
 ## 0.12.3 → 0.13.0
 
 No migration. Every new config key is optional, and a config that loads on
