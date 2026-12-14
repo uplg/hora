@@ -17,7 +17,7 @@ use crate::layout::{Chrome, join_and, minutes, ms, pct};
 use crate::page::{Document, glyph, raw, state};
 use crate::render::{Chart, meter, owls, sparkline};
 use crate::summary::{BudgetState, CertState, MonitorView};
-use maud::{Markup, html};
+use maud::{Html, html};
 
 pub(crate) struct MonitorTemplate {
     pub(crate) chrome: Chrome,
@@ -26,7 +26,7 @@ pub(crate) struct MonitorTemplate {
 
 impl MonitorTemplate {
     /// The name, the state, what is checked, and the figures that sum it up.
-    fn heading(&self) -> Markup {
+    fn heading(&self) -> Html {
         let (page, q) = (&self.page, raw(self.chrome.q()));
         html! {
             nav.crumbs aria-label="Breadcrumb" {
@@ -67,7 +67,7 @@ impl MonitorTemplate {
 
     /// The last 24 hours of answer times, with what the drawing shows said
     /// in words.
-    fn response_time(&self) -> Markup {
+    fn response_time(&self) -> Html {
         let (page, chart) = (&self.page, &self.page.chart);
         let mut label = format!("Response time of {} over the last 24 hours", page.m.name);
         if !chart.summary.is_empty() {
@@ -104,7 +104,7 @@ impl MonitorTemplate {
     }
 
     /// The daily bar: a link per day, and each day in words.
-    fn days(&self) -> Markup {
+    fn days(&self) -> Html {
         let (page, q) = (&self.page, raw(self.chrome.q()));
         let count = page.days.len();
         let notable = page.notable_days();
@@ -158,7 +158,7 @@ impl MonitorTemplate {
     }
 
     /// Where it is checked from, and its incidents.
-    fn places_and_incidents(&self) -> Markup {
+    fn places_and_incidents(&self) -> Html {
         let (page, q) = (&self.page, raw(self.chrome.q()));
         let all_history = html! { a.aside href={ "/history" (q) } { "All history" } };
         html! {
@@ -276,7 +276,7 @@ pub(crate) struct MonitorPage {
     pub(crate) day30: String,
     pub(crate) heatmap: Option<String>,
     pub(crate) places: Vec<PlaceRow>,
-    pub(crate) places_owls: Markup,
+    pub(crate) places_owls: Html,
     pub(crate) places_state: &'static str,
     pub(crate) places_word: String,
     pub(crate) incidents: Vec<IncidentLine>,
@@ -298,7 +298,7 @@ pub(crate) struct Tile {
     pub(crate) value: String,
     pub(crate) unit: String,
     pub(crate) note: String,
-    pub(crate) meter: Markup,
+    pub(crate) meter: Html,
 }
 
 /// One day of the bar: a link to its own detail (`#day-2026-09-18`).
@@ -327,7 +327,7 @@ pub(crate) struct PlaceRow {
     pub(crate) state: &'static str,
     pub(crate) word: &'static str,
     pub(crate) latency: String,
-    pub(crate) meter: Markup,
+    pub(crate) meter: Html,
 }
 
 /// One past incident of this monitor.
@@ -523,7 +523,7 @@ fn tiles(m: &MonitorView, monitor: &Monitor, incidents: &[Incident]) -> Vec<Tile
             value: pct(permille),
             unit: String::new(),
             note: outage_note(m, incidents),
-            meter: Markup::default(),
+            meter: Html::default(),
         });
     }
     if let Some(p50) = m.p50_ms {
@@ -535,7 +535,7 @@ fn tiles(m: &MonitorView, monitor: &Monitor, incidents: &[Incident]) -> Vec<Tile
             note: m
                 .p95_ms
                 .map_or_default(|p95| format!("Slowest 1 in 20: {}", ms(p95))),
-            meter: Markup::default(),
+            meter: Html::default(),
         });
     }
     if let (Some(left), Some(total)) = (m.budget_minutes_left, m.budget_minutes_total) {
@@ -567,7 +567,7 @@ fn tiles(m: &MonitorView, monitor: &Monitor, incidents: &[Incident]) -> Vec<Tile
                 CertState::Warn => "Renew it soon".to_owned(),
                 CertState::Ok | CertState::None => "Valid".to_owned(),
             },
-            meter: Markup::default(),
+            meter: Html::default(),
         });
     }
     tiles
@@ -725,11 +725,11 @@ fn days(m: &MonitorView, incidents: &[Incident]) -> Vec<Day> {
 
 /// Where it is checked from: this node, then each peer watching the same
 /// target, with each one's typical answer time.
-fn places(m: &MonitorView) -> (Vec<PlaceRow>, Markup, &'static str, String) {
+fn places(m: &MonitorView) -> (Vec<PlaceRow>, Html, &'static str, String) {
     if m.vantages.is_empty() {
         return (
             Vec::new(),
-            Markup::default(),
+            Html::default(),
             DisplayState::None.class(),
             String::new(),
         );
@@ -747,7 +747,7 @@ fn places(m: &MonitorView) -> (Vec<PlaceRow>, Markup, &'static str, String) {
         state: here.class(),
         word: here.word(),
         latency: m.p50_ms.or(m.last_latency_ms).map_or_default(ms),
-        meter: Markup::default(),
+        meter: Html::default(),
     }];
     for vantage in &m.vantages {
         let state = DisplayState::from(vantage.status);
@@ -757,7 +757,7 @@ fn places(m: &MonitorView) -> (Vec<PlaceRow>, Markup, &'static str, String) {
             state: state.class(),
             word: state.word(),
             latency: vantage.p50_ms.map_or_default(ms),
-            meter: Markup::default(),
+            meter: Html::default(),
         });
     }
     let slowest = m

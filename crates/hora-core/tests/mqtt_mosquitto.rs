@@ -58,7 +58,7 @@ async fn mqtt_mosquitto_retained_periodic_restart_reload_and_one_connection() {
                 count.store(value, Ordering::Relaxed);
             }
         })
-        .options(|o| o.keep_alive(Duration::from_secs(5)))
+        .options(|o| o.keep_alive(5))
         .connect()
         .await
         .unwrap();
@@ -208,5 +208,5 @@ async fn mqtt_mosquitto_retained_periodic_restart_reload_and_one_connection() {
         .await
         .unwrap()
         .unwrap();
-    publisher.shutdown().await.unwrap();
+    publisher.shutdown().await;
 }

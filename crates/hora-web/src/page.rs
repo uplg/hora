@@ -7,7 +7,7 @@
 //! HTML - or as a marker to be filled per request when the page is cached
 //! (see `layout::Spliced`) - and is written as it is with [`raw`].
 
-use maud::{DOCTYPE, Markup, PreEscaped, html};
+use maud::{DOCTYPE, Html, html};
 
 use crate::layout::Chrome;
 
@@ -17,19 +17,19 @@ const SPRITE: &str = include_str!("../assets/sprite.html");
 
 /// HTML that is already HTML: one of [`Chrome`]'s per-request fragments, or
 /// a drawing built by `render`. Never a string that came from outside.
-pub(crate) fn raw(html: impl AsRef<str>) -> PreEscaped<String> {
-    PreEscaped(html.as_ref().to_owned())
+pub(crate) fn raw(html: impl AsRef<str>) -> Html {
+    Html::from_already_escaped(html.as_ref().to_owned())
 }
 
 /// A state's shape: `up`, `degraded`, `down`, `maint`, `none`.
-pub(crate) fn glyph(state: &str) -> Markup {
+pub(crate) fn glyph(state: &str) -> Html {
     html! {
         svg class={ "g " (state) } aria-hidden="true" { use href={ "#g-" (state) } {} }
     }
 }
 
 /// A state's shape and its word.
-pub(crate) fn state(state: &str, text: &str) -> Markup {
+pub(crate) fn state(state: &str, text: &str) -> Html {
     html! {
         (glyph(state))
         span class={ "word " (state) } { (text) }
@@ -37,7 +37,7 @@ pub(crate) fn state(state: &str, text: &str) -> Markup {
 }
 
 /// An icon of the sprite, at text size.
-pub(crate) fn icon(name: &str) -> Markup {
+pub(crate) fn icon(name: &str) -> Html {
     html! {
         svg aria-hidden="true" width="16" height="16" { use href={ "#i-" (name) } {} }
     }
@@ -48,21 +48,16 @@ pub(crate) struct Document<'a> {
     chrome: &'a Chrome,
     title: String,
     description: String,
-    head: Markup,
+    head: Html,
     body_class: Option<&'static str>,
-    header: Option<Markup>,
-    footer: Option<Markup>,
-    main: Markup,
+    header: Option<Html>,
+    footer: Option<Html>,
+    main: Html,
 }
 
 impl<'a> Document<'a> {
     /// A page with the usual header and footer around `main`.
-    pub(crate) fn new(
-        chrome: &'a Chrome,
-        title: String,
-        description: String,
-        main: Markup,
-    ) -> Self {
+    pub(crate) fn new(chrome: &'a Chrome, title: String, description: String, main: Html) -> Self {
         Self {
             chrome,
             title,
@@ -76,19 +71,14 @@ impl<'a> Document<'a> {
     }
 
     /// More for the `<head>` (a feed link).
-    pub(crate) fn head(mut self, head: Markup) -> Self {
+    pub(crate) fn head(mut self, head: Html) -> Self {
         self.head = head;
         self
     }
 
     /// A class on `<body>`, with a header and a footer of the page's own
     /// (the report, which is also a printed document).
-    pub(crate) fn framed(
-        mut self,
-        body_class: &'static str,
-        header: Markup,
-        footer: Markup,
-    ) -> Self {
+    pub(crate) fn framed(mut self, body_class: &'static str, header: Html, footer: Html) -> Self {
         self.body_class = Some(body_class);
         self.header = Some(header);
         self.footer = Some(footer);
@@ -122,7 +112,7 @@ impl<'a> Document<'a> {
             }
             body class=[self.body_class] {
                 a.skip href="#main" { "Skip to content" }
-                (PreEscaped(SPRITE))
+                (Html::from_already_escaped_const(SPRITE))
                 @match self.header {
                     Some(header) => (header),
                     None => (site_header(chrome)),
@@ -133,7 +123,7 @@ impl<'a> Document<'a> {
                     None => (site_footer(chrome)),
                 }
             }
-            (PreEscaped("</html>"))
+            (Html::from_already_escaped_const("</html>"))
         }
         .into_string()
     }
@@ -141,7 +131,7 @@ impl<'a> Document<'a> {
 
 /// The header of every page but the report: the operator's sign, the
 /// navigation, and what this viewer may know about itself.
-fn site_header(chrome: &Chrome) -> Markup {
+fn site_header(chrome: &Chrome) -> Html {
     let q = raw(chrome.q());
     let link = |href: String, name: &str, label: &str| {
         html! {
@@ -188,7 +178,7 @@ fn site_header(chrome: &Chrome) -> Markup {
     }
 }
 
-fn site_footer(chrome: &Chrome) -> Markup {
+fn site_footer(chrome: &Chrome) -> Html {
     let q = raw(chrome.q());
     html! {
         footer.foot { div.page {

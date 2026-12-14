@@ -7,7 +7,7 @@ use axum::http::header;
 use axum::response::IntoResponse;
 
 use hora_core::db::{EventMarker, Point};
-use maud::{Markup, PreEscaped, html};
+use maud::{Html, html};
 
 // --- The owl ------------------------------------------------------------
 // HoraFace: outlined (surface fill, ink line) so it follows the theme; its
@@ -35,10 +35,10 @@ pub(crate) const OWL_PARTS: &str = concat!(
 
 /// The owl in the pose of `state` (`up`, `degraded`, `down`, `maint`,
 /// `none`), `size` CSS pixels square. One per page, beside its sentence.
-pub(crate) fn owl(state: &str, size: u32) -> Markup {
+pub(crate) fn owl(state: &str, size: u32) -> Html {
     html! {
         svg.owl data-state=(state) viewBox="6 6 40 40" width=(size) height=(size)
-            aria-hidden="true" focusable="false" { (PreEscaped(OWL_PARTS)) }
+            aria-hidden="true" focusable="false" { (Html::from_already_escaped_const(OWL_PARTS)) }
     }
 }
 
@@ -47,7 +47,7 @@ pub(crate) fn owl(state: &str, size: u32) -> Markup {
 /// step, a spike), each point at its own time so a hole stays a hole in
 /// width. Empty with fewer than two points. Decorative: the figures are on
 /// the monitor's page.
-pub(crate) fn mini_spark(points: &[Point]) -> Markup {
+pub(crate) fn mini_spark(points: &[Point]) -> Html {
     const W: f64 = 88.0;
     const H: f64 = 18.0;
     let (Some(first), Some(last)) = (points.first(), points.last()) else {
@@ -86,7 +86,7 @@ pub(crate) fn mini_spark(points: &[Point]) -> Markup {
 /// Several owls on one branch, one per place, each in its own pose: the mesh
 /// drawn (the watchers page and the vantage panels only). `label` is the
 /// sentence the picture says, for assistive tech.
-pub(crate) fn owls(places: &[(&str, &str)], label: &str) -> Markup {
+pub(crate) fn owls(places: &[(&str, &str)], label: &str) -> Html {
     const STEP: usize = 46;
     // Drawn at one and a half CSS pixels a unit, so the 8-unit names read at
     // 12 px; the stylesheet only ever shrinks it to fit a narrow screen.
@@ -114,7 +114,7 @@ pub(crate) fn owls(places: &[(&str, &str)], label: &str) -> Markup {
             path.branch d=(branch) {}
             @for (index, (state, _)) in places.iter().enumerate() {
                 svg.owl data-state=(state) x=(4 + index * STEP) y="0" width="46" height="46"
-                    viewBox="6 6 40 40" { (PreEscaped(OWL_PARTS)) }
+                    viewBox="6 6 40 40" { (Html::from_already_escaped_const(OWL_PARTS)) }
             }
             @for (index, (_, name)) in places.iter().enumerate() {
                 text.olab x=(4 + index * STEP + 23) y="58" text-anchor="middle" { (short(name)) }
@@ -160,7 +160,7 @@ fn runs(days: &[u8]) -> Vec<(u8, usize, usize)> {
 }
 
 /// Render the daily bar, oldest day first, from day cell classes.
-pub(crate) fn day_bar(days: &[u8]) -> Markup {
+pub(crate) fn day_bar(days: &[u8]) -> Html {
     let shape = |class: u8| match class {
         b'u' => (0, 22),
         b'd' => (7, 15),
@@ -188,7 +188,7 @@ pub(crate) fn day_bar(days: &[u8]) -> Markup {
 /// stylesheet one lost its gaps on paper). The svg's class says the month's
 /// length (`d31`), which sets its width: a running month's strip keeps the
 /// whole month's width, its days to come left empty.
-pub(crate) fn day_strip(days: &[u8], month_days: usize) -> Markup {
+pub(crate) fn day_strip(days: &[u8], month_days: usize) -> Html {
     let shape = |class: u8| match class {
         b'u' => (4, 12),
         b'd' => (8, 8),
@@ -212,7 +212,7 @@ pub(crate) fn day_strip(days: &[u8], month_days: usize) -> Markup {
 
 /// A thin horizontal meter (`value` of `max`), drawn as an svg so its width is
 /// an attribute, not an inline style the CSP would refuse.
-pub(crate) fn meter(value: i64, max: i64, class: &str) -> Markup {
+pub(crate) fn meter(value: i64, max: i64, class: &str) -> Html {
     let filled = if max > 0 {
         (value.clamp(0, max) * 100) / max
     } else {
@@ -244,7 +244,7 @@ pub(crate) fn coord<T: TryInto<i32>>(value: T) -> f64 {
 /// is carried by the drawing (or by a hover tooltip) alone.
 pub(crate) struct Chart {
     /// The scale's labels, the svg and the time labels.
-    pub(crate) html: Markup,
+    pub(crate) html: Html,
     /// "between 58 ms and 212 ms, typically 64 ms"; empty without data.
     pub(crate) summary: String,
     /// The markers drawn, oldest first, for the list under the chart.
@@ -381,7 +381,7 @@ struct Overlay {
 
 /// The chart's svg: the three gridlines, the four time ticks, the area and
 /// the line, then what lies over them.
-fn chart_svg(status: &str, line: &str, area: &str, over: &[Overlay]) -> Markup {
+fn chart_svg(status: &str, line: &str, area: &str, over: &[Overlay]) -> Html {
     let whole = |value: f64| format!("{value:.0}");
     html! {
         svg viewBox={ "0 0 " (CHART_W) " " (CHART_H) } class={ "spark " (status) }
@@ -406,7 +406,7 @@ fn chart_svg(status: &str, line: &str, area: &str, over: &[Overlay]) -> Markup {
 
 /// The labels, as HTML around the svg: the scale on its left (top, half,
 /// zero), four times under it (a lone sample has one).
-fn chart_labels(svg: &Markup, top: i64, first: i64, last: i64) -> Markup {
+fn chart_labels(svg: &Html, top: i64, first: i64, last: i64) -> Html {
     let ticks = if last > first { 4 } else { 1 };
     let times = (0..ticks).filter_map(|third| {
         hora_core::clock::at(first + (last - first) * third / 3).map(|at| (third, at))
@@ -575,6 +575,12 @@ pub(crate) fn svg_response(svg: String) -> impl IntoResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The HTML of a drawing, to look into.
+    fn text(html: &Html) -> String {
+        html.clone().into_string()
+    }
+
     fn points(series: &[(i64, i64)]) -> Vec<Point> {
         series
             .iter()
@@ -585,15 +591,22 @@ mod tests {
     #[test]
     fn sparkline_renders_svg_with_status_class() {
         let empty = sparkline(&[], "up", &[], None);
-        assert!(empty.html.0.contains("no data"));
+        assert!(text(&empty.html).contains("no data"));
         assert_eq!(empty.summary, "");
         // The placeholder text must not be stretched with the chart.
-        assert!(!empty.html.0.contains("preserveAspectRatio") && !empty.html.0.contains("viewBox"));
+        assert!(
+            !text(&empty.html).contains("preserveAspectRatio")
+                && !text(&empty.html).contains("viewBox")
+        );
         let chart = sparkline(&points(&[(1, 10), (2, 20)]), "degraded", &[], None);
-        assert!(chart.html.0.contains("class=\"spark degraded\""));
-        assert!(chart.html.0.contains("spark-line"));
+        assert!(text(&chart.html).contains("class=\"spark degraded\""));
+        assert!(text(&chart.html).contains("spark-line"));
         // No text inside the stretched svg: the labels are HTML around it.
-        assert!(!chart.html.0.contains("<text"), "{}", chart.html.0);
+        assert!(
+            !text(&chart.html).contains("<text"),
+            "{}",
+            text(&chart.html)
+        );
         assert_eq!(chart.summary, "between 10 ms and 20 ms, typically 20 ms");
     }
 
@@ -619,19 +632,19 @@ mod tests {
         // scale it sits flat, a little over the half line.
         let chart = sparkline(&points(&[(0, 60), (60, 64), (120, 62)]), "up", &[], None);
         assert!(
-            chart.html.0.contains(
+            text(&chart.html).contains(
                 "<div class=\"chart-y\"><span>100 ms</span><span>50 ms</span><span>0</span></div>"
             ),
             "{}",
-            chart.html.0
+            text(&chart.html)
         );
         assert!(
-            chart.html.0.contains("M0.0 48.0L340.0 43.2L680.0 45.6"),
+            text(&chart.html).contains("M0.0 48.0L340.0 43.2L680.0 45.6"),
             "{}",
-            chart.html.0
+            text(&chart.html)
         );
-        assert_eq!(chart.html.0.matches("spark-grid").count(), 3);
-        assert_eq!(chart.html.0.matches("<span class=\"x").count(), 4);
+        assert_eq!(text(&chart.html).matches("spark-grid").count(), 3);
+        assert_eq!(text(&chart.html).matches("<span class=\"x").count(), 4);
     }
 
     #[test]
@@ -641,9 +654,9 @@ mod tests {
         let series = points(&[(0, 5), (10, 5), (20, 5), (80, 5), (100, 5)]);
         let chart = sparkline(&series, "up", &[], None);
         assert!(
-            chart.html.0.contains("L136.0 60.0M544.0 60.0L680.0 60.0"),
+            text(&chart.html).contains("L136.0 60.0M544.0 60.0L680.0 60.0"),
             "{}",
-            chart.html.0
+            text(&chart.html)
         );
         assert_eq!(chart.summary, "steady at 5 ms");
         // A short last step (the newest bucket) makes no hole of the others.
@@ -653,7 +666,12 @@ mod tests {
             &[],
             None,
         );
-        assert_eq!(fresh.html.0.matches('M').count(), 2, "{}", fresh.html.0);
+        assert_eq!(
+            text(&fresh.html).matches('M').count(),
+            2,
+            "{}",
+            text(&fresh.html)
+        );
         // A sample alone between two holes is a dot, not nothing.
         let lone = sparkline(
             &points(&[(0, 5), (10, 5), (100, 5), (200, 5), (210, 5)]),
@@ -661,27 +679,37 @@ mod tests {
             &[],
             None,
         );
-        assert!(lone.html.0.contains("M323.8 60.0h0"), "{}", lone.html.0);
+        assert!(
+            text(&lone.html).contains("M323.8 60.0h0"),
+            "{}",
+            text(&lone.html)
+        );
     }
 
     #[test]
     fn threshold_is_drawn_when_it_is_near_and_said_either_way() {
         let series = points(&[(0, 300), (60, 420)]);
         let near = sparkline(&series, "up", &[], Some(800));
-        assert!(near.html.0.contains("spark-limit"), "{}", near.html.0);
+        assert!(
+            text(&near.html).contains("spark-limit"),
+            "{}",
+            text(&near.html)
+        );
         // The scale makes room for it: 0 to 1 s, the line at 800 ms.
         assert!(
-            near.html
-                .0
-                .contains("<span>1.0 s</span><span>500 ms</span>"),
+            text(&near.html).contains("<span>1.0 s</span><span>500 ms</span>"),
             "{}",
-            near.html.0
+            text(&near.html)
         );
-        assert!(near.html.0.contains("y1=\"24.0\""), "{}", near.html.0);
+        assert!(
+            text(&near.html).contains("y1=\"24.0\""),
+            "{}",
+            text(&near.html)
+        );
         let limit = near.limit.unwrap();
         assert!(limit.drawn && limit.text == "800 ms");
         let far = sparkline(&series, "up", &[], Some(5000));
-        assert!(!far.html.0.contains("spark-limit"));
+        assert!(!text(&far.html).contains("spark-limit"));
         assert!(!far.limit.unwrap().drawn);
         assert!(sparkline(&series, "up", &[], None).limit.is_none());
     }
@@ -702,7 +730,7 @@ mod tests {
             },
         ];
         let chart = sparkline(&series, "up", &events, None);
-        let svg = &chart.html.0;
+        let svg = &text(&chart.html);
         // In-span marker drawn at the interpolated midpoint, title escaped.
         assert!(svg.contains("spark-event"), "{svg}");
         assert!(svg.contains("<title>deploy &lt;v2&gt;</title>"), "{svg}");
@@ -748,7 +776,7 @@ mod tests {
         );
         assert!(svg.contains("mask=\"url(#gaps)\""));
         // An empty bar still renders a valid (blank) svg.
-        assert!(day_bar(&[]).0.contains("viewBox=\"0 0 1 29\""));
+        assert!(text(&day_bar(&[])).contains("viewBox=\"0 0 1 29\""));
     }
 
     #[test]
@@ -773,6 +801,6 @@ mod tests {
         let svg = meter(31, 43, "meter").into_string();
         assert!(svg.contains("class=\"fill\" width=\"72\""), "{svg}");
         assert!(!svg.contains("style"));
-        assert!(meter(5, 0, "meter").0.contains("width=\"0\""));
+        assert!(text(&meter(5, 0, "meter")).contains("width=\"0\""));
     }
 }

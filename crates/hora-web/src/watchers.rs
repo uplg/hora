@@ -15,7 +15,7 @@ use crate::layout::{Chrome, ms};
 use crate::page::{Document, glyph, raw, state};
 use crate::render::{OWL_PARTS as OWL, coord, owl};
 use crate::summary::Summary;
-use maud::{Markup, PreEscaped, html};
+use maud::{Html, html};
 
 /// Services listed in the per-place table, disagreements first.
 const MATRIX_ROWS: usize = 60;
@@ -27,7 +27,7 @@ pub(crate) struct WatchersTemplate {
 
 impl WatchersTemplate {
     /// The mesh as a picture, and the nodes one by one.
-    fn mesh(&self) -> Markup {
+    fn mesh(&self) -> Html {
         let page = &self.page;
         html! {
             div.meshgrid {
@@ -61,7 +61,7 @@ impl WatchersTemplate {
     }
 
     /// Each shared service as each place sees it.
-    fn matrix(&self) -> Markup {
+    fn matrix(&self) -> Html {
         let page = &self.page;
         html! {
             div.tw.panel.table tabindex="0" role="region" aria-labelledby="lx" {
@@ -94,7 +94,7 @@ impl WatchersTemplate {
 
     pub(crate) fn render(&self) -> String {
         let (chrome, page) = (&self.chrome, &self.page);
-        let tile = |key: &str, value: usize, note: Markup| {
+        let tile = |key: &str, value: usize, note: Html| {
             html! {
                 div.tile { span.k { (key) } span.v { (value) } span.n { (note) } }
             }
@@ -157,7 +157,7 @@ pub(crate) struct WatchersPage {
     pub(crate) state: &'static str,
     pub(crate) state_word: String,
     pub(crate) lede: String,
-    pub(crate) map: Markup,
+    pub(crate) map: Html,
     pub(crate) nodes: Vec<Node>,
     pub(crate) asked: usize,
     pub(crate) confirmed: usize,
@@ -169,7 +169,7 @@ pub(crate) struct WatchersPage {
 }
 
 pub(crate) struct Node {
-    pub(crate) owl: Markup,
+    pub(crate) owl: Html,
     pub(crate) name: String,
     pub(crate) id: String,
     pub(crate) state: &'static str,
@@ -393,7 +393,7 @@ pub(crate) fn build(
 /// The mesh drawn: this node in the middle, each peer around it, the link
 /// solid while heartbeats flow, dashed when they stopped. Only this node's
 /// own links are known here (a peer's view of another peer is not).
-fn map(self_name: &str, healthy: bool, links: &[PeerLink]) -> Markup {
+fn map(self_name: &str, healthy: bool, links: &[PeerLink]) -> Html {
     // This node on the left, its peers fanned out on an arc to the right,
     // so no label sits on a link.
     const CX: f64 = 110.0;
@@ -442,7 +442,7 @@ fn map(self_name: &str, healthy: bool, links: &[PeerLink]) -> Markup {
             g transform={ "translate(" (whole(x)) " " (whole(y)) ")" } {
                 circle class=(ring) r="34" {}
                 svg.owl data-state=(state) viewBox="6 6 40 40" width="48" height="48" x="-24" y="-26" {
-                    (PreEscaped(OWL))
+                    (Html::from_already_escaped_const(OWL))
                 }
                 text.lab y="52" text-anchor="middle" { (name) }
                 @if me { text.sub y="67" text-anchor="middle" { "this Hora" } }

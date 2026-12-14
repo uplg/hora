@@ -19,6 +19,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   50 newest, so a release candidate or a marker tag does not alert.
   Requested in [#72](https://github.com/uplg/hora/issues/72).
 
+### Changed
+
+- **MQTT monitors reconnect with a backoff.** `mqtt-glide` 0.6 waits about
+  1, 2, 4, 8 and 16 s between attempts, then 15 to 30 s, where 0.5 tried
+  every second: a broker that stays away a minute or more is found again up
+  to 30 s after it returns. A session that held 30 s starts over at 1 s. It
+  also ends a connection whose broker leaves a subscription unanswered for
+  30 s and connects again, instead of waiting on it.
+- **Dependencies at their latest.** `maud` 0.28 (its rewritten API: the
+  pages render the same), `mqtt-glide` 0.6, tokio 1.54.2, rustls 0.23.49,
+  aws-lc-rs 1.20, tracing 0.1.45 and both lock files refreshed. Docs site:
+  Astro 7.5.1, Starlight 0.43.3. Actions: install-action 2.91.1.
+
+### Fixed
+
+- **The `config_parse` fuzz target builds again.** It still called the
+  maintenance schedule without the span of time that recurring windows
+  have needed since 0.13.0.
+
 ## [0.13.1] - 2026-12-11
 
 A security release for eight advisories. One lets a monitored server stop
