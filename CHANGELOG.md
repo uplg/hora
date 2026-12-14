@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Upstream releases on Gitea and Forgejo.** `release` on a monitor takes
+  `gitea` or `forgejo` in place of `github`, with the repository's address:
+  `release = { forgejo = "https://codeberg.org/forgejo/forgejo", current = "v17.0.3" }`.
+  Any instance works, a public one or yours, served at the root or under a
+  path, as long as the repository is readable without signing in. A
+  repository that publishes no release and only pushes tags (OpenStack's on
+  opendev.org) is watched by its tags: the highest plain version among the
+  50 newest, so a release candidate or a marker tag does not alert.
+  Requested in [#72](https://github.com/uplg/hora/issues/72).
+
 ## [0.13.1] - 2026-12-11
 
 A security release for eight advisories. One lets a monitored server stop

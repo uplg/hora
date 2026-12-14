@@ -68,6 +68,10 @@ impl Kind {
 /// `release = { github = "owner/repo", current = "v1.2.3" }` on a monitor:
 /// which project is watched, and how Hora knows the version that runs.
 ///
+/// The project lives on GitHub (`github`, as `owner/repo`) or on a Gitea or
+/// Forgejo instance (`gitea` or `forgejo`, as the repository's address:
+/// `https://codeberg.org/owner/repo`); exactly one of the three is given.
+///
 /// The running version is either written down (`current`, the line to edit
 /// on each upgrade) or read from the service itself (`current_url`, with
 /// `current_query` when the answer is JSON): the second form cannot drift from
@@ -77,7 +81,17 @@ impl Kind {
 pub struct ReleaseWatch {
     /// The project on GitHub, `owner/repo`. Its latest published release is
     /// what counts: drafts and prereleases are not.
-    pub github: String,
+    #[serde(default)]
+    pub github: Option<String>,
+    /// The repository's address on a Gitea instance,
+    /// `https://gitea.example.com/owner/repo`. Its latest published release
+    /// counts, or its highest version tag when it publishes none.
+    #[serde(default)]
+    pub gitea: Option<String>,
+    /// The same on a Forgejo instance (`https://codeberg.org/owner/repo`):
+    /// the two speak one API, the key says which one is meant.
+    #[serde(default)]
+    pub forgejo: Option<String>,
     /// The version that runs, as a literal ("v1.9.1", "1.9.1").
     #[serde(default)]
     pub current: Option<String>,
@@ -90,10 +104,116 @@ pub struct ReleaseWatch {
     pub current_query: Option<Parsed<serde_json_path::JsonPath>>,
 }
 
+impl ReleaseWatch {
+    /// Where the project lives, when exactly one of `github`, `gitea` and
+    /// `forgejo` names it in the shape that key takes. `None` never gets
+    /// past validation.
+    pub(crate) fn upstream(&self) -> Option<Upstream> {
+        match (&self.github, &self.gitea, &self.forgejo) {
+            (Some(project), None, None) => project
+                .split_once('/')
+                .is_some_and(|(owner, repo)| is_repo_part(owner) && is_repo_part(repo))
+                .then(|| Upstream::GitHub(project.clone())),
+            (None, Some(address), None) | (None, None, Some(address)) => {
+                ForgeRepo::parse(address).map(Upstream::Forge)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// An owner or a repository name, as the forges spell them.
+fn is_repo_part(part: &str) -> bool {
+    !part.is_empty()
+        && part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Where a watched project publishes its releases.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Upstream {
+    /// A project on GitHub, `owner/repo`.
+    GitHub(String),
+    /// A repository on a Gitea or Forgejo instance.
+    Forge(ForgeRepo),
+}
+
+impl Upstream {
+    /// The project as alerts name it, `owner/repo`.
+    pub(crate) fn project(&self) -> &str {
+        match self {
+            Self::GitHub(project) => project,
+            Self::Forge(repo) => &repo.project,
+        }
+    }
+
+    /// What tells this upstream from any other, as stored with the last
+    /// release seen: `owner/repo` on GitHub (what the rows written before the
+    /// other forges hold), the repository's address elsewhere.
+    pub(crate) fn key(&self) -> &str {
+        match self {
+            Self::GitHub(project) => project,
+            Self::Forge(repo) => &repo.page,
+        }
+    }
+}
+
+/// A repository on a Gitea or Forgejo instance, from its address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ForgeRepo {
+    /// `owner/repo`.
+    pub project: String,
+    /// The repository's page, `https://codeberg.org/owner/repo`.
+    pub page: String,
+    /// The repository in the instance's API,
+    /// `https://codeberg.org/api/v1/repos/owner/repo`.
+    pub api: String,
+}
+
+impl ForgeRepo {
+    /// Read `https://host[/prefix]/owner/repo`: the last two segments are the
+    /// repository, what precedes them is the instance (which may be served
+    /// under a path). No credentials, query or fragment: the address is
+    /// stored, logged and sent as it is.
+    fn parse(address: &str) -> Option<Self> {
+        let url = reqwest::Url::parse(address.trim()).ok()?;
+        let plain = matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none();
+        if !plain {
+            return None;
+        }
+        let mut segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+        let repo = segments.pop()?;
+        let owner = segments.pop()?;
+        if !(is_repo_part(owner) && is_repo_part(repo)) {
+            return None;
+        }
+        let mut root = url.clone();
+        root.set_path("");
+        let mut instance = root.as_str().trim_end_matches('/').to_owned();
+        for segment in segments {
+            instance.push('/');
+            instance.push_str(segment);
+        }
+        Some(Self {
+            project: format!("{owner}/{repo}"),
+            page: format!("{instance}/{owner}/{repo}"),
+            api: format!("{instance}/api/v1/repos/{owner}/{repo}"),
+        })
+    }
+}
+
 impl std::fmt::Debug for ReleaseWatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReleaseWatch")
             .field("github", &self.github)
+            .field("gitea", &self.gitea)
+            .field("forgejo", &self.forgejo)
             .field("current", &self.current)
             // A version endpoint may sit behind a `?token=`, like a target.
             .field(

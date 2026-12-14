@@ -634,22 +634,28 @@ fn validate_pins(monitor: &RawMonitor) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A release watch names a GitHub project as `owner/repo`, and says where the
+/// A release watch names one project (`owner/repo` on GitHub, the
+/// repository's address on a Gitea or Forgejo instance), and says where the
 /// running version comes from in exactly one way.
 fn validate_release(id: &str, release: &ReleaseWatch) -> anyhow::Result<()> {
-    let name = |part: &str| {
-        !part.is_empty()
-            && part
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    };
+    let forges = [&release.github, &release.gitea, &release.forgejo];
     anyhow::ensure!(
-        release
-            .github
-            .split_once('/')
-            .is_some_and(|(owner, repo)| name(owner) && name(repo)),
-        "monitor {id}: release.github must be \"owner/repo\""
+        forges.iter().filter(|forge| forge.is_some()).count() == 1,
+        "monitor {id}: release needs exactly one of `github`, `gitea` and `forgejo`"
     );
+    if release.upstream().is_none() {
+        if release.github.is_some() {
+            anyhow::bail!("monitor {id}: release.github must be \"owner/repo\"");
+        }
+        let key = if release.gitea.is_some() {
+            "gitea"
+        } else {
+            "forgejo"
+        };
+        anyhow::bail!(
+            "monitor {id}: release.{key} must be the repository's address, \"https://host/owner/repo\""
+        );
+    }
     anyhow::ensure!(
         release.current.is_some() != release.current_url.is_some(),
         "monitor {id}: release needs exactly one of `current` and `current_url`"

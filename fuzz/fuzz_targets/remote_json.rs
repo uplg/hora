@@ -1,5 +1,5 @@
-//! The JSON a third party answers: a registry's RDAP domain object, GitHub's
-//! latest release (and the summary drawn from its notes), the version a
+//! The JSON a third party answers: a registry's RDAP domain object, a forge's
+//! latest release (and the summary drawn from its notes) or tag list, the version a
 //! monitored service reports about itself.
 #![no_main]
 
@@ -26,6 +26,10 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let _ = rdap::expiration_event(&body);
+    // A tag list of a Gitea or Forgejo instance: the tag kept is a version.
+    if let Some(tag) = release::highest_tag(&body) {
+        assert!(!release::is_newer(&tag, &tag), "{tag}");
+    }
     if let Some((tag, _url, notes)) = release::release_of(&body) {
         let _ = release::is_newer(&tag, hora_core::updates::RUNNING);
         let _ = release::is_newer(hora_core::updates::RUNNING, &tag);
