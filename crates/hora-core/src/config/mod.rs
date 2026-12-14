@@ -28,6 +28,7 @@ pub use monitor::{
     MonitorKind, MqttSpec, NetworkProbe, NumberAssert, PushSchedule, PushSpec, ReleaseWatch,
     Starttls, TcpSpec, split_host_port,
 };
+pub(crate) use monitor::{ForgeRepo, Upstream};
 pub use parsed::{Compiled, DnsRecord, ExpectedStatus, HttpMethod, JqOperator, ParseField, Parsed};
 pub use peer::Peer;
 pub use secret::{Secret, redact_url_secrets};

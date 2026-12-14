@@ -40,7 +40,7 @@ jobs:
       # from source (~3min) on every run - 98% of the daily job for a 3s scan.
       # A cache is the wrong tool here: the daily cron would keep a "latest"
       # binary warm forever, and the advisory DB must stay fresh anyway.
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-audit
       - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0

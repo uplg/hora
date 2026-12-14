@@ -591,8 +591,8 @@ for three weeks. A monitor can name the project it runs:
 release = { github = "matrix-construct/tuwunel", current = "v1.9.1" }
 ```
 
-Twice a day Hora asks GitHub for the project's **latest release** (drafts and
-prereleases are not) and alerts, **once per release**, when it is newer than
+Twice a day Hora asks the forge for the project's **latest release** (drafts
+and prereleases are not) and alerts, **once per release**, when it is newer than
 the version that runs: *"matrix-construct/tuwunel v1.9.2 is out (running
 v1.9.1)"*, with the link to the release notes. Nothing is down, so the
 monitor's status does not change; the alert follows the monitor's `notify`
@@ -612,12 +612,29 @@ current_url = "https://chat.example.com/_matrix/client/versions"
 current_query = "$['net.zemos.msc4383.server'].version"
 ```
 
+The project can also live on a **Gitea** or a **Forgejo** instance, yours or a
+public one: give the repository's address instead of `github`.
+
+```toml
+release = { forgejo = "https://codeberg.org/forgejo/forgejo", current = "v17.0.3" }
+release = { gitea = "https://opendev.org/openstack/nova", current_url = "https://nova.example.com/version" }
+```
+
+The two keys ask the same thing (Gitea and Forgejo speak one API); exactly one
+of `github`, `gitea` and `forgejo` is given. The address is the one of the
+repository's page, with no credentials: the instance is asked anonymously, so
+the repository must be readable without signing in. A repository there that
+publishes no release and only pushes tags is watched by its tags: the highest
+of the 50 newest that is a plain version (`34.1.0`, `v1.9.2`) counts, so
+neither `v2.0.0-rc1` nor `2025.1-eom` passes for a release.
+
 Versions are compared by their leading numbers: `v1.9.2`, `1.9.2` and
 `1.9.2 (a1b2c3)` are one version, `1.9` is `1.9.0`, and a build that runs ahead
 of the latest release says nothing. When a tag or a version carries no leading
 number (`release-42`), any difference alerts. GitHub's anonymous API allows 60
-requests an hour per address, far above what a few dozen monitors ask; a
-project that only pushes tags, without publishing releases, cannot be watched.
+requests an hour per address, far above what a few dozen monitors ask; on
+GitHub a project that only pushes tags, without publishing releases, cannot be
+watched.
 
 ## Visibility
 

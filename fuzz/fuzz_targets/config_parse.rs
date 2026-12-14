@@ -30,7 +30,10 @@ fuzz_target!(|data: &[u8]| {
     for peer in &config.peers {
         let _ = peer.effective_witness_url();
     }
-    let schedule = hora_core::planned::Schedule::merged(&config, &[]);
+    // A week of runs, from a fixed instant: enough for a recurring window to
+    // repeat, and the same on every run.
+    const FROM: i64 = 1_800_000_000;
+    let schedule = hora_core::planned::Schedule::merged(&config, &[], FROM, FROM + 7 * 86_400);
     for window in schedule.windows() {
         let _ = window.covered_peers(&config);
     }

@@ -42,11 +42,9 @@ skip = [
     # hickory-resolver 0.26 (DNS monitors) is on rand 0.10 / getrandom 0.4
     # and the matching wasi/efi shims, while the rest of the ecosystem
     # (governor, sqlx, ring) still rides the previous majors.
-    # Its system-configuration dep is likewise a core-foundation behind.
     { crate = "rand" },
     { crate = "rand_core" },
     { crate = "getrandom" },
-    { crate = "core-foundation" },
     { crate = "r-efi" },
     # We ride tower-http 0.7 while reqwest (0.13) still pins 0.6. Drop this
     # skip once reqwest moves to 0.7.

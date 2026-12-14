@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use maud::{Markup, PreEscaped, html};
+use maud::{Html, html};
 
 /// The window rendered: four full weeks, so each weekday appears four times
 /// and a weekly pattern is visible as a horizontal stripe rhythm.
@@ -58,7 +58,7 @@ const INK_MUTED_DARK: &str = "#a8aeb8";
 // tokens:end
 
 /// The standalone image's own theme: a dark variant for dark-mode viewers.
-fn standalone_style() -> Markup {
+fn standalone_style() -> Html {
     let mut tiers = String::new();
     for (index, color) in TIER_DARK.iter().enumerate() {
         let _ = write!(tiers, ".t{index}{{fill:{color}}}");
@@ -68,7 +68,7 @@ fn standalone_style() -> Markup {
     let css = format!(
         "@media (prefers-color-scheme: dark){{.bg{{fill:{SURFACE_DARK}}}text{{fill:{INK_MUTED_DARK}}}{tiers}}}"
     );
-    html! { style { (PreEscaped(css)) } }
+    html! { style { (Html::from_already_escaped(css)) } }
 }
 
 /// Render the heatmap SVG from `(hour_ts, avg_latency_ms)` cells (as returned
@@ -134,7 +134,7 @@ fn window(cells: &[(i64, i64)], now: i64) -> (i64, i64) {
 /// The slowest hours of the window in words, slowest first: the figures the
 /// picture only gives on hover. Only hours that stand out (over the usual
 /// tier) are listed; a steady monitor gets one sentence instead.
-fn slowest(cells: &[(i64, i64)], now: i64) -> Markup {
+fn slowest(cells: &[(i64, i64)], now: i64) -> Html {
     let (day_start, median) = window(cells, now);
     let mut inside: Vec<(i64, i64)> = cells
         .iter()
@@ -177,7 +177,7 @@ fn slowest(cells: &[(i64, i64)], now: i64) -> Markup {
 }
 
 /// The image itself.
-fn image(cells: &[(i64, i64)], now: i64, monitor_name: &str, standalone: bool) -> Markup {
+fn image(cells: &[(i64, i64)], now: i64, monitor_name: &str, standalone: bool) -> Html {
     let (day_start, median) = window(cells, now);
     let by_hour: HashMap<i64, i64> = cells.iter().copied().collect();
 

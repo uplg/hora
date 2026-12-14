@@ -581,8 +581,9 @@ async fn run_broker(
         .lifecycle(Lifecycle(Arc::downgrade(&state)))
         .wait_connected(false)
         .options(|o| {
-            o.keep_alive(Duration::from_secs(spec.keep_alive_secs))
-                .max_packet_size(
+            // Validated to 5..=300, well inside a u16.
+            o.keep_alive(u16::try_from(spec.keep_alive_secs).unwrap_or(u16::MAX))
+                .maximum_packet_size(
                     NonZeroU32::new(spec.max_packet_kb * 1024).expect("validated packet limit"),
                 )
                 .receive_maximum(NonZeroU16::new(4).unwrap())
@@ -619,11 +620,11 @@ async fn run_broker(
                 let mut cache = state.topics.lock().unwrap_or_else(PoisonError::into_inner);
                 for (topic, reason) in topics.iter().zip(&ack.reasons) {
                     if let Some(entry) = cache.get_mut(topic) {
-                        entry.allowed = reason.is_granted();
+                        entry.allowed = reason.is_success();
                     }
                 }
                 subscribed =
-                    ack.reasons.len() == topics.len() && ack.reasons.iter().all(|r| r.is_granted());
+                    ack.reasons.len() == topics.len() && ack.reasons.iter().all(|r| r.is_success());
             }
         }
         if subscribed {

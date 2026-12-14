@@ -381,7 +381,11 @@ depends_on = ["api"]
 # release = { github = "matrix-construct/tuwunel", current = "v1.9.1" }
 #                         # optional; alert once when the project publishes a release
 #                         # newer than the version that runs (GitHub's latest release:
-#                         # no draft, no prerelease; asked twice a day). Instead of
+#                         # no draft, no prerelease; asked twice a day). On a Gitea or
+#                         # Forgejo instance, give the repository's address instead:
+#                         #   forgejo = "https://codeberg.org/forgejo/forgejo"
+#                         #   gitea = "https://opendev.org/openstack/nova"
+#                         # (no release published there: the highest version tag). Instead of
 #                         # `current`, ask the service itself so the line never drifts:
 #                         #   current_url = "https://chat.example.com/version"   (text)
 #                         #   current_url = "https://chat.example.com/_matrix/client/versions",

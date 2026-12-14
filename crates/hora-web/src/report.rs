@@ -11,7 +11,7 @@ use jiff::civil::Date;
 
 use crate::layout::{Chrome, join_and, minutes};
 use crate::page::{Document, icon, raw, state};
-use maud::{Markup, html};
+use maud::{Html, html};
 
 pub(crate) struct ReportTemplate {
     pub(crate) chrome: Chrome,
@@ -36,7 +36,7 @@ pub(crate) struct ReportTemplate {
 impl ReportTemplate {
     /// The screen-only bar above the sheet: the neighbouring months, the way
     /// back to the status page, the theme, and how to keep a copy.
-    fn toolbar(&self) -> Markup {
+    fn toolbar(&self) -> Html {
         let chrome = &self.chrome;
         let month_link = |month: &str, name: &str| {
             html! {
@@ -71,7 +71,7 @@ impl ReportTemplate {
     }
 
     /// The sheet's letterhead: whose report, and by what.
-    fn letterhead(&self) -> Markup {
+    fn letterhead(&self) -> Html {
         let chrome = &self.chrome;
         html! {
             header.rh {
@@ -95,7 +95,7 @@ impl ReportTemplate {
     }
 
     /// The month's headline figures.
-    fn figures(&self) -> Markup {
+    fn figures(&self) -> Html {
         let kpis = &self.kpis;
         let targeted = !kpis.targets.is_empty();
         let lead = if !kpis.all_met {
@@ -105,7 +105,7 @@ impl ReportTemplate {
         } else {
             "kpi lead"
         };
-        let kpi = |key: &str, value: &dyn maud::Render, note: &str| {
+        let kpi = |key: &str, value: &dyn maud::ToHtml, note: &str| {
             html! {
                 div.kpi { div.k { (key) } div.v { (value) } div.n.muted { (note) } }
             }
@@ -142,7 +142,7 @@ impl ReportTemplate {
     }
 
     /// One group's table: a service a row.
-    fn group(group: &ReportGroup, index: usize) -> Markup {
+    fn group(group: &ReportGroup, index: usize) -> Html {
         let id = format!("rg{index}");
         let column = |name: &str| html! { th role="columnheader" scope="col" { (name) } };
         let explained = |title: &str, name: &str| {
@@ -273,7 +273,7 @@ pub(crate) struct ReportRow {
     mttr: String,
     left: String,
     /// The month's days as a strip (an inline SVG), and its words.
-    days: Markup,
+    days: Html,
     days_label: String,
 }
 

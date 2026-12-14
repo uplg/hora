@@ -4,6 +4,21 @@ Version-specific notes when moving between Hora releases. The general
 procedure (pull the new image, recreate the container, history lives on the
 `hora-data` volume) is in the [upgrading guide](https://uplg.github.io/hora/upgrading/).
 
+## 0.13.1 → 0.14.0
+
+No migration. Two new optional keys, `gitea` and `forgejo` in a monitor's
+`release`: deploy the binary before a config that sets them
+(`deny_unknown_fields`). A `release` with `github` loads and behaves as
+before. One change without a key being set:
+
+- **MQTT monitors reconnect with a backoff.** After a lost connection the
+  attempts come about 1, 2, 4, 8 and 16 s apart, then every 15 to 30 s,
+  where they came every second. A broker back after a minute or more is
+  found again up to 30 s later than before; a monitor's `interval_secs`
+  and its failure threshold decide as always when that counts as down.
+
+Then pull the new image and recreate the container.
+
 ## 0.13.0 → 0.13.1
 
 No migration and no new config key. One thing is refused that loaded

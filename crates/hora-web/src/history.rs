@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 
 use crate::layout::Chrome;
 use crate::page::{Document, glyph, raw, state};
-use maud::{Markup, html};
+use maud::{Html, html};
 
 /// The `/history` page; rows are pre-formatted [`IncidentRow`]s.
 pub(crate) struct HistoryTemplate {
@@ -234,14 +234,14 @@ pub(crate) struct IncidentTemplate {
     /// The markdown post-mortem, shown in a copyable block.
     pub(crate) markdown: String,
     /// The owl: awake while it is down, asleep once it is over.
-    pub(crate) owl: Markup,
+    pub(crate) owl: Html,
     /// The raw verdict, for the operator (the visitor reads it humanized).
     pub(crate) operator: bool,
 }
 
 impl IncidentTemplate {
     /// The account: the first failed answer, the probable cause, the operator's note.
-    fn what_happened(&self) -> Markup {
+    fn what_happened(&self) -> Html {
         let row = &self.row;
         html! {
             h2 { "What happened" }
@@ -257,7 +257,7 @@ impl IncidentTemplate {
     }
 
     /// The outage as moments: down, what changed just before, up again or still down.
-    fn timeline(&self) -> Markup {
+    fn timeline(&self) -> Html {
         let row = &self.row;
         html! {
             h2 { "Timeline" }
@@ -305,7 +305,7 @@ impl IncidentTemplate {
     }
 
     /// The figures beside the account.
-    fn facts(&self) -> Markup {
+    fn facts(&self) -> Html {
         let row = &self.row;
         html! {
             div.facts { dl {

@@ -822,7 +822,9 @@ fn monitor_debug_redacts_query_secrets() {
 
     // The release watch's version endpoint is redacted the same way.
     monitor.release = Some(ReleaseWatch {
-        github: "a/b".to_owned(),
+        github: Some("a/b".to_owned()),
+        gitea: None,
+        forgejo: None,
         current: None,
         current_url: Some("https://x.example/version?token=s3cret".to_owned()),
         current_query: Some(Parsed::new("$.version")),
@@ -2275,6 +2277,91 @@ fn domain_expiry_must_be_a_bare_domain_and_is_lowercased() {
     assert_eq!(config.alerts.domain_expiry_days, 14);
 }
 
+/// A monitor with `release`, as the release tests write it.
+fn watching(release: &str) -> String {
+    format!(
+        r#"
+            [page]
+            [server]
+            [[monitors]]
+            id = "chat"
+            name = "Chat"
+            target = "https://chat.example.com"
+            interval_secs = 60
+            release = {release}
+        "#
+    )
+}
+
+#[test]
+fn release_names_its_project_on_one_forge() {
+    let cfg = watching;
+    // On a Gitea or Forgejo instance, by the repository's address; the
+    // instance may be served under a path.
+    let upstream = |release: &str| {
+        let config = super::parse(&cfg(release)).expect(release);
+        let watch = config.monitors[0].release.as_ref().expect("release");
+        watch.upstream().expect("an upstream")
+    };
+    let Upstream::Forge(codeberg) =
+        upstream(r#"{ forgejo = "https://codeberg.org/forgejo/forgejo/", current = "v17.0.3" }"#)
+    else {
+        panic!("a forge");
+    };
+    assert_eq!(codeberg.project, "forgejo/forgejo");
+    assert_eq!(codeberg.page, "https://codeberg.org/forgejo/forgejo");
+    assert_eq!(
+        codeberg.api,
+        "https://codeberg.org/api/v1/repos/forgejo/forgejo"
+    );
+    let nested = upstream(
+        r#"{ gitea = "http://git.lan:3000/forge/infra/tools", current_url = "http://tools.lan/version" }"#,
+    );
+    assert_eq!(nested.project(), "infra/tools");
+    assert_eq!(nested.key(), "http://git.lan:3000/forge/infra/tools");
+    let Upstream::Forge(nested) = nested else {
+        panic!("a forge");
+    };
+    assert_eq!(
+        nested.api,
+        "http://git.lan:3000/forge/api/v1/repos/infra/tools"
+    );
+    let github = upstream(r#"{ github = "a/b", current = "1" }"#);
+    assert_eq!((github.project(), github.key()), ("a/b", "a/b"));
+
+    for (bad, reason) in [
+        (r#"{ current = "1" }"#, "exactly one of `github`"),
+        (
+            r#"{ github = "a/b", forgejo = "https://codeberg.org/a/b", current = "1" }"#,
+            "exactly one of `github`",
+        ),
+        (
+            r#"{ gitea = "https://a.example/a/b", forgejo = "https://b.example/a/b", current = "1" }"#,
+            "exactly one of `github`",
+        ),
+        (r#"{ forgejo = "a/b", current = "1" }"#, "release.forgejo"),
+        (
+            r#"{ gitea = "https://gitea.example.com/repo", current = "1" }"#,
+            "release.gitea must be the repository's address",
+        ),
+        (
+            r#"{ gitea = "https://user:pw@gitea.example.com/a/b", current = "1" }"#,
+            "release.gitea",
+        ),
+        (
+            r#"{ forgejo = "https://codeberg.org/a/b?tab=releases", current = "1" }"#,
+            "release.forgejo",
+        ),
+        (
+            r#"{ forgejo = "ssh://git@codeberg.org/a/b", current = "1" }"#,
+            "release.forgejo",
+        ),
+    ] {
+        let err = super::parse(&cfg(bad)).unwrap_err().to_string();
+        assert!(err.contains(reason), "{bad}: {err}");
+    }
+}
+
 #[test]
 fn release_names_a_project_and_one_source_for_the_running_version() {
     let cfg = |release: &str| {
@@ -2298,7 +2385,7 @@ fn release_names_a_project_and_one_source_for_the_running_version() {
     ))
     .expect("a literal version");
     let release = config.monitors[0].release.as_ref().expect("release");
-    assert_eq!(release.github, "matrix-construct/tuwunel");
+    assert_eq!(release.github.as_deref(), Some("matrix-construct/tuwunel"));
     assert_eq!(release.current.as_deref(), Some("v1.9.1"));
     super::parse(&cfg(
             r#"{ github = "element-hq/element-web", current_url = "https://chat.example.com/version" }"#,
@@ -2315,7 +2402,7 @@ fn release_names_a_project_and_one_source_for_the_running_version() {
             r#"{ github = "https://github.com/a/b", current = "1" }"#,
             "owner/repo",
         ),
-        (r#"{ github = "a/b" }"#, "exactly one of"),
+        (r#"{ github = "a/b" }"#, "exactly one of `current`"),
         (
             r#"{ github = "a/b", current = "1", current_url = "https://x.example" }"#,
             "exactly one of",

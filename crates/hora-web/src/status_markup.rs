@@ -1,7 +1,7 @@
 //! The status page's markup (whole, or one group's): what `status_page`
 //! worked out, written down.
 
-use maud::{Markup, PreEscaped, html};
+use maud::{Html, html};
 
 use crate::page::{Document, glyph, icon, raw, state};
 use crate::status_page::{Callout, GroupBlock, LocalNotice, Row, StatusPage};
@@ -30,7 +30,7 @@ fn services(count: usize) -> &'static str {
 
 /// A note above or below the headline: a shape, a title, a body, a date. An
 /// announcement may have no body; a maintenance note always has its line.
-fn callout(note: &Callout, class: &str, shape: &str, id: Option<&str>, body: bool) -> Markup {
+fn callout(note: &Callout, class: &str, shape: &str, id: Option<&str>, body: bool) -> Html {
     html! {
         div class={ "callout " (class) } role="note" id=[id] {
             (glyph(shape))
@@ -43,7 +43,7 @@ fn callout(note: &Callout, class: &str, shape: &str, id: Option<&str>, body: boo
 
 impl StatusTemplate<'_> {
     /// Nothing configured yet: how to start.
-    fn nothing(&self) -> Markup {
+    fn nothing(&self) -> Html {
         html! {
             section.screen aria-labelledby="h" {
                 div.first {
@@ -66,14 +66,14 @@ impl StatusTemplate<'_> {
     }
 
     /// Everything here is private: the door, and its keyhole.
-    fn door(&self) -> Markup {
+    fn door(&self) -> Html {
         let (chrome, page) = (&self.chrome, &self.page);
         let bad = page.bad_token;
         html! {
             section.screen aria-labelledby="h" {
                 div.door {
                     div.side {
-                        (PreEscaped(TRAIL))
+                        (Html::from_already_escaped_const(TRAIL))
                         div.id {
                             img src={ "/assets/mark.svg?v=" (chrome.v) } alt="" width="88" height="88";
                             p.name {
@@ -113,7 +113,7 @@ impl StatusTemplate<'_> {
     }
 
     /// The headline: the owl, the sentence, the window under way, the chips.
-    fn hero(&self) -> Markup {
+    fn hero(&self) -> Html {
         let page = &self.page;
         html! {
             section class={ "hero " (page.state) } aria-labelledby="h" {
@@ -155,7 +155,7 @@ impl StatusTemplate<'_> {
 
     /// A down seen from this node only: said to everyone, explained to the
     /// operator.
-    fn local(&self, local: &LocalNotice<'_>) -> Markup {
+    fn local(&self, local: &LocalNotice<'_>) -> Html {
         html! {
             div.callout.info role="note" id="local" {
                 (glyph("info"))
@@ -203,7 +203,7 @@ impl StatusTemplate<'_> {
     }
 
     /// What is down or slow, above everything else.
-    fn attention(&self) -> Markup {
+    fn attention(&self) -> Html {
         let (page, q) = (&self.page, raw(self.chrome.q()));
         html! {
             section.section.near aria-labelledby="attention" {
@@ -246,7 +246,7 @@ impl StatusTemplate<'_> {
     }
 
     /// At scale: a group a disclosure, folded when all is well.
-    fn folded(&self, group: &GroupBlock<'_>) -> Markup {
+    fn folded(&self, group: &GroupBlock<'_>) -> Html {
         let (page, q) = (&self.page, raw(self.chrome.q()));
         html! {
             li { details open[group.open] {
@@ -300,7 +300,7 @@ impl StatusTemplate<'_> {
 
     /// A service's full row: its state, its last day of answer times, its
     /// daily bar.
-    fn full_row(&self, row: &Row<'_>) -> Markup {
+    fn full_row(&self, row: &Row<'_>) -> Html {
         let href = html! { "/monitor/" (row.href_id) (raw(self.chrome.q())) };
         html! {
             li { div class={ "row " (row.state) } {
@@ -319,7 +319,7 @@ impl StatusTemplate<'_> {
     }
 
     /// Every service, by group.
-    fn all_services(&self) -> Markup {
+    fn all_services(&self) -> Html {
         let (page, q) = (&self.page, raw(self.chrome.q()));
         html! {
             section.section aria-labelledby="all" {
@@ -379,7 +379,7 @@ impl StatusTemplate<'_> {
     }
 
     /// The latest incidents, and who keeps watch.
-    fn below(&self) -> Markup {
+    fn below(&self) -> Html {
         let (page, q) = (&self.page, raw(self.chrome.q()));
         html! {
             @if !page.recent.is_empty() {
@@ -434,7 +434,7 @@ impl StatusTemplate<'_> {
     }
 
     /// The page with something to show.
-    fn status(&self) -> Markup {
+    fn status(&self) -> Html {
         let page: &StatusPage<'_> = &self.page;
         html! {
             @if let Some(update) = &page.update {

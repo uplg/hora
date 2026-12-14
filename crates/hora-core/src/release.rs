@@ -1,18 +1,23 @@
 //! Upstream release watch ("owner/repo v1.9.2 is out (running v1.9.1)").
 //!
-//! A monitor says which GitHub project it runs (`release.github`) and how the
-//! running version is known: written down, or asked of the service itself. The
-//! project's latest published release comes from GitHub's REST API, which
-//! leaves drafts and prereleases out by itself. Anonymous calls are allowed 60
-//! an hour per address, so the watcher gates on the stored `checked_at`
-//! rather than asking on each tick.
+//! A monitor says which project it runs - on GitHub (`release.github`) or on
+//! a Gitea or Forgejo instance (`release.gitea`, `release.forgejo`) - and how
+//! the running version is known: written down, or asked of the service itself.
+//! The project's latest published release comes from the forge's REST API,
+//! which leaves drafts and prereleases out by itself. GitHub allows anonymous
+//! calls 60 an hour per address, so the watcher gates on the stored
+//! `checked_at` rather than asking on each tick.
+//!
+//! Gitea and Forgejo speak one API. A repository there that publishes no
+//! release (many only push tags) is watched by its tags instead: the highest
+//! one that is a plain version.
 
 use crate::db::Store;
 use hora_notify::Event;
 use serde_json_path::JsonPath;
 use tracing::{info, warn};
 
-use crate::config::{Config, Parsed, ReleaseWatch};
+use crate::config::{Config, ForgeRepo, Parsed, ReleaseWatch, Upstream};
 use crate::db;
 use crate::http::{MAX_JSON_BYTES, get_json_following, read_all_capped};
 use crate::notifications::Notifiers;
@@ -20,17 +25,22 @@ use crate::notifications::Notifiers;
 /// GitHub's REST API, repositories.
 const API: &str = "https://api.github.com/repos";
 
-/// How many redirects to follow: GitHub answers a renamed or transferred
+/// How many redirects to follow: the forges answer a renamed or transferred
 /// repository with a 301 (followed by hand, whatever the client's policy).
 const MAX_REDIRECTS: usize = 3;
+
+/// How many of a repository's tags are read when it publishes no release:
+/// one page, the most a Gitea or Forgejo instance gives by default. They come
+/// newest first, so the highest version is among them.
+const TAGS_READ: usize = 50;
 
 /// The longest text taken for a version: an answer that is not a version (an
 /// HTML error page) must not end up whole in an alert.
 const MAX_VERSION_LEN: usize = 64;
 
-/// Ask GitHub for a project's latest release at most this often. Under the
+/// Ask a forge for a project's latest release at most this often. Under the
 /// watcher's 12-hour tick, so every tick asks; over a restart loop, so a
-/// crashing daemon does not spend the anonymous API's 60 requests an hour.
+/// crashing daemon does not spend GitHub's 60 anonymous requests an hour.
 const RELEASE_CHECK_SECS: i64 = 6 * 3600;
 
 /// A published release: its tag, the page that carries its notes, and the
@@ -42,7 +52,23 @@ pub(crate) struct Release {
     pub notes: String,
 }
 
-/// The latest published release of `project` (`owner/repo`).
+/// The latest published release of the project at `upstream`.
+///
+/// # Errors
+///
+/// Returns an error if the lookup fails or the project has nothing to tell a
+/// version by: see [`latest`] and [`latest_on_forge`].
+pub(crate) async fn latest_of(
+    client: &reqwest::Client,
+    upstream: &Upstream,
+) -> anyhow::Result<Release> {
+    match upstream {
+        Upstream::GitHub(project) => latest(client, project).await,
+        Upstream::Forge(repo) => latest_on_forge(client, repo).await,
+    }
+}
+
+/// The latest published release of `project` (`owner/repo`) on GitHub.
 ///
 /// # Errors
 ///
@@ -68,7 +94,81 @@ pub(crate) async fn latest(client: &reqwest::Client, project: &str) -> anyhow::R
     release_of(&body).ok_or_else(|| anyhow::anyhow!("no tag_name in GitHub's answer"))
 }
 
-/// The tag, page and notes of a release object of GitHub's API.
+/// The latest published release of a repository on a Gitea or Forgejo
+/// instance, or the highest of its version tags when it publishes none.
+///
+/// # Errors
+///
+/// Returns an error if the lookup fails (network, an unknown repository, an
+/// address that is not a Gitea or Forgejo instance) or the repository has
+/// neither a published release nor a tag that is a plain version.
+pub(crate) async fn latest_on_forge(
+    client: &reqwest::Client,
+    repo: &ForgeRepo,
+) -> anyhow::Result<Release> {
+    let headers = [(reqwest::header::ACCEPT.as_str(), "application/json")];
+    let url = format!("{}/releases/latest", repo.api);
+    match get_json_following(client, &url, &headers, MAX_REDIRECTS).await? {
+        Ok(body) => {
+            return release_of(&body)
+                .ok_or_else(|| anyhow::anyhow!("no tag_name in the answer of {url}"));
+        }
+        // No published release, no such repository, or an instance older
+        // than this endpoint: the tags tell which.
+        Err(reqwest::StatusCode::NOT_FOUND) => {}
+        Err(status) => anyhow::bail!("{url} answered HTTP {status}"),
+    }
+    let url = format!("{}/tags?limit={TAGS_READ}", repo.api);
+    let body = match get_json_following(client, &url, &headers, MAX_REDIRECTS).await? {
+        Ok(body) => body,
+        Err(reqwest::StatusCode::NOT_FOUND) => anyhow::bail!(
+            "no such repository at {} (or not a Gitea or Forgejo instance)",
+            repo.page
+        ),
+        Err(status) => anyhow::bail!("{url} answered HTTP {status}"),
+    };
+    let tag = highest_tag(&body)
+        .ok_or_else(|| anyhow::anyhow!("no published release and no version tag"))?;
+    Ok(Release {
+        url: format!("{}/src/tag/{tag}", repo.page),
+        tag,
+        notes: String::new(),
+    })
+}
+
+/// The highest version among the tags of a Gitea or Forgejo tag list: only
+/// tags that are a plain version count (`v1.9.2`, `34.1.0`), so that neither
+/// a prerelease (`v2.0.0-rc1`) nor a marker (`2025.1-eom`) passes for one.
+fn highest_tag(body: &serde_json::Value) -> Option<String> {
+    body.as_array()?
+        .iter()
+        .take(TAGS_READ)
+        .filter_map(|tag| tag.get("name")?.as_str())
+        .filter(|name| name.len() <= MAX_VERSION_LEN)
+        .filter_map(|name| plain_version(name).map(|version| (version, name)))
+        .reduce(|highest, tag| {
+            if is_higher(&tag.0, &highest.0) {
+                tag
+            } else {
+                highest
+            }
+        })
+        .map(|(_, name)| name.to_owned())
+}
+
+/// The numbers of a tag that is nothing but a version: an optional `v`, then
+/// dotted numbers to the end.
+fn plain_version(tag: &str) -> Option<Vec<u64>> {
+    let digits = tag.strip_prefix(['v', 'V']).unwrap_or(tag);
+    let dotted = !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && !digits.starts_with('.')
+        && !digits.ends_with('.');
+    dotted.then(|| numbers(tag)).flatten()
+}
+
+/// The tag, page and notes of a release object of GitHub's API - and of
+/// Gitea's and Forgejo's, which name these fields the same.
 fn release_of(body: &serde_json::Value) -> Option<Release> {
     let tag = body.get("tag_name")?.as_str()?.trim();
     let url = body.get("html_url")?.as_str()?;
@@ -133,16 +233,20 @@ fn version_in(body: &str, query: Option<&JsonPath>) -> Option<String> {
 /// alert to look at than a release missed.
 pub(crate) fn is_newer(latest: &str, current: &str) -> bool {
     match (numbers(latest), numbers(current)) {
-        (Some(latest), Some(current)) => {
-            let width = latest.len().max(current.len());
-            let padded = |mut version: Vec<u64>| {
-                version.resize(width, 0);
-                version
-            };
-            padded(latest) > padded(current)
-        }
+        (Some(latest), Some(current)) => is_higher(&latest, &current),
         _ => latest.trim() != current.trim(),
     }
+}
+
+/// Whether the numbers of one version are above another's, the shorter one
+/// read with zeros after it ("1.9" is "1.9.0").
+fn is_higher(version: &[u64], than: &[u64]) -> bool {
+    let width = version.len().max(than.len());
+    let at = |numbers: &[u64], index: usize| numbers.get(index).copied().unwrap_or(0);
+    (0..width)
+        .map(|index| at(version, index).cmp(&at(than, index)))
+        .find(|order| order.is_ne())
+        .is_some_and(std::cmp::Ordering::is_gt)
 }
 
 /// The leading dotted numbers of a version, past an optional `v`.
@@ -186,18 +290,23 @@ pub(crate) async fn check_releases(
                 continue;
             }
         };
-        // A changed `release.github` in the config asks again immediately.
-        let stored = stored.filter(|stored| stored.project == watch.github);
+        // Validation leaves no watch without its one upstream.
+        let Some(upstream) = watch.upstream() else {
+            continue;
+        };
+        let project = upstream.project();
+        // Another project in the config asks again immediately.
+        let stored = stored.filter(|stored| stored.project == upstream.key());
         let (latest, url, alerted) = match stored {
             Some(stored) if now - stored.checked_at < RELEASE_CHECK_SECS => {
                 (stored.latest, stored.url, stored.notified)
             }
-            stored => match crate::release::latest(client, &watch.github).await {
+            stored => match crate::release::latest_of(client, &upstream).await {
                 Ok(release) => {
                     if let Err(err) = db::upsert_release_watch(
                         store,
                         &monitor.id,
-                        &watch.github,
+                        upstream.key(),
                         &release.tag,
                         &release.url,
                         now,
@@ -206,11 +315,11 @@ pub(crate) async fn check_releases(
                     {
                         warn!(monitor = %monitor.id, "failed to store release watch: {err:#}");
                     }
-                    info!(monitor = %monitor.id, project = %watch.github, latest = %release.tag, "checked latest release");
+                    info!(monitor = %monitor.id, project = %upstream.key(), latest = %release.tag, "checked latest release");
                     (release.tag, release.url, stored.and_then(|s| s.notified))
                 }
                 Err(err) => {
-                    warn!(monitor = %monitor.id, project = %watch.github, "release check failed: {err:#}");
+                    warn!(monitor = %monitor.id, project = %upstream.key(), "release check failed: {err:#}");
                     continue;
                 }
             },
@@ -230,7 +339,7 @@ pub(crate) async fn check_releases(
         }
         let event = Event::ReleaseAvailable(hora_notify::Release {
             monitor: &monitor.name,
-            project: &watch.github,
+            project,
             current: &current,
             latest: &latest,
             url: &url,
@@ -258,6 +367,12 @@ pub mod fuzz {
     #[must_use]
     pub fn release_of(body: &serde_json::Value) -> Option<(String, String, String)> {
         super::release_of(body).map(|release| (release.tag, release.url, release.notes))
+    }
+
+    /// [`super::highest_tag`].
+    #[must_use]
+    pub fn highest_tag(body: &serde_json::Value) -> Option<String> {
+        super::highest_tag(body)
     }
 
     /// [`super::version_in`].
@@ -325,6 +440,129 @@ mod tests {
         check_releases(&store, &working, &notifier, &client, now).await;
         assert_eq!(crate::testing::events(&posts), ["release_available"]);
         assert_eq!(recorded().await.as_deref(), Some("v1.9.2"));
+    }
+
+    /// A Gitea or Forgejo instance on 127.0.0.1 answering each path of its
+    /// API with what `routes` holds, and a 404 otherwise. Returns its address.
+    async fn forge(routes: &'static [(&'static str, &'static str)]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = vec![0; 4096];
+                let read = stream.read(&mut request).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..read]).into_owned();
+                let path = request.split(' ').nth(1).unwrap_or_default();
+                let (status, body) = routes
+                    .iter()
+                    .find(|(route, _)| *route == path)
+                    .map_or(("404 Not Found", r#"{"message":"not found"}"#), |route| {
+                        ("200 OK", route.1)
+                    });
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+        address
+    }
+
+    fn repo(instance: &str) -> ForgeRepo {
+        let watch = ReleaseWatch {
+            github: None,
+            gitea: None,
+            forgejo: Some(format!("{instance}/forgejo/forgejo")),
+            current: Some("v1".to_owned()),
+            current_url: None,
+            current_query: None,
+        };
+        match watch.upstream() {
+            Some(Upstream::Forge(repo)) => repo,
+            other => panic!("not a forge: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_forge_tells_its_latest_release() {
+        let instance = forge(&[(
+            "/api/v1/repos/forgejo/forgejo/releases/latest",
+            r#"{"tag_name":"v17.0.3","html_url":"https://codeberg.org/forgejo/forgejo/releases/tag/v17.0.3","body":"notes","draft":false,"prerelease":false}"#,
+        )])
+        .await;
+        let client = crate::http::client(None).unwrap();
+        let release = latest_on_forge(&client, &repo(&instance)).await.unwrap();
+        assert_eq!(release.tag, "v17.0.3");
+        assert_eq!(
+            release.url,
+            "https://codeberg.org/forgejo/forgejo/releases/tag/v17.0.3"
+        );
+    }
+
+    /// What opendev.org answers for the repositories of `OpenStack`: no release at
+    /// all, and tags in no order of version.
+    #[tokio::test]
+    async fn a_forge_without_releases_is_watched_by_its_tags() {
+        let instance = forge(&[(
+            "/api/v1/repos/forgejo/forgejo/tags?limit=50",
+            r#"[{"name":"34.1.0"},{"name":"32.3.0"},{"name":"2025.1-eom"},{"name":"35.0.0rc1"},{"name":"34.0.0"}]"#,
+        )])
+        .await;
+        let client = crate::http::client(None).unwrap();
+        let release = latest_on_forge(&client, &repo(&instance)).await.unwrap();
+        assert_eq!(release.tag, "34.1.0");
+        assert_eq!(
+            release.url,
+            format!("{instance}/forgejo/forgejo/src/tag/34.1.0")
+        );
+        assert_eq!(release.notes, "");
+    }
+
+    #[tokio::test]
+    async fn a_forge_with_nothing_to_watch_says_which() {
+        let client = crate::http::client(None).unwrap();
+        let unknown = forge(&[]).await;
+        let err = latest_on_forge(&client, &repo(&unknown)).await.unwrap_err();
+        assert!(err.to_string().contains("no such repository"), "{err}");
+
+        let untagged = forge(&[(
+            "/api/v1/repos/forgejo/forgejo/tags?limit=50",
+            r#"[{"name":"nightly"}]"#,
+        )])
+        .await;
+        let err = latest_on_forge(&client, &repo(&untagged))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no version tag"), "{err}");
+    }
+
+    #[test]
+    fn the_highest_tag_is_a_plain_version() {
+        let tags = |names: &[&str]| {
+            let tags: Vec<_> = names
+                .iter()
+                .map(|name| serde_json::json!({ "name": name, "id": "abc" }))
+                .collect();
+            highest_tag(&serde_json::Value::Array(tags))
+        };
+        assert_eq!(
+            tags(&["v1.9.2", "v1.10.0", "v1.9.10"]).as_deref(),
+            Some("v1.10.0")
+        );
+        // Neither a prerelease nor a marker passes for a version.
+        assert_eq!(
+            tags(&["v2.0.0-rc1", "2025.1-eom", "v1.9", "1.8.7"]).as_deref(),
+            Some("v1.9")
+        );
+        // Of two spellings of one version, the first listed (the newest).
+        assert_eq!(tags(&["1.9", "v1.9.0"]).as_deref(), Some("1.9"));
+        assert_eq!(tags(&["nightly", "v", "1.", ".1", "v1..2"]), None);
+        assert_eq!(tags(&[]), None);
+        assert_eq!(highest_tag(&serde_json::json!({ "message": "x" })), None);
+        assert_eq!(highest_tag(&serde_json::json!([{ "name": 1 }, "x"])), None);
     }
 
     #[test]
