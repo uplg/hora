@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-14
+
+The upstream release watch leaves GitHub: a monitor can name a project on a
+Gitea or a Forgejo instance, and one that only pushes tags is watched by
+them. Every dependency is at its latest, which changes how MQTT monitors
+reconnect. No migration.
+
 ### Added
 
 - **Upstream releases on Gitea and Forgejo.** `release` on a monitor takes
@@ -2226,7 +2233,8 @@ Initial release.
   amd64/arm64), with GitHub Actions for CI (fmt, clippy, tests, cargo-deny) and
   publishing to GHCR.
 
-[Unreleased]: https://github.com/uplg/hora/compare/v0.13.1...HEAD
+[Unreleased]: https://github.com/uplg/hora/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/uplg/hora/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/uplg/hora/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/uplg/hora/compare/v0.12.3...v0.13.0
 [0.12.3]: https://github.com/uplg/hora/compare/v0.12.2...v0.12.3
