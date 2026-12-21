@@ -1,6 +1,8 @@
 //! ICMP echo (ping) checks.
 
 use super::FailureKind;
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use socket2::Type;
 use surge_ping::{
     Client as PingClient, Config as PingConfig, ICMP, IcmpPacket, PingIdentifier, PingSequence,
@@ -29,9 +31,10 @@ pub(super) async fn icmp_family(
     spec: &IcmpSpec,
     family: Option<Family>,
 ) -> Outcome {
-    // Resolution counts against the monitor's timeout, like the probe: a
+    // Resolution counts against the monitor's timeout, with the probe: a
     // resolver that never answers must not park this monitor's loop.
-    let resolved = tokio::time::timeout(monitor.timeout(), resolve(&spec.target, family));
+    let deadline = tokio::time::Instant::now() + monitor.timeout();
+    let resolved = tokio::time::timeout_at(deadline, resolve(&spec.target, family));
     let Some(addr) = resolved.await.ok().flatten() else {
         return match family {
             Some(family) => Outcome::down(
@@ -59,9 +62,10 @@ pub(super) async fn icmp_family(
         }
     };
 
-    let mut pinger = client.pinger(addr, PingIdentifier(0)).await;
-    pinger.timeout(monitor.timeout());
-    match pinger.ping(PingSequence(0), &[0u8; 16]).await {
+    let (identifier, sequence) = next_echo();
+    let mut pinger = client.pinger(addr, identifier).await;
+    pinger.timeout(deadline.saturating_duration_since(tokio::time::Instant::now()));
+    match pinger.ping(sequence, &[0u8; 16]).await {
         // surge-ping also hands back the ICMP *errors* that quote our request
         // (destination unreachable, time exceeded...) as a "reply": only an
         // echo reply means the host answered.
@@ -87,6 +91,24 @@ fn socket_unavailable(err: &std::io::Error) -> Outcome {
     Outcome::down(
         FailureKind::Ping,
         format!("{SOCKET_UNAVAILABLE} ({err}); needs net.ipv4.ping_group_range or CAP_NET_RAW"),
+    )
+}
+
+/// The identifier and sequence number of the next echo request, unlike those
+/// of the requests before it. With a constant pair, wherever the socket sees
+/// every echo reply the host receives (a raw socket, macOS), the late answer
+/// to a probe that timed out would pass for the answer to the next one, or
+/// for that of another monitor on the same address. (Over a Linux datagram
+/// socket the kernel picks the identifier; the sequence is still ours.)
+fn next_echo() -> (PingIdentifier, PingSequence) {
+    static SENT: AtomicU32 = AtomicU32::new(0);
+    let sent = SENT.fetch_add(1, Ordering::Relaxed);
+    // The process id tells apart two instances counting from zero.
+    let [high, low, ..] = std::process::id().to_le_bytes();
+    let [a, b, c, d] = sent.to_be_bytes();
+    (
+        PingIdentifier(u16::from_be_bytes([a, b]) ^ u16::from_be_bytes([high, low])),
+        PingSequence(u16::from_be_bytes([c, d])),
     )
 }
 
@@ -162,6 +184,17 @@ mod tests {
         assert!(!unanswered().could_not_ping());
         assert!(super::super::family::combine(&unanswered(), &refused()).could_not_ping());
         assert!(!super::super::family::combine(&unanswered(), &unanswered()).could_not_ping());
+    }
+
+    #[test]
+    fn no_two_probes_send_the_same_echo() {
+        let sent: std::collections::HashSet<_> = (0..1000)
+            .map(|_| {
+                let (identifier, sequence) = next_echo();
+                (identifier.0, sequence.0)
+            })
+            .collect();
+        assert_eq!(sent.len(), 1000);
     }
 
     #[test]

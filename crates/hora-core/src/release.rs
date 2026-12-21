@@ -38,6 +38,10 @@ const TAGS_READ: usize = 50;
 /// HTML error page) must not end up whole in an alert.
 const MAX_VERSION_LEN: usize = 64;
 
+/// The longest address taken for a release's page: it is stored and sent in
+/// alerts like the version.
+const MAX_URL_LEN: usize = 2048;
+
 /// Ask a forge for a project's latest release at most this often. Under the
 /// watcher's 12-hour tick, so every tick asks; over a restart loop, so a
 /// crashing daemon does not spend GitHub's 60 anonymous requests an hour.
@@ -91,7 +95,7 @@ pub(crate) async fn latest(client: &reqwest::Client, project: &str) -> anyhow::R
         ),
         Err(status) => anyhow::bail!("GitHub answered HTTP {status}"),
     };
-    release_of(&body).ok_or_else(|| anyhow::anyhow!("no tag_name in GitHub's answer"))
+    release_of(&body).ok_or_else(|| anyhow::anyhow!("no usable tag_name in GitHub's answer"))
 }
 
 /// The latest published release of a repository on a Gitea or Forgejo
@@ -111,7 +115,7 @@ pub(crate) async fn latest_on_forge(
     match get_json_following(client, &url, &headers, MAX_REDIRECTS).await? {
         Ok(body) => {
             return release_of(&body)
-                .ok_or_else(|| anyhow::anyhow!("no tag_name in the answer of {url}"));
+                .ok_or_else(|| anyhow::anyhow!("no usable tag_name in the answer of {url}"));
         }
         // No published release, no such repository, or an instance older
         // than this endpoint: the tags tell which.
@@ -168,12 +172,14 @@ fn plain_version(tag: &str) -> Option<Vec<u64>> {
 }
 
 /// The tag, page and notes of a release object of GitHub's API - and of
-/// Gitea's and Forgejo's, which name these fields the same.
+/// Gitea's and Forgejo's, which name these fields the same. `None` without a
+/// tag, or with one too long to be a version.
 fn release_of(body: &serde_json::Value) -> Option<Release> {
     let tag = body.get("tag_name")?.as_str()?.trim();
     let url = body.get("html_url")?.as_str()?;
     let notes = body.get("body").and_then(serde_json::Value::as_str);
-    (!tag.is_empty()).then(|| Release {
+    let bounded = tag.len() <= MAX_VERSION_LEN && url.len() <= MAX_URL_LEN;
+    (!tag.is_empty() && bounded).then(|| Release {
         tag: tag.to_owned(),
         url: url.to_owned(),
         notes: notes.unwrap_or_default().to_owned(),
@@ -185,7 +191,8 @@ fn release_of(body: &serde_json::Value) -> Option<Release> {
 ///
 /// # Errors
 ///
-/// Returns an error if the service cannot be asked, or answers no version.
+/// Returns an error if the service cannot be asked, or answers no version. It
+/// names `current_url` with its secrets masked: these errors are logged.
 pub(crate) async fn running(
     client: &reqwest::Client,
     watch: &ReleaseWatch,
@@ -197,14 +204,18 @@ pub(crate) async fn running(
         // Config validation requires one of the two.
         anyhow::bail!("neither current nor current_url");
     };
-    let response = client.get(url).send().await?;
+    let shown = crate::config::redact_url_secrets(url);
+    let response =
+        client.get(url).send().await.map_err(|err| {
+            anyhow::Error::from(err.without_url()).context(format!("asking {shown}"))
+        })?;
     let status = response.status();
-    anyhow::ensure!(status.is_success(), "{url} answered HTTP {status}");
+    anyhow::ensure!(status.is_success(), "{shown} answered HTTP {status}");
     let body = read_all_capped(response, MAX_JSON_BYTES).await?;
     // A malformed query never gets here: validation refuses it at load.
     let query = watch.current_query.as_ref().and_then(Parsed::get);
     version_in(&String::from_utf8_lossy(&body), query)
-        .ok_or_else(|| anyhow::anyhow!("no version in the answer of {url}"))
+        .ok_or_else(|| anyhow::anyhow!("no version in the answer of {shown}"))
 }
 
 /// The version inside a service's answer: the first node `query` matches in a
@@ -230,10 +241,16 @@ fn version_in(body: &str, query: Option<&JsonPath>) -> Option<String> {
 /// "1.9.2 (a1b2c3)" are one version; "1.9" is "1.9.0"), which is what release
 /// tags and the versions services report agree on. When either side has no
 /// leading number ("release-42", "nightly"), any difference counts: better one
-/// alert to look at than a release missed.
+/// alert to look at than a release missed. With the same numbers, a release
+/// is newer than its own prereleases ("1.9.2" than "1.9.2-rc1").
 pub(crate) fn is_newer(latest: &str, current: &str) -> bool {
     match (numbers(latest), numbers(current)) {
-        (Some(latest), Some(current)) => is_higher(&latest, &current),
+        (Some(latest_numbers), Some(current_numbers)) => {
+            is_higher(&latest_numbers, &current_numbers)
+                || (!is_higher(&current_numbers, &latest_numbers)
+                    && is_prerelease(current)
+                    && !is_prerelease(latest))
+        }
         _ => latest.trim() != current.trim(),
     }
 }
@@ -249,14 +266,51 @@ fn is_higher(version: &[u64], than: &[u64]) -> bool {
         .is_some_and(std::cmp::Ordering::is_gt)
 }
 
-/// The leading dotted numbers of a version, past an optional `v`.
-fn numbers(version: &str) -> Option<Vec<u64>> {
+/// Whether what follows a version's numbers marks a prerelease: a known word
+/// ("-rc1", ".dev0", "-beta.2") or Python's short form ("0b3"). Anything else
+/// - a commit, a build number, a distribution - says nothing of the sort.
+fn is_prerelease(version: &str) -> bool {
+    const MARKERS: [&str; 9] = [
+        "alpha",
+        "beta",
+        "rc",
+        "pre",
+        "preview",
+        "prerelease",
+        "dev",
+        "nightly",
+        "snapshot",
+    ];
+    let (numbers, rest) = split_numbers(version);
+    let rest = rest.to_ascii_lowercase();
+    let (word, after) = {
+        let word = rest.trim_start_matches(['-', '_', '~']);
+        let end = word
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(word.len());
+        word.split_at(end)
+    };
+    let short = matches!(word, "a" | "b")
+        && rest.starts_with(word)
+        && !numbers.ends_with('.')
+        && after.starts_with(|c: char| c.is_ascii_digit());
+    short || MARKERS.contains(&word)
+}
+
+/// A version's leading digits and dots, past an optional `v`, and the rest.
+fn split_numbers(version: &str) -> (&str, &str) {
     let version = version.trim();
     let version = version.strip_prefix(['v', 'V']).unwrap_or(version);
     let end = version
         .find(|c: char| !c.is_ascii_digit() && c != '.')
         .unwrap_or(version.len());
-    let parts: Option<Vec<u64>> = version[..end]
+    version.split_at(end)
+}
+
+/// The leading dotted numbers of a version, past an optional `v`.
+fn numbers(version: &str) -> Option<Vec<u64>> {
+    let parts: Option<Vec<u64>> = split_numbers(version)
+        .0
         .trim_end_matches('.')
         .split('.')
         .map(|part| part.parse().ok())
@@ -391,6 +445,67 @@ pub mod fuzz {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_release_is_newer_than_its_prereleases() {
+        for running in [
+            "1.9.2-rc1",
+            "v1.9.2-beta.2",
+            "1.9.2.dev0",
+            "1.9.2b3",
+            "1.9.2-SNAPSHOT",
+            "1.9.2rc1 (a1b2c3)",
+        ] {
+            assert!(is_newer("v1.9.2", running), "{running}");
+            assert!(!is_newer("v1.9.1", running), "{running}");
+        }
+        // Not prereleases: a commit, a build, a distribution, a letter patch.
+        for running in [
+            "1.9.2 (b1b2c3)",
+            "1.9.2-1",
+            "1.9.2+rc",
+            "1.9.2-ubuntu",
+            "1.9.2-b12",
+            "1.9.2b",
+            "1.9.2-devel-libs",
+        ] {
+            assert!(!is_newer("v1.9.2", running), "{running}");
+        }
+        assert!(!is_newer("1.9.2-rc2", "1.9.2-rc1"));
+        assert!(!is_newer("1.9.2-rc1", "1.9.2"));
+    }
+
+    #[test]
+    fn a_release_too_long_to_be_one_is_refused() {
+        let release = |tag: &str, url: &str| {
+            release_of(&serde_json::json!({ "tag_name": tag, "html_url": url }))
+        };
+        assert!(release("v1.2.3", "https://x.example/r").is_some());
+        assert!(release(&"9".repeat(65), "https://x.example/r").is_none());
+        assert!(release("v1.2.3", &format!("https://x.example/{}", "r".repeat(3000))).is_none());
+    }
+
+    /// What goes wrong while asking the service is logged: never with the
+    /// credentials of its address.
+    #[tokio::test]
+    async fn an_error_never_shows_the_secrets_of_current_url() {
+        let refusing = crate::testing::webhook_refusing().await;
+        let closed = "http://127.0.0.1:1/hook".to_owned();
+        let client = crate::http::client(None).unwrap();
+        for (base, expected) in [(refusing, "HTTP 400"), (closed, "asking http")] {
+            let url = format!(
+                "{}?api_key=s3cr3t",
+                base.replace("http://", "http://user:hunter2@")
+            );
+            let mut config = watching("http://127.0.0.1:1/");
+            let mut watch = config.monitors.remove(0).release.unwrap();
+            watch.current = None;
+            watch.current_url = Some(url);
+            let err = format!("{:#}", running(&client, &watch).await.unwrap_err());
+            assert!(err.contains(expected), "{err}");
+            assert!(!err.contains("s3cr3t") && !err.contains("hunter2"), "{err}");
+        }
+    }
 
     fn watching(hook: &str) -> Config {
         crate::config::parse(&format!(

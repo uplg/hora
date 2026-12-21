@@ -2,16 +2,19 @@
 
 use super::FailureKind;
 use crate::status::CheckStatus;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
 use std::time::Instant;
 
 use hickory_resolver::TokioResolver;
-use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverConfig, ResolverOpts};
+use hickory_resolver::config::{
+    ConnectionConfig, NameServerConfig, ResolveHosts, ResolverConfig, ResolverOpts,
+};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::net::{DnsError, NetError};
+use hickory_resolver::proto::ProtoError;
 use hickory_resolver::proto::op::ResponseCode;
-use hickory_resolver::proto::rr::RecordType;
+use hickory_resolver::proto::rr::{Name, RecordType};
 
 use super::snapshot::{MAX_SNAPSHOT_BODY_CHARS, snippet};
 use super::{Outcome, millis, over_threshold};
@@ -34,12 +37,15 @@ pub(super) async fn dns(monitor: &Monitor, spec: &DnsSpec) -> Outcome {
         }
     };
 
+    let name = match absolute(&spec.target) {
+        Ok(name) => name,
+        Err(err) => {
+            return Outcome::down(FailureKind::DnsFailed, format!("DNS lookup failed: {err}"));
+        }
+    };
+
     let start = Instant::now();
-    let result = tokio::time::timeout(
-        monitor.timeout(),
-        resolver.lookup(spec.target.as_str(), record_type),
-    )
-    .await;
+    let result = tokio::time::timeout(monitor.timeout(), resolver.lookup(name, record_type)).await;
     let latency = millis(start.elapsed());
 
     match result {
@@ -61,33 +67,26 @@ pub(super) async fn dns(monitor: &Monitor, spec: &DnsSpec) -> Outcome {
             answers.sort();
             let answer = answers.join(",");
 
-            if let Some(expected) = &spec.expected {
-                // Both sides sorted: the assertion is order-insensitive, so
-                // rotation within a pinned record set never flaps.
-                let mut wanted: Vec<&str> = expected.split(',').map(str::trim).collect();
-                wanted.sort_unstable();
-                let wanted = wanted.join(",");
-                if answer != wanted {
-                    // The full (but still bounded) answer goes into the failure
-                    // snapshot - "what did it actually answer?" applies to DNS
-                    // pins too, and TXT answers rarely fit the inline reason.
-                    let snapshot: String = format!("DNS answer: {answer}")
-                        .chars()
-                        .take(MAX_SNAPSHOT_BODY_CHARS)
-                        .collect();
-                    // The answer is remote-controlled (TXT records run to tens of
-                    // KB and may span lines); snippet() bounds and single-lines it
-                    // exactly like an HTTP failure body.
-                    let answer = snippet(answer.as_bytes());
-                    return Outcome {
-                        status: CheckStatus::Down,
-                        latency_ms: Some(latency),
-                        status_code: None,
-                        error: Some(format!("expected {wanted}, got {answer}")),
-                        reason: Some(FailureKind::DnsMismatch),
-                        snapshot: Some(snapshot),
-                    };
-                }
+            if let Some(expected) = &spec.expected
+                && !same_answer(spec.record, &answer, expected)
+            {
+                // The full (but still bounded) answer goes into the failure
+                // snapshot - "what did it actually answer?" applies to DNS
+                // pins too, and TXT answers rarely fit the inline reason.
+                let snapshot =
+                    crate::bounded(&format!("DNS answer: {answer}"), MAX_SNAPSHOT_BODY_CHARS);
+                // The answer is remote-controlled (TXT records run to tens of
+                // KB and may span lines); snippet() bounds and single-lines it
+                // exactly like an HTTP failure body.
+                let answer = snippet(answer.as_bytes());
+                return Outcome {
+                    status: CheckStatus::Down,
+                    latency_ms: Some(latency),
+                    status_code: None,
+                    error: Some(super::clipped(format!("expected {expected}, got {answer}"))),
+                    reason: Some(FailureKind::DnsMismatch),
+                    snapshot: Some(snapshot),
+                };
             }
 
             Outcome::up(
@@ -102,6 +101,51 @@ pub(super) async fn dns(monitor: &Monitor, spec: &DnsSpec) -> Outcome {
         }
         Err(_elapsed) => Outcome::down(FailureKind::DnsTimeout, "DNS lookup timed out".to_owned()),
     }
+}
+
+/// The monitored name, absolute: the search list of `resolv.conf` does not
+/// apply, or a name that is gone could be answered for as
+/// `name.search.domain`.
+fn absolute(target: &str) -> Result<Name, ProtoError> {
+    let mut name = Name::from_utf8(target)?;
+    name.set_fqdn(true);
+    Ok(name)
+}
+
+/// Whether two comma-separated answers hold the same records, in any order:
+/// rotation within a pinned record set never flaps. Both sides are split the
+/// same way, so a record that itself holds commas (a DMARC policy with two
+/// addresses) compares piece by piece instead of never matching.
+fn same_answer(record: DnsRecord, answer: &str, expected: &str) -> bool {
+    let pieces = |list: &str| {
+        let mut pieces: Vec<String> = list
+            .split(',')
+            .map(|piece| normalized(record, piece))
+            .collect();
+        pieces.sort_unstable();
+        pieces
+    };
+    pieces(answer) == pieces(expected)
+}
+
+/// One piece of an answer the way DNS compares it: an address in its canonical
+/// form, names whatever their case and without the final dot. TXT data can be
+/// case-sensitive (a DKIM key, a verification token): only its outer space
+/// and final dot go.
+fn normalized(record: DnsRecord, piece: &str) -> String {
+    let piece = piece.trim();
+    if record == DnsRecord::Txt {
+        return piece.trim_end_matches('.').to_owned();
+    }
+    if let Ok(ip) = piece.parse::<IpAddr>() {
+        return ip.to_string();
+    }
+    // MX, SRV and SOA data hold names among numbers.
+    let words: Vec<String> = piece
+        .split_whitespace()
+        .map(|word| word.trim_end_matches('.').to_ascii_lowercase())
+        .collect();
+    words.join(" ")
 }
 
 /// The reason for a failed lookup. hickory's own `Display` of an empty answer
@@ -157,12 +201,15 @@ pub(super) fn record_type(record: DnsRecord) -> RecordType {
 /// parsed at config load). A fresh resolver per probe on purpose: a shared one
 /// would answer from its cache, and a DNS monitor must ask the server every
 /// time - so only the system configuration is shared (see [`system_conf`]).
+/// The hosts file is not read either, for the same reason: it would answer
+/// for a server that is down, or hide the very hijack a pin looks for.
 pub(super) fn resolver_for(custom: Option<SocketAddr>) -> anyhow::Result<TokioResolver> {
     let provider = TokioRuntimeProvider::default();
     let Some(addr) = custom else {
         let (config, options) = system_conf()?;
         let mut builder = TokioResolver::builder_with_config(config, provider);
         *builder.options_mut() = options;
+        builder.options_mut().use_hosts_file = ResolveHosts::Never;
         return Ok(builder.build()?);
     };
     // UDP first, TCP for answers too large for a datagram (a truncated
@@ -173,7 +220,9 @@ pub(super) fn resolver_for(custom: Option<SocketAddr>) -> anyhow::Result<TokioRe
     tcp.port = addr.port();
     let nameserver = NameServerConfig::new(addr.ip(), true, vec![udp, tcp]);
     let config = ResolverConfig::from_parts(None, vec![], vec![nameserver]);
-    Ok(TokioResolver::builder_with_config(config, provider).build()?)
+    let mut builder = TokioResolver::builder_with_config(config, provider);
+    builder.options_mut().use_hosts_file = ResolveHosts::Never;
+    Ok(builder.build()?)
 }
 
 /// The system resolver configuration (`/etc/resolv.conf` on Unix), read once:
@@ -195,7 +244,7 @@ mod tests {
     use hickory_resolver::net::NoRecords;
     use hickory_resolver::proto::op::{Message, Query};
     use hickory_resolver::proto::rr::rdata::TXT;
-    use hickory_resolver::proto::rr::{Name, RData, Record};
+    use hickory_resolver::proto::rr::{RData, Record};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     #[test]
@@ -214,6 +263,101 @@ mod tests {
             reason,
             "DNS lookup failed: server answered Server Failure (rcode 2)"
         );
+    }
+
+    #[test]
+    fn a_pinned_answer_compares_as_dns_does() {
+        use DnsRecord::{A, Aaaa, Cname, Mx, Txt};
+        for (record, answer, expected) in [
+            (A, "1.1.1.1,2.2.2.2", "2.2.2.2, 1.1.1.1"),
+            (Aaaa, "2001:db8::1", "2001:0DB8:0:0:0:0:0:1"),
+            (Cname, "www.example.com", "WWW.Example.com."),
+            (
+                Mx,
+                "10 mx.example.com.,20 b.example.com",
+                "20 B.example.com., 10 mx.example.com",
+            ),
+            // One record that holds a comma.
+            (
+                Txt,
+                "v=DMARC1; p=none; rua=mailto:a@example.com,mailto:b@example.com",
+                "v=DMARC1; p=none; rua=mailto:a@example.com,mailto:b@example.com",
+            ),
+        ] {
+            assert!(
+                same_answer(record, answer, expected),
+                "{answer} / {expected}"
+            );
+        }
+        for (record, answer, expected) in [
+            (A, "1.1.1.1", "1.1.1.1,2.2.2.2"),
+            (A, "6.6.6.6", "1.1.1.1"),
+            (A, "1.1.1.1,1.1.1.1", "1.1.1.1"),
+            // A token's case is part of it.
+            (Txt, "token=AbC", "token=abc"),
+        ] {
+            assert!(
+                !same_answer(record, answer, expected),
+                "{answer} / {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_server_answers_and_only_for_the_monitored_name() {
+        let resolver = resolver_for(Some("127.0.0.1:53".parse().unwrap())).unwrap();
+        assert_eq!(resolver.options().use_hosts_file, ResolveHosts::Never);
+        // The system configuration may be missing where tests run.
+        if let Ok(resolver) = resolver_for(None) {
+            assert_eq!(resolver.options().use_hosts_file, ResolveHosts::Never);
+        }
+        // Absolute: no search list is ever tried after it.
+        assert!(absolute("intranet").unwrap().is_fqdn());
+        assert_eq!(
+            absolute("a.example").unwrap(),
+            absolute("a.example.").unwrap()
+        );
+    }
+
+    /// A pinned answer that differs is down with a bounded, printable record
+    /// of what was answered.
+    #[tokio::test]
+    async fn a_mismatch_keeps_a_printable_answer() {
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            loop {
+                let (len, from) = udp.recv_from(&mut buf).await.unwrap();
+                let query = Message::from_vec(&buf[..len]).unwrap();
+                let mut reply = Message::response(query.metadata.id, query.metadata.op_code);
+                reply.queries.clone_from(&query.queries);
+                reply.add_answer(Record::from_rdata(
+                    query.queries[0].name().clone(),
+                    60,
+                    RData::TXT(TXT::try_new(std::iter::once(b"a\x1b[2Jb".to_vec())).unwrap()),
+                ));
+                udp.send_to(&reply.to_vec().unwrap(), from).await.unwrap();
+            }
+        });
+        let mut monitor =
+            Monitor::ad_hoc(crate::config::Kind::Dns, "txt.example".to_owned()).unwrap();
+        let crate::config::MonitorKind::Dns(spec) = &mut monitor.spec else {
+            panic!("a dns monitor");
+        };
+        spec.record = DnsRecord::Txt;
+        spec.resolver = Some(addr);
+        spec.expected = Some("ab".to_owned());
+        let spec = spec.clone();
+        let outcome = dns(&monitor, &spec).await;
+        assert_eq!(
+            outcome.reason,
+            Some(FailureKind::DnsMismatch),
+            "{outcome:?}"
+        );
+        let snapshot = outcome.snapshot.unwrap();
+        assert!(snapshot.starts_with("DNS answer: a"), "{snapshot:?}");
+        assert!(!snapshot.contains('\x1b'), "{snapshot:?}");
     }
 
     /// A custom resolver whose UDP answer is truncated (a long TXT set) gets

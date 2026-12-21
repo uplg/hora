@@ -451,17 +451,30 @@ fn validate_http_request(monitor: &RawMonitor) -> anyhow::Result<()> {
     // reqwest gives the proxy hop the same TLS setup as the target: through
     // an https proxy, its certificate - and the credentials sent to it -
     // would go unverified too.
-    let https_proxy = monitor
-        .proxy
-        .as_deref()
-        .and_then(|proxy| proxy.get(..8))
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"));
+    let is_https = |url: &str| {
+        url.get(..8)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+    };
+    let https_proxy = monitor.proxy.as_deref().is_some_and(is_https);
     anyhow::ensure!(
         !(monitor.ignore_tls == Some(true) && https_proxy),
         "monitor {}: ignore_tls cannot go through an https proxy (its certificate would \
          not be verified either)",
         monitor.id
     );
+    // The certificate is read by a TLS dial of its own, which cannot tunnel
+    // through a TLS proxy (see `crate::tunnel`).
+    if https_proxy
+        && monitor.check_cert != Some(false)
+        && (monitor.check_cert == Some(true) || is_https(&monitor.target))
+    {
+        tracing::warn!(
+            "monitor {}: the certificate cannot be read through an https:// proxy, so its \
+             expiry (and cert_pin) will not be watched; use an http:// or socks5:// proxy, \
+             or set check_cert = false",
+            monitor.id
+        );
+    }
     let Some(method) = &monitor.method else {
         return Ok(());
     };

@@ -222,12 +222,13 @@ impl BrokerState {
         &self,
         spec: &MqttSpec,
         now: Instant,
-        grace: Duration,
+        grace: Grace,
         cache: &mut Option<ContentCache>,
     ) -> Option<Outcome> {
         let Some(client) = self.client.get().filter(|c| c.is_connected()) else {
             // Never connected yet: still starting up, within the grace.
-            if self.connected_at().is_none() && settling(Some(self.started), now, grace) {
+            if self.connected_at().is_none() && settling(Some(self.started), now, grace.connection)
+            {
                 return None;
             }
             return Some(Outcome::down(
@@ -255,7 +256,12 @@ impl BrokerState {
         // Right after a (re)connect the cache is empty: a retained topic
         // arrives with the subscription, a periodic one only when next
         // published. Nothing to judge yet is no verdict, within the grace.
-        if (!allowed || message.is_none()) && settling(self.connected_at(), now, grace) {
+        let waited_for = if allowed {
+            grace.message
+        } else {
+            grace.connection
+        };
+        if (!allowed || message.is_none()) && settling(self.connected_at(), now, waited_for) {
             return None;
         }
         if !allowed {
@@ -274,15 +280,28 @@ fn settling(since: Option<Instant>, now: Instant, grace: Duration) -> bool {
     since.is_some_and(|since| now.saturating_duration_since(since) < grace)
 }
 
-/// How long after a (re)connect a monitor with no message yet is not judged:
-/// one check interval, or `max_age_secs` when that is shorter - a periodic
-/// topic is due within it anyway.
+/// How long a monitor is left unjudged while what it reads is on its way (see
+/// [`grace`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Grace {
+    /// For the broker: its first connection, and the subscription.
+    connection: Duration,
+    /// For the topic's first message after a (re)connect.
+    message: Duration,
+}
+
+/// The grace of a monitor checked every `interval_secs`. The connection gets
+/// one interval, or `max_age_secs` when that is shorter: a broker that does
+/// not answer must not hide behind a topic published once a day. The first
+/// message gets `max_age_secs` when set - how rarely the topic may be
+/// published, whatever the interval it is read at - and one interval without.
 #[must_use]
-pub fn grace(interval_secs: u64, spec: &MqttSpec) -> Duration {
-    Duration::from_secs(
-        spec.max_age_secs
-            .map_or(interval_secs, |age| age.min(interval_secs)),
-    )
+pub fn grace(interval_secs: u64, spec: &MqttSpec) -> Grace {
+    let message = spec.max_age_secs.unwrap_or(interval_secs);
+    Grace {
+        connection: Duration::from_secs(message.min(interval_secs)),
+        message: Duration::from_secs(message),
+    }
 }
 
 struct Lifecycle(Weak<BrokerState>);
@@ -368,11 +387,22 @@ fn evaluate_content(spec: &MqttSpec, message: &Message) -> Outcome {
         return Outcome::down(FailureKind::Content, failure);
     }
     if let Some(jq) = &spec.jq
-        && let Some(failure) = crate::probe::check_jq(jq, &message.payload)
+        && let Some(failure) = off_worker(|| crate::probe::check_jq(jq, &message.payload))
     {
         return Outcome::down(FailureKind::Content, failure);
     }
     Outcome::up(false, None, None)
+}
+
+/// Run `evaluate` without holding up the other tasks of this worker thread:
+/// how long a jq expression takes is up to the expression and the payload.
+/// (Where there are no other workers to hand them to, it just runs.)
+fn off_worker<T>(evaluate: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|handle| handle.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(evaluate),
+        _ => evaluate(),
+    }
 }
 
 #[derive(Default)]
@@ -386,7 +416,10 @@ pub struct MqttHub {
 pub struct Check<'a> {
     hub: &'a MqttHub,
     spec: &'a MqttSpec,
-    grace: Duration,
+    grace: Grace,
+    /// Since when the hub has no such broker: the client is not set up yet,
+    /// or a reload is replacing it.
+    missing_since: Option<Instant>,
     cache: Option<ContentCache>,
 }
 
@@ -397,7 +430,8 @@ impl MqttHub {
         Check {
             hub: self,
             spec,
-            grace: Duration::ZERO,
+            grace: Grace::default(),
+            missing_since: None,
             cache: None,
         }
     }
@@ -413,7 +447,7 @@ impl Check<'_> {
     /// Leave a monitor unjudged for this long after a (re)connect while its
     /// topic has no message yet (see [`grace`]).
     #[must_use]
-    pub fn with_grace(mut self, grace: Duration) -> Self {
+    pub fn with_grace(mut self, grace: Grace) -> Self {
         self.grace = grace;
         self
     }
@@ -422,7 +456,7 @@ impl Check<'_> {
     /// Ignores the grace: a topic with nothing cached is down.
     #[must_use]
     pub fn outcome(&mut self) -> Outcome {
-        let grace = std::mem::replace(&mut self.grace, Duration::ZERO);
+        let grace = std::mem::take(&mut self.grace);
         let outcome = self.verdict();
         self.grace = grace;
         outcome.unwrap_or_else(|| {
@@ -446,13 +480,21 @@ impl Check<'_> {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&self.spec.broker)
             .cloned();
-        match state {
-            Some(state) => state.outcome(self.spec, Instant::now(), self.grace, &mut self.cache),
-            None => Some(Outcome::down(
-                FailureKind::ConnectionFailed,
-                "MQTT broker not ready".into(),
-            )),
+        let now = Instant::now();
+        if let Some(state) = state {
+            self.missing_since = None;
+            return state.outcome(self.spec, now, self.grace, &mut self.cache);
         }
+        // A reload takes the old connection down before it opens the new one:
+        // that is ours, not an outage of the broker.
+        let since = *self.missing_since.get_or_insert(now);
+        if settling(Some(since), now, self.grace.connection) {
+            return None;
+        }
+        Some(Outcome::down(
+            FailureKind::ConnectionFailed,
+            "MQTT broker not ready".into(),
+        ))
     }
 }
 
@@ -504,6 +546,9 @@ pub fn spawn(
                 })
                 .map(|(n, _)| n.clone())
                 .collect();
+            // Told to stop together, so that several slow brokers take the
+            // time of one.
+            let mut stopping = Vec::new();
             for name in obsolete {
                 shared
                     .brokers
@@ -512,8 +557,11 @@ pub fn spawn(
                     .remove(&name);
                 if let Some(run) = running.remove(&name) {
                     let _ = run.stop.send(true);
-                    let _ = run.task.await;
+                    stopping.push(run.task);
                 }
+            }
+            for task in stopping {
+                let _ = task.await;
             }
             for (name, (spec, topics)) in desired {
                 if running.contains_key(&name) {
@@ -907,6 +955,12 @@ mod tests {
     fn a_settling_connection_gives_no_verdict_until_its_grace_ends() {
         let now = Instant::now();
         let grace = Duration::from_secs(30);
+        let graces = Grace {
+            connection: grace,
+            // A rarely published topic does not make a broker that never
+            // answers wait any longer.
+            message: Duration::from_hours(24),
+        };
         assert!(!settling(None, now, grace));
         assert!(settling(Some(now), now + Duration::from_secs(29), grace));
         assert!(!settling(Some(now), now + grace, grace));
@@ -917,42 +971,71 @@ mod tests {
         let state = BrokerState::new(std::slice::from_ref(&spec.topic), 16);
         let mut cache = None;
         let started = state.started;
-        assert!(state.outcome(&spec, started, grace, &mut cache).is_none());
+        assert!(state.outcome(&spec, started, graces, &mut cache).is_none());
         // ... down once it has passed, and at once without a grace.
         let late = state
-            .outcome(&spec, started + grace, grace, &mut cache)
+            .outcome(&spec, started + grace, graces, &mut cache)
             .unwrap();
         assert_eq!(late.reason, Some(FailureKind::ConnectionFailed));
         assert!(
             state
-                .outcome(&spec, started, Duration::ZERO, &mut cache)
+                .outcome(&spec, started, Grace::default(), &mut cache)
                 .is_some()
         );
         // A connection that was up and dropped is an outage, grace or not.
         state.connected(started);
-        let dropped = state.outcome(&spec, started, grace, &mut cache).unwrap();
+        let dropped = state.outcome(&spec, started, graces, &mut cache).unwrap();
         assert_eq!(dropped.error.as_deref(), Some("MQTT broker disconnected"));
     }
 
     #[test]
-    fn the_grace_is_one_interval_or_the_shorter_max_age() {
+    fn the_first_message_is_waited_for_as_long_as_it_may_be_old() {
         let mut spec = spec();
+        let secs = |connection, message| Grace {
+            connection: Duration::from_secs(connection),
+            message: Duration::from_secs(message),
+        };
+        // Read every minute, published every quarter of an hour: not down
+        // for the fourteen minutes in between.
         spec.max_age_secs = Some(900);
-        assert_eq!(grace(300, &spec), Duration::from_secs(300));
+        assert_eq!(grace(60, &spec), secs(60, 900));
         spec.max_age_secs = Some(120);
-        assert_eq!(grace(300, &spec), Duration::from_secs(120));
+        assert_eq!(grace(300, &spec), secs(120, 120));
         spec.max_age_secs = None;
-        assert_eq!(grace(60, &spec), Duration::from_mins(1));
+        assert_eq!(grace(60, &spec), secs(60, 60));
+    }
+
+    /// The hub has no such broker while a reload replaces the connection:
+    /// no verdict for the grace, down past it, and a new grace next time.
+    #[tokio::test(start_paused = true)]
+    async fn a_broker_being_replaced_is_not_down() {
+        let hub = MqttHub::default();
+        let spec = spec();
+        let mut check = hub.check(&spec).with_grace(grace(5, &spec));
+        assert!(check.verdict().is_none());
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert!(check.verdict().is_none());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let down = check.verdict().unwrap();
+        assert_eq!(down.error.as_deref(), Some("MQTT broker not ready"));
+
+        let state = Arc::new(BrokerState::new(std::slice::from_ref(&spec.topic), 16));
+        hub.brokers
+            .write()
+            .unwrap()
+            .insert(spec.broker.clone(), state);
+        assert!(check.verdict().is_none(), "connecting");
+        hub.brokers.write().unwrap().clear();
+        assert!(check.verdict().is_none(), "replaced again");
     }
 
     #[test]
     fn an_unknown_broker_is_down_and_a_missing_message_reads_as_no_message() {
         let hub = MqttHub::default();
         let spec = spec();
-        let mut check = hub.check(&spec).with_grace(Duration::from_secs(60));
-        let down = check.verdict().unwrap();
+        // Without a grace (a one-off check) there is nothing to wait for.
+        let down = hub.outcome(&spec);
         assert_eq!(down.error.as_deref(), Some("MQTT broker not ready"));
-        assert!(!check.outcome().is_up());
         let missing = evaluate(&spec, None, Instant::now(), None);
         assert_eq!(missing.reason, Some(FailureKind::NoMessage));
         assert_eq!(

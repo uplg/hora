@@ -60,8 +60,12 @@ async fn open_unbounded(proxy: &str, host: &str, port: u16) -> anyhow::Result<Tc
             let mut stream = TcpStream::connect((proxy_host.as_str(), proxy_port))
                 .await
                 .context("could not reach the SOCKS proxy")?;
-            // socks5h: the proxy resolves the name; socks5: we do.
-            let target = if scheme == "socks5h" {
+            // socks5h: the proxy resolves the name; socks5: we do. An address
+            // is sent as one either way: as a name, an IPv6 one has no
+            // brackets here and a proxy may try to resolve it.
+            let target = if let Ok(ip) = host.parse() {
+                SocksTarget::Ip(ip)
+            } else if scheme == "socks5h" {
                 SocksTarget::Name(host)
             } else {
                 let addr = tokio::net::lookup_host((host, port))
@@ -294,6 +298,34 @@ mod tests {
     fn user_info_is_percent_decoded() {
         assert_eq!(percent_decode("p%40ss%3Aword"), "p@ss:word");
         assert_eq!(percent_decode("100%"), "100%");
+    }
+
+    /// An IP literal is an address to a SOCKS proxy, not a name to resolve.
+    #[tokio::test]
+    async fn an_address_goes_to_a_socks_proxy_as_one() {
+        for (host, kind, len) in [("192.0.2.7", 1, 4), ("2001:db8::7", 4, 16), ("a.b", 3, 4)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy = format!("socks5h://{}", listener.local_addr().unwrap());
+            let asked = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut greeting = [0u8; 3];
+                socket.read_exact(&mut greeting).await.unwrap();
+                socket.write_all(&[5, 0]).await.unwrap();
+                let mut request = [0u8; 4];
+                socket.read_exact(&mut request).await.unwrap();
+                let mut target = vec![0u8; len + 2];
+                socket.read_exact(&mut target).await.unwrap();
+                socket
+                    .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                    .await
+                    .unwrap();
+                request[3]
+            });
+            open(&proxy, host, 443, Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(asked.await.unwrap(), kind, "{host}");
+        }
     }
 
     #[tokio::test]

@@ -12,6 +12,10 @@ use serde::de::DeserializeOwned;
 /// own default).
 const MAX_REDIRECTS: usize = 10;
 
+/// How long the shared client waits for a connection (name resolution, TCP
+/// and TLS).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Slack on top of a request's own deadline for the outer guard in
 /// [`fetch_json_capped`]: reqwest's timeout already covers the body, this only
 /// catches a stall the per-request timer somehow missed.
@@ -39,6 +43,7 @@ pub fn client(proxy: Option<&str>) -> reqwest::Result<Client> {
         None,
         Reuse::Pooled,
         Certs::Verified,
+        CONNECT_TIMEOUT,
     )
 }
 
@@ -59,6 +64,7 @@ pub fn notify_client() -> reqwest::Result<Client> {
         None,
         Reuse::Pooled,
         Certs::Verified,
+        CONNECT_TIMEOUT,
     )
 }
 
@@ -83,16 +89,42 @@ pub fn notify_client() -> reqwest::Result<Client> {
 ///
 /// Returns an error if the proxy URL is invalid or the client cannot be built.
 pub fn probe_client(proxy: Option<&str>, ignore_tls: bool) -> reqwest::Result<Client> {
+    probe_client_within(proxy, ignore_tls, CONNECT_TIMEOUT)
+}
+
+/// Like [`probe_client`], waiting up to `connect` for a connection: what
+/// [`probe_connect_timeout`] gives for the monitor it probes.
+///
+/// # Errors
+///
+/// Returns an error if the proxy URL is invalid or the client cannot be built.
+pub fn probe_client_within(
+    proxy: Option<&str>,
+    ignore_tls: bool,
+    connect: Duration,
+) -> reqwest::Result<Client> {
     build(
         proxy,
         Policy::none(),
         None,
         Reuse::Fresh,
         Certs::of(ignore_tls),
+        connect,
     )
 }
 
-/// Like [`probe_client`], but restricted to one address family by binding the
+/// The connection timeout of a probe allowed `timeout` in all. A monitor given
+/// more than the usual [`CONNECT_TIMEOUT`] may spend it connecting (a slow TLS
+/// terminator, a satellite link). A shorter timeout keeps the usual value -
+/// the request's own deadline cuts it - so those monitors share one client.
+/// It is not left unset: the connector divides it between the addresses of a
+/// name, which is what gets it past a dead one.
+#[must_use]
+pub fn probe_connect_timeout(timeout: Duration) -> Duration {
+    timeout.max(CONNECT_TIMEOUT)
+}
+
+/// Like [`probe_client_within`], but restricted to one address family by binding the
 /// local end to `local` (the family's unspecified address): the connector then
 /// only attempts resolved addresses of that family. Used by dual-stack probes;
 /// never proxied - config validation rejects the combination, since through a
@@ -101,13 +133,18 @@ pub fn probe_client(proxy: Option<&str>, ignore_tls: bool) -> reqwest::Result<Cl
 /// # Errors
 ///
 /// Returns an error if the client cannot be built.
-pub fn probe_client_family(local: std::net::IpAddr, ignore_tls: bool) -> reqwest::Result<Client> {
+pub fn probe_client_family(
+    local: std::net::IpAddr,
+    ignore_tls: bool,
+    connect: Duration,
+) -> reqwest::Result<Client> {
     build(
         None,
         Policy::none(),
         Some(local),
         Reuse::Fresh,
         Certs::of(ignore_tls),
+        connect,
     )
 }
 
@@ -144,6 +181,7 @@ fn build(
     local: Option<std::net::IpAddr>,
     reuse: Reuse,
     certs: Certs,
+    connect: Duration,
 ) -> reqwest::Result<Client> {
     let mut builder = Client::builder()
         .user_agent(concat!("hora/", env!("CARGO_PKG_VERSION")))
@@ -152,7 +190,7 @@ fn build(
         // Backstop for requests without a per-request timeout (notifiers); probes
         // override this with the monitor's own timeout.
         .timeout(Duration::from_secs(15))
-        .connect_timeout(Duration::from_secs(10))
+        .connect_timeout(connect)
         .tls_danger_accept_invalid_certs(matches!(certs, Certs::Unverified));
     if matches!(reuse, Reuse::Fresh) {
         builder = builder.pool_max_idle_per_host(0);
@@ -437,9 +475,12 @@ pub(crate) const MAX_JSON_BYTES: usize = 1 << 20;
 ///
 /// # Errors
 ///
-/// Returns an error on a transport failure or an oversized body.
+/// Returns an error on a transport failure or an oversized body; it never
+/// names the URL, whose query may hold a key.
 pub(crate) async fn read_all_capped(mut response: Response, cap: usize) -> anyhow::Result<Vec<u8>> {
-    let body = read_capped(&mut response, cap).await?;
+    let body = read_capped(&mut response, cap)
+        .await
+        .map_err(reqwest::Error::without_url)?;
     anyhow::ensure!(!body.truncated, "answer larger than {cap} bytes");
     Ok(body.bytes)
 }

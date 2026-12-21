@@ -26,6 +26,9 @@ use tokio_rustls::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
 };
 use tokio_rustls::rustls::crypto::aws_lc_rs::default_provider;
+use tokio_rustls::rustls::crypto::{
+    WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature,
+};
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio_rustls::rustls::{
     ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme,
@@ -51,9 +54,11 @@ const CERT_CONCURRENCY: usize = 8;
 const CERT_SWEEP_DEADLINE: Duration = Duration::from_mins(5);
 
 /// A verifier that accepts any certificate: we want to read the dates, not
-/// establish trust.
+/// establish trust. The handshake's signature is still verified: it proves the
+/// server holds the certificate's key, without which anyone on the path could
+/// replay the public certificate and satisfy a `cert_pin`.
 #[derive(Debug)]
-struct ExtractOnly;
+struct ExtractOnly(WebPkiSupportedAlgorithms);
 
 impl ServerCertVerifier for ExtractOnly {
     fn verify_server_cert(
@@ -69,38 +74,44 @@ impl ServerCertVerifier for ExtractOnly {
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        Ok(HandshakeSignatureValid::assertion())
+        verify_tls12_signature(message, cert, dss, &self.0)
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        Ok(HandshakeSignatureValid::assertion())
+        verify_tls13_signature(message, cert, dss, &self.0)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         // Delegate to the provider so new schemes (e.g. post-quantum) are picked
         // up automatically instead of being hardcoded.
-        default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        self.0.supported_schemes()
     }
 }
 
 fn client_config() -> anyhow::Result<Arc<ClientConfig>> {
-    let config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+    let provider = default_provider();
+    let verifier = ExtractOnly(provider.signature_verification_algorithms);
+    let config = ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(ExtractOnly))
+        .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
     Ok(Arc::new(config))
+}
+
+/// Whole days from `now` until `not_after`, rounded down: 0 on the last day,
+/// and negative from the second the certificate expires.
+fn days_until(not_after: i64, now: i64) -> i64 {
+    (not_after - now).div_euclid(SECONDS_PER_DAY)
 }
 
 pub use crate::config::Starttls;
@@ -330,7 +341,7 @@ pub async fn inspect_monitor(monitor: &crate::config::Monitor) -> anyhow::Result
     let now = jiff::Timestamp::now().as_second();
     Ok(CertInfo {
         not_after,
-        days_left: (not_after - now) / SECONDS_PER_DAY,
+        days_left: days_until(not_after, now),
         fingerprint,
     })
 }
@@ -497,7 +508,7 @@ async fn check_certs(
         if let Err(err) = db::upsert_cert(store, &monitor.id, not_after, now).await {
             warn!(monitor = %monitor.id, "failed to store cert info: {err:#}");
         }
-        let days_left = (not_after - now) / SECONDS_PER_DAY;
+        let days_left = days_until(not_after, now);
         info!(monitor = %monitor.id, days_left, "checked TLS certificate");
 
         // Mute (and don't record the alert) during maintenance or a silence, so it can
@@ -535,7 +546,7 @@ async fn alert_expiry(
     not_after: i64,
     now: i64,
 ) {
-    let days_left = (not_after - now) / SECONDS_PER_DAY;
+    let days_left = days_until(not_after, now);
     if days_left > i64::from(snapshot.alerts.cert_expiry_days) {
         alert_once::rearm(store, Watch::CertExpiry, &monitor.id).await;
         return;
@@ -843,6 +854,31 @@ mod tests {
             pin_to_report(&store, "m", pin, rogue, 6).await.as_deref(),
             Some(pin)
         );
+    }
+
+    #[test]
+    fn a_certificate_that_just_expired_has_no_days_left() {
+        assert_eq!(days_until(SECONDS_PER_DAY, 0), 1);
+        assert_eq!(days_until(SECONDS_PER_DAY - 1, 0), 0);
+        assert_eq!(days_until(0, 0), 0);
+        assert_eq!(days_until(0, 1), -1);
+    }
+
+    /// Any certificate is read, but only from a server that holds its key:
+    /// a replayed one proves nothing about a pin.
+    #[tokio::test]
+    async fn a_certificate_presented_without_its_key_is_refused() {
+        use tokio_rustls::rustls::version::{TLS12, TLS13};
+        let own: &[u8] = include_bytes!("../testdata/localhost.key.der");
+        let other: &[u8] = include_bytes!("../testdata/other.key.der");
+        for version in [&TLS12, &TLS13] {
+            for (key, read) in [(own, true), (other, false)] {
+                let port = crate::testing::tls_server_with_key(key, version).await;
+                let config = monitor_config(&format!("https://localhost:{port}/"), "");
+                let result = inspect_monitor(&config.monitors[0]).await;
+                assert_eq!(result.is_ok(), read, "{version:?}: {result:?}");
+            }
+        }
     }
 
     #[test]

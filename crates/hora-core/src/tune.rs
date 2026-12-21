@@ -20,6 +20,10 @@
 //! here. The closest available signal is the count of single-check failures -
 //! the cross-tick equivalent lever is `fail_threshold`, which this *does*
 //! replay.
+//!
+//! A push monitor's **missed heartbeats** are not replayed either: the
+//! scheduler confirms one at once, whatever `fail_threshold` says, so they are
+//! counted apart ([`Failures::missed`]).
 
 use crate::db::CheckSample;
 use crate::status::CheckStatus;
@@ -34,25 +38,38 @@ const GAP_RATIO: f64 = 2.0;
 /// is unusual enough that the operator should read the table and decide.
 const MAX_RECOMMENDED_THRESHOLD: u32 = 6;
 
-/// Lengths of every maximal run of consecutive *down* checks (status 0). A
-/// degraded or up check resets the run, exactly as the scheduler resets
-/// `consecutive_down` on any `outcome.up` tick.
+/// The most consecutive thresholds the replay table shows.
+const MAX_TABLE_ROWS: u32 = 20;
+
+/// The failures of a history, by what decides when they alert.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Failures {
+    /// Lengths of the runs `fail_threshold` judges, in order.
+    pub runs: Vec<u32>,
+    /// Runs with a missed heartbeat in them: each alerts at any threshold.
+    pub missed: usize,
+}
+
+/// Every maximal run of consecutive *down* checks (status 0). A degraded or up
+/// check resets the run, exactly as the scheduler resets `consecutive_down` on
+/// any `outcome.up` tick.
 #[must_use]
-pub fn failure_runs(samples: &[CheckSample]) -> Vec<u32> {
-    let mut runs = Vec::new();
-    let mut current: u32 = 0;
-    for sample in samples {
-        if sample.status == CheckStatus::Down {
-            current = current.saturating_add(1);
-        } else if current > 0 {
-            runs.push(current);
-            current = 0;
+pub fn failures(samples: &[CheckSample]) -> Failures {
+    let mut failures = Failures::default();
+    let down = |sample: &CheckSample| sample.status == CheckStatus::Down;
+    for run in samples.chunk_by(|a, b| down(a) == down(b)) {
+        if !run.first().is_some_and(down) {
+            continue;
+        }
+        if run.iter().any(|sample| sample.missed) {
+            failures.missed += 1;
+        } else {
+            failures
+                .runs
+                .push(u32::try_from(run.len()).unwrap_or(u32::MAX));
         }
     }
-    if current > 0 {
-        runs.push(current);
-    }
-    runs
+    failures
 }
 
 /// Down alerts that would fire at `threshold`: one per failure run long enough
@@ -183,7 +200,7 @@ pub fn recommend_degraded(stats: &LatencyStats) -> i64 {
 }
 
 /// Round up to a readable step sized to the magnitude (237 -> 250, 1840 ->
-/// 2000, 73 -> 80). Keeps the recommendation memorable rather than precise.
+/// 1900, 73 -> 80). Keeps the recommendation memorable rather than precise.
 #[must_use]
 pub fn round_up_nice(ms: i64) -> i64 {
     if ms <= 0 {
@@ -209,8 +226,19 @@ pub struct ThresholdRow {
     pub threshold: u32,
     /// Down alerts this threshold would have fired over the window.
     pub alerts: usize,
-    /// Time from a run's first failed check to its alert: `threshold * interval`.
+    /// The longest an outage lasts before its alert (see [`detect_after`]).
     pub detect_after_secs: i64,
+}
+
+/// The longest an outage lasts before `threshold` failed checks in a row have
+/// confirmed it: up to an interval until the first one, then one gap per
+/// further check - `retry_interval_secs` when set, the interval otherwise.
+#[must_use]
+pub fn detect_after(threshold: u32, interval_secs: u64, retry_interval_secs: Option<u64>) -> i64 {
+    let gap = retry_interval_secs.unwrap_or(interval_secs);
+    let further = u64::from(threshold.max(1) - 1);
+    let secs = interval_secs.saturating_add(further.saturating_mul(gap));
+    i64::try_from(secs).unwrap_or(i64::MAX)
 }
 
 /// The full tuning analysis for one monitor, ready for the CLI to format.
@@ -221,6 +249,7 @@ pub struct MonitorTuning {
     pub group: Option<String>,
     pub kind: &'static str,
     pub interval_secs: u64,
+    pub retry_interval_secs: Option<u64>,
     /// Bounds of the replayed data (`None` when the monitor had no checks).
     pub window: Option<(i64, i64)>,
     pub checks: usize,
@@ -228,6 +257,9 @@ pub struct MonitorTuning {
     pub current_threshold: u32,
     /// Failure-run lengths, longest first (for display).
     pub runs: Vec<u32>,
+    /// Outages of missed heartbeats, on top of `runs` and of every alert count
+    /// here: they alert whatever the threshold.
+    pub missed_heartbeats: usize,
     pub single_check_failures: usize,
     pub current_alerts: usize,
     pub table: Vec<ThresholdRow>,
@@ -262,6 +294,7 @@ pub struct MonitorContext<'a> {
     pub group: Option<&'a str>,
     pub kind: &'static str,
     pub interval_secs: u64,
+    pub retry_interval_secs: Option<u64>,
     pub current_threshold: u32,
     pub current_degraded_over_ms: Option<i64>,
 }
@@ -270,22 +303,24 @@ pub struct MonitorContext<'a> {
 #[must_use]
 pub fn analyze(ctx: &MonitorContext, samples: &[CheckSample]) -> MonitorTuning {
     let current_threshold = ctx.current_threshold.max(1);
-    let runs = failure_runs(samples);
+    let Failures { runs, missed } = failures(samples);
     let advice = recommend_threshold(&runs);
-    let interval = i64::try_from(ctx.interval_secs).unwrap_or(i64::MAX);
 
     // Table spans 1 up through whatever covers the current value, the
-    // recommendation and the worst outage, capped so it stays readable.
+    // recommendation and the worst outage, capped so it stays readable: a
+    // current threshold out of reach gets a row of its own at the end.
     let hi = advice
         .longest_run
         .min(8)
-        .max(current_threshold + 2)
-        .max(advice.recommended.unwrap_or(1));
+        .max(current_threshold.saturating_add(2))
+        .max(advice.recommended.unwrap_or(1))
+        .min(MAX_TABLE_ROWS);
     let table = (1..=hi)
+        .chain((current_threshold > hi).then_some(current_threshold))
         .map(|threshold| ThresholdRow {
             threshold,
             alerts: alerts_at(&runs, threshold),
-            detect_after_secs: i64::from(threshold).saturating_mul(interval),
+            detect_after_secs: detect_after(threshold, ctx.interval_secs, ctx.retry_interval_secs),
         })
         .collect();
 
@@ -318,10 +353,12 @@ pub fn analyze(ctx: &MonitorContext, samples: &[CheckSample]) -> MonitorTuning {
         group: ctx.group.map(str::to_owned),
         kind: ctx.kind,
         interval_secs: ctx.interval_secs,
+        retry_interval_secs: ctx.retry_interval_secs,
         window,
         checks: samples.len(),
         down_checks,
         current_threshold,
+        missed_heartbeats: missed,
         single_check_failures,
         current_alerts: alerts_at(&runs_desc, current_threshold),
         table,
@@ -347,7 +384,12 @@ mod tests {
                 _ => CheckStatus::Up,
             },
             latency_ms,
+            missed: false,
         }
+    }
+
+    fn runs(samples: &[CheckSample]) -> Vec<u32> {
+        failures(samples).runs
     }
 
     /// Build a status sequence at 60s spacing from a compact spec: 0 down, 1 up,
@@ -367,14 +409,14 @@ mod tests {
     fn failure_runs_are_maximal_down_streaks() {
         // up, down×2, up, degraded, down×1, down ends at the tail (length 3).
         let s = seq(&[1, 0, 0, 1, 2, 0, 1, 0, 0, 0]);
-        assert_eq!(failure_runs(&s), vec![2, 1, 3]);
+        assert_eq!(runs(&s), vec![2, 1, 3]);
     }
 
     #[test]
     fn degraded_does_not_extend_a_down_run() {
         // A degraded check (status 2) is "up" to the down state machine.
         let s = seq(&[0, 2, 0]);
-        assert_eq!(failure_runs(&s), vec![1, 1]);
+        assert_eq!(runs(&s), vec![1, 1]);
     }
 
     #[test]
@@ -498,6 +540,7 @@ mod tests {
             group: Some("edge"),
             kind: "http",
             interval_secs: 60,
+            retry_interval_secs: None,
             current_threshold: 5,
             current_degraded_over_ms: Some(50),
         };
@@ -512,5 +555,49 @@ mod tests {
         assert_eq!(tuning.window, Some((0, 5 * 60)));
         // Table reaches the current threshold + 2.
         assert_eq!(tuning.table.last().map(|row| row.threshold), Some(7));
+    }
+
+    /// A missed heartbeat is confirmed at once: no threshold filters it, and
+    /// it says nothing about which one to choose.
+    #[test]
+    fn missed_heartbeats_are_counted_apart() {
+        let mut s = seq(&[1, 0, 1, 0, 0, 1, 0]);
+        // The second run: a job that pushed down, then went silent.
+        s[4].missed = true;
+        s[6].missed = true;
+        assert_eq!(
+            failures(&s),
+            Failures {
+                runs: vec![1],
+                missed: 2
+            }
+        );
+    }
+
+    #[test]
+    fn retries_shorten_the_detection() {
+        assert_eq!(detect_after(3, 300, None), 900);
+        // The first failed check within 300 s, then two more 20 s apart.
+        assert_eq!(detect_after(3, 300, Some(20)), 340);
+        assert_eq!(detect_after(1, 300, Some(20)), 300);
+        assert_eq!(detect_after(0, 300, Some(20)), 300);
+        assert_eq!(detect_after(u32::MAX, u64::MAX, None), i64::MAX);
+    }
+
+    #[test]
+    fn a_huge_threshold_keeps_the_table_short() {
+        let ctx = MonitorContext {
+            id: "api",
+            name: "API",
+            group: None,
+            kind: "http",
+            interval_secs: 60,
+            retry_interval_secs: None,
+            current_threshold: u32::MAX,
+            current_degraded_over_ms: None,
+        };
+        let table = analyze(&ctx, &seq(&[1, 0, 1])).table;
+        assert_eq!(table.len(), 21);
+        assert_eq!(table.last().map(|row| row.threshold), Some(u32::MAX));
     }
 }
