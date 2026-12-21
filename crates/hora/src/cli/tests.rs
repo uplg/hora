@@ -174,6 +174,8 @@ fn limit_and_days_flags_validate() {
     assert_eq!(usage_message(parse_limit(Some(&"x".to_owned()), "u")), "u");
     assert_eq!(parse_days(Some(&"3".to_owned())).expect("days"), 3);
     usage_message(parse_days(Some(&"0".to_owned())));
+    // In seconds, this one overflowed.
+    usage_message(parse_days(Some(&i64::MAX.to_string())));
     usage_message(parse_days(None));
 }
 

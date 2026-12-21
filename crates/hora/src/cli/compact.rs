@@ -4,7 +4,7 @@ use anyhow::Context as _;
 use hora_core::db::{self, LockError, SizeReport};
 use hora_core::fmt::bytes;
 
-use super::{CliError, WritersLock, load_config, open_database, open_database_with, usage};
+use super::{CliError, load_config, open_database_alone, open_database_as_is, usage};
 
 /// Room the copy needs on top of its expected size (the estimate is rough,
 /// and the retention pass writes a WAL first).
@@ -24,7 +24,7 @@ pub(crate) async fn compact(args: &[String]) -> Result<(), CliError> {
         keep,
     } = Flags::parse(args)?;
     if dry_run {
-        let (config, store) = open_database().await?;
+        let (config, store) = open_database_as_is().await?;
         let path = config.server.database_path.clone();
         println!("hora compact - {path}");
         return report(&store, &path, purge_removed).await;
@@ -41,7 +41,7 @@ pub(crate) async fn compact(args: &[String]) -> Result<(), CliError> {
         ));
     };
     let _writers = take_writers_lock(&path)?;
-    let (config, store) = open_database_with(config, WritersLock::HeldExclusive).await?;
+    let store = open_database_alone(&config).await?;
 
     let size = store.size().await?;
     println!(
@@ -71,9 +71,14 @@ pub(crate) async fn compact(args: &[String]) -> Result<(), CliError> {
         }
     );
     let started = std::time::Instant::now();
-    db::apply_retention(&store, &config, purge_removed)
+    let failures = db::apply_retention(&store, &config, purge_removed)
         .await
         .context("applying the retention")?;
+    // Nothing is lost to them (what was not rolled up is kept), but the file
+    // stays larger than it should.
+    for failure in failures {
+        eprintln!("warning: {failure}");
+    }
     println!(
         "  done in {}",
         hora_core::fmt::elapsed(started.elapsed().as_secs())
@@ -124,7 +129,7 @@ fn with_margin(bytes: u64) -> u64 {
 /// Print the free disk next to the database against what the copy needs;
 /// returns it when the platform can tell.
 fn print_free_disk(path: &str, needed: u64) -> Option<u64> {
-    let free = db::free_disk_bytes(std::path::Path::new(path));
+    let free = db::free_disk_bytes(&db::real_path(path));
     match free {
         Some(free) => println!(
             "  free disk         {} (the copy needs ~{})",

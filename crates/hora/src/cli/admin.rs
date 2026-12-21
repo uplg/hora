@@ -4,7 +4,7 @@
 use anyhow::Context as _;
 use hora_core::config;
 
-use super::{CliError, find_monitor, open_database, usage};
+use super::{CliError, find_monitor, hold_writers_lock, open_database, usage};
 
 /// `hora import kuma <backup.json>`: convert an Uptime Kuma backup to Hora
 /// TOML on stdout.
@@ -248,6 +248,7 @@ pub(crate) async fn backup(dest: &str) -> Result<(), CliError> {
     let config_path = config::path();
     let config = config::load_from(&config_path).context("loading configuration")?;
     let source = &config.server.database_path;
+    hold_writers_lock(source)?;
     hora_core::db::backup_into(source, dest).await?;
     let size = std::fs::metadata(dest).map_or(0, |meta| meta.len());
     println!("Backed up {source} to {dest} ({} KiB).", size / 1024);
