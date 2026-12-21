@@ -304,8 +304,8 @@ fn validate_monitor_io(monitor: &RawMonitor) -> anyhow::Result<()> {
             monitor.id
         ),
         Kind::Tcp => anyhow::ensure!(
-            split_host_port(&monitor.target).is_some(),
-            "monitor {}: tcp target must be host:port (an IPv6 address in brackets: [::1]:80)",
+            split_host_port(&monitor.target).is_some_and(|(_host, port)| port != 0),
+            "monitor {}: tcp target must be host:port, the port 1 to 65535 (an IPv6 address in brackets: [::1]:80)",
             monitor.id
         ),
         Kind::Icmp => {

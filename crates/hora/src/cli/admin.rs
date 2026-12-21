@@ -66,7 +66,9 @@ fn without_issues(config: &config::Config, mut report: impl FnMut(String)) -> an
     for issue in &config.issues {
         report(issue.to_string());
     }
-    if config.cannot_alert {
+    // Without an issue, every channel is merely disabled (its variable is not
+    // set here, which may be a CI job): the loader warned about it already.
+    if config.cannot_alert && !config.issues.is_empty() {
         report(
             "no notification channel or no monitor could be loaded: Hora could not alert".into(),
         );
