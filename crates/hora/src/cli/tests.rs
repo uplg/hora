@@ -35,6 +35,24 @@ fn announce_args_split_flags_title_and_body() {
     assert!(parse_announce_args(&strings(&["t", "--until", "nope"]), 0).is_err());
 }
 
+/// `hora incidents | head -1`: the reader leaves, the command goes on.
+#[test]
+fn a_closed_pipe_does_not_end_the_command() {
+    struct Gone;
+    impl std::io::Write for Gone {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    print_to(&mut Gone, format_args!("line\n"));
+    let mut out = Vec::new();
+    print_to(&mut out, format_args!("{}\n", 1));
+    assert_eq!(out, b"1\n");
+}
+
 /// The message a usage error would print, or a panic for any other outcome.
 fn usage_message<T: std::fmt::Debug>(result: Result<T, CliError>) -> String {
     match result {

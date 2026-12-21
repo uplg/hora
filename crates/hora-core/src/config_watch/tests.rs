@@ -49,9 +49,14 @@ impl Drop for Scratch {
 fn follow(path: &Path, how: Follow) -> Reloader {
     let (tx, rx) = mpsc::channel(8);
     let follower = Follower::new(path, tx, how);
-    let reloader = quick(Reloader::new(path, rx));
+    let reloader = quick(Reloader::new(path, rx, now(path)));
     tokio::spawn(follower.run());
     reloader
+}
+
+/// The text a daemon that just started runs on.
+fn now(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
 }
 
 fn quick(mut reloader: Reloader) -> Reloader {
@@ -92,6 +97,24 @@ async fn a_file_replaced_by_rename_is_reloaded_every_time() {
     // And the file that came by rename is followed when written in place.
     std::fs::write(&path, "five").unwrap();
     assert_eq!(change(&mut reloader).await, "five");
+}
+
+/// Edited between the load and the watches (a migration can take minutes):
+/// no notification ever comes for it, yet it is applied. A file left alone is
+/// not reported as changed.
+#[tokio::test]
+async fn an_edit_made_during_the_start_is_applied() {
+    let dir = Scratch::new("startup");
+    let path = dir.path("config.toml");
+    std::fs::write(&path, "one").unwrap();
+    let loaded = now(&path);
+    std::fs::write(&path, "two").unwrap();
+    let mut reloader = quick(start(&path, loaded));
+    assert_eq!(change(&mut reloader).await, "two");
+
+    let mut unchanged = quick(start(&path, "two".to_owned()));
+    let quiet = tokio::time::timeout(Duration::from_millis(400), unchanged.next_change()).await;
+    assert!(quiet.is_err(), "nothing changed, nothing to apply");
 }
 
 /// Truncate-then-write, which is what `fs::write` (and `>` in a shell) does.
@@ -138,7 +161,7 @@ async fn a_sibling_files_writes_do_not_trigger_a_read() {
             let _ = seen_tx.send((event.paths.clone(), concerned));
         }
     });
-    let mut reloader = quick(Reloader::new(&path, rx));
+    let mut reloader = quick(Reloader::new(&path, rx, now(&path)));
     tokio::spawn(follower.run());
 
     for round in 0..20 {
@@ -240,7 +263,7 @@ async fn the_periodic_reread_finds_a_change_nothing_announced() {
         },
     );
     assert!(follower.watcher.is_none() && follower.watched.is_empty());
-    let mut reloader = quick(Reloader::new(&path, rx));
+    let mut reloader = quick(Reloader::new(&path, rx, now(&path)));
     tokio::spawn(follower.run());
 
     replace_by_rename(&path, "two");
@@ -359,7 +382,7 @@ async fn dropping_the_reloader_stops_the_follower() {
 /// A reloader fed by hand: the requests are the test's.
 fn by_hand(path: &Path) -> (mpsc::Sender<()>, Reloader) {
     let (tx, rx) = mpsc::channel(8);
-    (tx, quick(Reloader::new(path, rx)))
+    (tx, quick(Reloader::new(path, rx, now(path))))
 }
 
 #[tokio::test]

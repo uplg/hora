@@ -654,3 +654,13 @@ async fn cors_opens_reads_to_the_allowed_origins() {
     let (origin, _) = ask(listed, Method::GET, "https://other.example").await;
     assert_eq!(origin, None);
 }
+
+/// `*` in `allowed_origins` is any origin; as one of a list, tower-http
+/// panics on it, which ended the daemon at startup.
+#[test]
+fn a_wildcard_origin_does_not_panic() {
+    for origins in [&["*"][..], &["https://app.example", "*"]] {
+        let origins: Vec<String> = origins.iter().map(|&origin| origin.to_owned()).collect();
+        let _ = super::build_cors(&origins);
+    }
+}

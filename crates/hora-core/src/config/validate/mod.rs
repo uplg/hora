@@ -3,9 +3,9 @@
 
 mod monitor;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::{Channel, Config, Kind, Secret, parse_cron};
+use super::{Channel, Config, ConfigIssue, Kind, Secret, parse_cron};
 pub(crate) use monitor::monitor_from_raw;
 
 /// The shortest access token Hora accepts. Tokens are compared online, behind
@@ -61,6 +61,18 @@ fn is_loopback_url(raw: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
+/// Whether `raw` is a cleartext http URL. Asked of the parsed URL: a scheme
+/// is case-insensitive, and `HTTP://` is no more private than `http://`.
+fn is_cleartext_url(raw: &str) -> bool {
+    reqwest::Url::parse(raw).is_ok_and(|url| url.scheme() == "http")
+}
+
+/// Whether `raw` is an http(s) URL with a host.
+pub(super) fn is_http_url(raw: &str) -> bool {
+    reqwest::Url::parse(raw)
+        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+}
+
 /// Upper bound on every configured period (`interval_secs`, `timeout_secs`,
 /// `expect_every_secs`): 30 days. Nothing sensible is slower, and a typo'd
 /// huge value would overflow `Instant` arithmetic in the tick timers - a panic
@@ -105,17 +117,27 @@ pub(super) fn is_url_safe_id(id: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// Every `notify` route must name a configured channel.
+/// The configured channels by name, each with whether it can send (see
+/// [`Channel::disabled_reason`]).
+type Channels<'a> = HashMap<&'a str, bool>;
+
+/// Every `notify` route must name a configured channel. One that leads to
+/// disabled channels only is a warning: it alerts nobody.
 fn validate_routes(
     owner: &str,
     routes: Option<&[String]>,
-    channel_names: &HashSet<&str>,
+    channels: &Channels<'_>,
 ) -> anyhow::Result<()> {
-    for route in routes.unwrap_or_default() {
-        anyhow::ensure!(
-            channel_names.contains(route.as_str()),
-            "{owner}: notify references unknown channel {route:?}"
-        );
+    let routes = routes.unwrap_or_default();
+    let mut delivers = routes.is_empty();
+    for route in routes {
+        let Some(enabled) = channels.get(route.as_str()) else {
+            anyhow::bail!("{owner}: notify references unknown channel {route:?}");
+        };
+        delivers |= *enabled;
+    }
+    if !delivers {
+        tracing::warn!("{owner}: every channel in notify is disabled, nobody is alerted");
     }
     Ok(())
 }
@@ -148,8 +170,84 @@ fn validate_tokens(config: &Config) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// One token used for two roles.
+pub(super) struct TokenClash {
+    pub(super) issue: ConfigIssue,
+    /// The group whose `server.group_tokens` entry it is, if it is one.
+    pub(super) group: Option<String>,
+}
+
+/// The tokens that grant more than their holder was meant to have: a group
+/// token that is the operator's, the read-only one or another group's, a
+/// `push_token` or `listen_token` that is also one of the server's.
+/// `view_token` against `auth_token` is [`validate_tokens`]' business. A
+/// strict load refuses the first; a lenient one reports them all (see
+/// `lenient::report_token_clashes`). The messages never quote a token.
+pub(super) fn token_clashes(config: &Config) -> Vec<TokenClash> {
+    let server = &config.server;
+    // Sorted: the issues must not change order from one load to the next.
+    let groups: BTreeMap<&String, &Secret> = server.group_tokens.iter().collect();
+    let mut holders: Vec<(String, &Secret)> = Vec::new();
+    holders.extend(
+        [
+            ("server.auth_token", &server.auth_token),
+            ("server.view_token", &server.view_token),
+        ]
+        .into_iter()
+        .filter_map(|(label, token)| Some((label.to_owned(), token.as_ref()?))),
+    );
+    holders.extend(
+        groups
+            .iter()
+            .map(|(group, token)| (format!("server.group_tokens[{group:?}]"), *token)),
+    );
+    let clash = |label: &str, token: &Secret| {
+        holders
+            .iter()
+            .find(|(other, held)| other != label && *held == token)
+            .map(|(other, _)| other.clone())
+    };
+
+    let mut clashes = Vec::new();
+    for (group, token) in &groups {
+        let label = format!("server.group_tokens[{group:?}]");
+        if let Some(other) = clash(&label, token) {
+            clashes.push(TokenClash {
+                issue: ConfigIssue::new(
+                    label,
+                    format!("must differ from {other}: its holder has that access too"),
+                ),
+                group: Some((*group).clone()),
+            });
+        }
+    }
+    let inbound = config
+        .monitors
+        .iter()
+        .map(|m| (format!("monitor {}", m.id), "push_token", &m.push_token))
+        .chain(
+            config
+                .peers
+                .iter()
+                .map(|p| (format!("peer {}", p.id), "listen_token", &p.listen_token)),
+        );
+    for (owner, key, token) in inbound {
+        if let Some(other) = token.as_ref().and_then(|token| clash("", token)) {
+            clashes.push(TokenClash {
+                issue: ConfigIssue::new(
+                    owner,
+                    format!("{key} must differ from {other}: whoever sends it has that access too"),
+                ),
+                group: None,
+            });
+        }
+    }
+    clashes
+}
+
 pub(super) fn validate(config: &Config) -> anyhow::Result<()> {
     validate_tokens(config)?;
+    warn_server_ineffective(&config.server);
     let channel_names = validate_channels(config)?;
     crate::mqtt::validate(config)?;
     validate_tuning(config)?;
@@ -157,6 +255,7 @@ pub(super) fn validate(config: &Config) -> anyhow::Result<()> {
         validate_period("alerts.repeat_alert_secs", config.alerts.repeat_alert_secs)?;
     }
     validate_windows(config)?;
+    warn_ineffective(config);
 
     let mut seen = HashSet::new();
     for monitor in &config.monitors {
@@ -173,17 +272,7 @@ pub(super) fn validate(config: &Config) -> anyhow::Result<()> {
             "duplicate monitor id: {}",
             monitor.id
         );
-        validate_period(
-            &format!("monitor {} interval_secs", monitor.id),
-            monitor.interval_secs,
-        )?;
-        validate_period(
-            &format!("monitor {} timeout_secs", monitor.id),
-            monitor.timeout_secs,
-        )?;
-        if let Some(secs) = monitor.repeat_alert_secs.filter(|secs| *secs > 0) {
-            validate_period(&format!("monitor {} repeat_alert_secs", monitor.id), secs)?;
-        }
+        validate_monitor_periods(monitor)?;
         // A probe outliving its interval delays the next tick (the scheduler
         // never overlaps probes), so the effective cadence is the timeout,
         // not the interval. Push and MQTT monitors probe nothing; their
@@ -234,6 +323,7 @@ pub(super) fn validate(config: &Config) -> anyhow::Result<()> {
     crate::topology::validate_dag(&config.monitors)?;
 
     validate_peers(config, &seen, &channel_names)?;
+    warn_shared_listen_tokens(config);
     validate_hosts(config)?;
 
     validate_confirm(config)?;
@@ -257,6 +347,27 @@ pub(super) fn validate(config: &Config) -> anyhow::Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// A monitor's intervals and its retention are in bounds.
+fn validate_monitor_periods(monitor: &super::Monitor) -> anyhow::Result<()> {
+    validate_period(
+        &format!("monitor {} interval_secs", monitor.id),
+        monitor.interval_secs,
+    )?;
+    validate_period(
+        &format!("monitor {} timeout_secs", monitor.id),
+        monitor.timeout_secs,
+    )?;
+    if let Some(secs) = monitor.repeat_alert_secs.filter(|secs| *secs > 0) {
+        validate_period(&format!("monitor {} repeat_alert_secs", monitor.id), secs)?;
+    }
+    anyhow::ensure!(
+        monitor.retention_days != Some(0),
+        "monitor {}: {RETENTION_TOO_SHORT}",
+        monitor.id
+    );
     Ok(())
 }
 
@@ -294,9 +405,119 @@ fn validate_windows(config: &Config) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The server's tuning keys - the summary's idle pause, the database
-/// sizing - are checked for sense.
+/// What a retention of 0 days is refused with: it would erase every check at
+/// each purge, the one just made included.
+pub(super) const RETENTION_TOO_SHORT: &str = "retention_days must be at least 1";
+
+/// `[server]` settings that load and do nothing, or something else than what
+/// they say. Warnings: a file that loaded before still loads.
+fn warn_server_ineffective(server: &super::Server) {
+    if let Some(name) = &server.client_ip_header
+        && name.parse::<reqwest::header::HeaderName>().is_err()
+    {
+        tracing::warn!(
+            "server.client_ip_header {name:?} is not a header name, ignored: every client \
+             behind a proxy shares one rate limit"
+        );
+    }
+    for origin in &server.allowed_origins {
+        if !is_origin(origin) {
+            tracing::warn!(
+                "server.allowed_origins: {origin:?} matches no browser's Origin header \
+                 (scheme://host[:port] in lowercase, without a path)"
+            );
+        }
+    }
+    for (key, zero) in [
+        ("trusted_proxies", server.trusted_proxies == 0),
+        ("rate_limit_refill_secs", server.rate_limit_refill_secs == 0),
+        ("rate_limit_burst", server.rate_limit_burst == 0),
+    ] {
+        if zero {
+            tracing::warn!("server.{key} = 0 is read as 1");
+        }
+    }
+}
+
+/// Whether a browser could send `value` as its `Origin`: `scheme://host` with
+/// an optional port and nothing after it. `*` (any) and `null` count.
+fn is_origin(value: &str) -> bool {
+    if matches!(value, "*" | "null") {
+        return true;
+    }
+    value.split_once("://").is_some_and(|(scheme, host)| {
+        !scheme.is_empty()
+            && !host.is_empty()
+            && !host.contains(['/', '?', '#', '@'])
+            && !value.chars().any(|c| {
+                c.is_whitespace() || c.is_control() || c.is_ascii_uppercase() || !c.is_ascii()
+            })
+    })
+}
+
+/// The settings outside `[server]` that load without doing what they say: a
+/// pin nothing compares, a window that covers no monitor, a confirmation no
+/// peer can give. Warnings, like [`warn_server_ineffective`].
+fn warn_ineffective(config: &Config) {
+    for (key, threshold) in [
+        ("fail_threshold", config.alerts.fail_threshold),
+        (
+            "channel_fail_threshold",
+            config.alerts.channel_fail_threshold,
+        ),
+    ] {
+        if threshold == 0 {
+            tracing::warn!("alerts.{key} = 0 is read as 1");
+        }
+    }
+    // It works - a peer may listen for this node under another id - but no
+    // peer can watch it under this one, nor name it in a push URL.
+    if let Some(health) = &config.health
+        && !is_url_safe_id(&health.id)
+    {
+        tracing::warn!(
+            "health.id {:?} should be alphanumeric, '-' or '_': a peer cannot use it as the \
+             id it expects this node's heartbeats under",
+            health.id
+        );
+    }
+    for monitor in &config.monitors {
+        // No certificate is read for it, so none is ever compared.
+        if monitor.cert_pin.is_some() && !monitor.checks_cert() {
+            tracing::warn!(
+                "monitor {}: cert_pin has no effect, this monitor's certificate is not checked \
+                 (it takes an https:// target, starttls, or check_cert = true on a tls port)",
+                monitor.id
+            );
+        }
+        if monitor.confirm_with_peers == Some(true) && monitor.kind() == Kind::Mqtt {
+            tracing::warn!(
+                "monitor {}: confirm_with_peers has no effect on an mqtt monitor (the peers \
+                 cannot read this node's broker)",
+                monitor.id
+            );
+        }
+    }
+    for window in &config.maintenance {
+        for id in &window.monitors {
+            let builtin = [super::CONFIG_MONITOR_ID, super::SELF_MONITOR_ID].contains(&id.as_str());
+            if !builtin && config.find_monitor(id).is_none() {
+                tracing::warn!(
+                    "maintenance window {:?}: {id:?} names no monitor, nothing is muted for it",
+                    window.title
+                );
+            }
+        }
+    }
+}
+
+/// The global tuning keys - the default retention, the summary's idle pause,
+/// the database sizing - are checked for sense.
 fn validate_tuning(config: &Config) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        config.alerts.default_retention_days > 0,
+        "alerts.default_{RETENTION_TOO_SHORT}"
+    );
     anyhow::ensure!(
         config
             .server
@@ -432,7 +653,7 @@ fn validate_confirm(config: &Config) -> anyhow::Result<()> {
         for peer in &config.peers {
             let Some(url) = &peer.ping_url else { continue };
             anyhow::ensure!(
-                !url.as_ref().starts_with("http://") || is_loopback_url(url.as_ref()),
+                !is_cleartext_url(url.as_ref()) || is_loopback_url(url.as_ref()),
                 "peer {}: confirm_with_peers requires an https ping_url (over http anyone \
                  on the network path can forge the peer's answer and hide an outage); \
                  use https, or turn confirm_with_peers off",
@@ -475,10 +696,7 @@ fn validate_exec(config: &Config) -> anyhow::Result<()> {
 
 /// Digest: the cron must parse at load (not at the first missed send), and
 /// routes must name real channels, like a monitor's `notify`.
-fn validate_digest(
-    config: &Config,
-    channel_names: &std::collections::HashSet<&str>,
-) -> anyhow::Result<()> {
+fn validate_digest(config: &Config, channel_names: &Channels<'_>) -> anyhow::Result<()> {
     if let Some(digest) = &config.digest {
         parse_cron(&digest.schedule).map_err(|err| {
             anyhow::anyhow!("digest: invalid schedule {:?}: {err}", digest.schedule)
@@ -489,25 +707,25 @@ fn validate_digest(
 }
 
 /// Validate the notification channels (unique non-empty names; a warning for
-/// one disabled by an empty required field, and for a cleartext URL) and
-/// return the set of valid channel names for route checks.
-fn validate_channels(config: &Config) -> anyhow::Result<HashSet<&str>> {
-    let mut channel_names = HashSet::new();
+/// a disabled one, for having no other, and for a cleartext URL) and return
+/// them by name for the route checks.
+fn validate_channels(config: &Config) -> anyhow::Result<Channels<'_>> {
+    let mut channels = Channels::new();
     for channel in &config.channels {
         anyhow::ensure!(!channel.name().is_empty(), "channel name must not be empty");
+        let disabled = channel.disabled_reason();
         anyhow::ensure!(
-            channel_names.insert(channel.name()),
+            channels
+                .insert(channel.name(), disabled.is_none())
+                .is_none(),
             "duplicate channel name: {}",
             channel.name()
         );
         // Not an error: the other channels still deliver, and the value can
         // be set and the config reloaded while the daemon runs. But never
         // silent - a channel that goes away unnoticed is an outage unheard.
-        if let Some(field) = channel.empty_required_field() {
-            tracing::warn!(
-                "channel {}: {field} is empty, the channel is disabled until it is set",
-                channel.name()
-            );
+        if let Some(reason) = disabled {
+            tracing::warn!("channel {}: {reason}", channel.name());
         }
         if matches!(channel, Channel::Pushover { .. }) {
             validate_pushover(channel.name(), &channel.pushover_options())?;
@@ -527,14 +745,17 @@ fn validate_channels(config: &Config) -> anyhow::Result<HashSet<&str>> {
             | Channel::Email { .. }
             | Channel::Pushover { .. } => None,
         };
-        if url.is_some_and(|url| url.starts_with("http://")) {
+        if url.is_some_and(is_cleartext_url) {
             tracing::warn!(
                 "channel {}: URL uses http:// - credentials are sent in cleartext, use https",
                 channel.name()
             );
         }
     }
-    Ok(channel_names)
+    if !channels.is_empty() && !channels.values().any(|enabled| *enabled) {
+        tracing::warn!("every notification channel is disabled: Hora cannot alert anybody");
+    }
+    Ok(channels)
 }
 
 /// A Pushover channel's own settings, as the API takes them: priorities of
@@ -635,6 +856,46 @@ fn validate_accept_maintenance(peer: &super::Peer) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What a `ping_url` that cannot be pinged is refused with.
+pub(super) const BAD_PING_URL: &str = "ping_url must be an http(s) URL with a host";
+
+/// The peer's `ping_url` can be pinged. Checked at load, and never quoted,
+/// like `health.heartbeat_url`.
+fn validate_ping_url(peer: &super::Peer) -> anyhow::Result<()> {
+    let Some(url) = &peer.ping_url else {
+        return Ok(());
+    };
+    anyhow::ensure!(
+        is_http_url(url.as_ref()),
+        "peer {}: {BAD_PING_URL}",
+        peer.id
+    );
+    // A push token sent over cleartext http to the peer would leak in transit.
+    if peer.ping_token.is_some() && is_cleartext_url(url.as_ref()) {
+        tracing::warn!(
+            "peer {}: ping_url uses http:// - the push token is sent in cleartext, use https",
+            peer.id
+        );
+    }
+    Ok(())
+}
+
+/// Two peers with one `listen_token` can each speak for the other.
+fn warn_shared_listen_tokens(config: &Config) {
+    let mut holders: HashMap<&str, &str> = HashMap::new();
+    for peer in &config.peers {
+        if let Some(token) = &peer.listen_token
+            && let Some(other) = holders.insert(token.as_ref(), &peer.id)
+        {
+            tracing::warn!(
+                "peer {}: its listen_token is peer {other}'s too, so each can send the other's \
+                 heartbeats and hide that it is down; give each its own",
+                peer.id
+            );
+        }
+    }
+}
+
 /// Validate the `[health]` section and the `[[peers]]` mesh: peers require a
 /// health section; a watched peer's `listen_id` must be URL-safe and clash with
 /// neither a monitor nor another peer; and every peer must do something (ping out,
@@ -642,7 +903,7 @@ fn validate_accept_maintenance(peer: &super::Peer) -> anyhow::Result<()> {
 fn validate_peers(
     config: &Config,
     monitor_ids: &HashSet<&str>,
-    channel_names: &HashSet<&str>,
+    channel_names: &Channels<'_>,
 ) -> anyhow::Result<()> {
     if let Some(health) = &config.health {
         anyhow::ensure!(!health.id.is_empty(), "health.id must not be empty");
@@ -650,11 +911,8 @@ fn validate_peers(
         if let Some(url) = &health.heartbeat_url {
             // Checked at load, not at the first ping an interval later; and
             // without quoting the value, which usually carries a secret path.
-            let parsed = reqwest::Url::parse(url.as_ref()).ok();
             anyhow::ensure!(
-                parsed.as_ref().is_some_and(|url| {
-                    matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
-                }),
+                is_http_url(url.as_ref()),
                 "health.heartbeat_url must be an http(s) URL with a host"
             );
         }
@@ -678,6 +936,7 @@ fn validate_peers(
             "peer {}: set ping_url (to heartbeat it) and/or expect_every_secs (to watch it)",
             peer.id
         );
+        validate_ping_url(peer)?;
         validate_token(
             &format!("peer {}: listen_token", peer.id),
             peer.listen_token.as_ref(),
@@ -741,15 +1000,6 @@ fn validate_peers(
             peer.notify.as_deref(),
             channel_names,
         )?;
-        // A push token sent over cleartext http to the peer would leak in transit.
-        if let (Some(url), Some(_token)) = (&peer.ping_url, &peer.ping_token)
-            && url.as_ref().starts_with("http://")
-        {
-            tracing::warn!(
-                "peer {}: ping_url uses http:// - the push token is sent in cleartext, use https",
-                peer.id
-            );
-        }
     }
     Ok(())
 }

@@ -95,9 +95,10 @@ pub struct Config {
     /// load.
     #[serde(skip)]
     pub issues: Vec<ConfigIssue>,
-    /// A lenient load kept no notification channel, or no monitor, of the
-    /// ones configured: Hora cannot alert anybody by itself, so it withholds
-    /// its external heartbeat and the dead-man service raises the alarm.
+    /// A lenient load kept no notification channel that can send, or no
+    /// monitor, of the ones configured: Hora cannot alert anybody by itself,
+    /// so it withholds its external heartbeat and the dead-man service raises
+    /// the alarm.
     #[serde(skip)]
     pub cannot_alert: bool,
     /// Where exec-probe executables live, from the `HORA_EXEC_DIR`
@@ -749,11 +750,11 @@ fn parse_with_env(
     // secrets (channel tokens/URLs) can stay out of the file:
     // `webhook_url = "${OPS_DISCORD}"`. Expanding the raw text instead would
     // also hydrate comments (warning about unset variables in commented-out
-    // examples) and let a syntax error echo an already-expanded secret back,
-    // since TOML errors quote the offending line. A reference that does not
+    // examples) and let an error echo an already-expanded secret back.
+    // A reference that does not
     // resolve (a variable that is not set) never fails the load: it is
     // warned about, with the key that holds it.
-    let mut table: toml::Table = toml::from_str(toml_str).context("parsing config TOML")?;
+    let mut table = parse_table(toml_str)?;
     for warning in expand_env_table(&mut table, lookup) {
         tracing::warn!("{warning}");
     }
@@ -765,7 +766,35 @@ fn parse_with_env(
     // resolve is kept as given; `validate_exec` rejects it if a monitor needs it.
     config.exec_dir = exec_dir.map(|dir| dir.canonicalize().unwrap_or(dir));
     validate(&config)?;
+    if let Some(clash) = validate::token_clashes(&config).into_iter().next() {
+        anyhow::bail!("{}", clash.issue);
+    }
     Ok(config)
+}
+
+/// The TOML document. A syntax error says where it is and what is wrong, but
+/// not the line itself, which the decoder's own message quotes: a token
+/// written without its quotes is such an error, and it would end up in the
+/// log.
+fn parse_table(toml_str: &str) -> anyhow::Result<toml::Table> {
+    toml::from_str(toml_str).map_err(|err: toml::de::Error| {
+        let before = err
+            .span()
+            .and_then(|span| toml_str.get(..span.start))
+            .unwrap_or_default();
+        let line = before.matches('\n').count() + 1;
+        let column = before
+            .rsplit('\n')
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .count()
+            + 1;
+        anyhow::anyhow!(
+            "parsing config TOML: line {line}, column {column}: {}",
+            err.message().trim_end()
+        )
+    })
 }
 
 /// A deserialization error as the operator should read it. A monitor that

@@ -58,6 +58,10 @@ async fn event_loop(
     let (tx, mut results) = mpsc::channel(8);
     let mut fetcher = Fetcher::new(api, tx);
 
+    // A signal ends the dashboard like `q` does: killed, it would leave the
+    // shell in raw mode on the alternate screen.
+    let killed = crate::serve::shutdown_signal();
+    tokio::pin!(killed);
     let mut events = crossterm::event::EventStream::new();
     // The first tick fires at once: the initial fetch, without delaying the
     // first frame.
@@ -94,8 +98,14 @@ async fn event_loop(
                 let next = apply(&mut app, done);
                 follow_up(&mut app, &mut fetcher, next);
             }
+            () = &mut killed => return Ok(()),
             event = events.next() => {
-                let Some(Ok(crossterm::event::Event::Key(key))) = event else { continue };
+                // A stream that ended or failed is ready at once for ever:
+                // the terminal is gone, and going on would spin.
+                let event = event
+                    .context("the terminal closed")?
+                    .context("reading the terminal")?;
+                let crossterm::event::Event::Key(key) = event else { continue };
                 match on_key(&mut app, &mut fetcher, key) {
                     KeyOutcome::Quit => return Ok(()),
                     KeyOutcome::Moved => {
@@ -109,6 +119,10 @@ async fn event_loop(
         }
     }
 }
+
+/// The longest `--interval`: a day. Nobody watches a slower dashboard, and an
+/// absurd one overflows the timer's arithmetic.
+const MAX_INTERVAL_SECS: u64 = 86_400;
 
 /// `hora top [--url URL] [--token TOKEN] [--interval SECS]`. Without `--url`
 /// the local config's `server.bind` is used; the token also falls back to
@@ -126,6 +140,10 @@ fn parse_args(args: &[String]) -> anyhow::Result<(String, Option<String>, Durati
                 interval = required(&mut iter, "--interval")?
                     .parse()
                     .context("--interval must be seconds")?;
+                anyhow::ensure!(
+                    interval <= MAX_INTERVAL_SECS,
+                    "--interval must be at most {MAX_INTERVAL_SECS} seconds"
+                );
             }
             other => anyhow::bail!("unknown option {other:?} (try --url, --token, --interval)"),
         }
@@ -144,6 +162,8 @@ fn parse_args(args: &[String]) -> anyhow::Result<(String, Option<String>, Durati
             .replacen("[::]", "[::1]", 1);
         format!("http://{bind}")
     };
+    // Set but empty (`HORA_TOKEN=`) is no token, not an empty Bearer.
+    let token = token.filter(|token| !token.is_empty());
     Ok((url, token, Duration::from_secs(interval.max(1))))
 }
 

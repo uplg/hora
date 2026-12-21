@@ -20,6 +20,13 @@
 //!   when it has taken nothing of an answer for [`STALL`] - a client that
 //!   stopped reading - and when nothing has moved for [`IDLE`] after an
 //!   answer: an idle keep-alive connection.
+//! - **HTTP/1 only.** The deadlines read an answer into every write, which
+//!   HTTP/2 breaks: its PINGs and SETTINGS are answered whether or not a
+//!   request ever ends. `axum::serve` offers it in clear text as soon as any
+//!   dependency turns the feature on, with no way to say no; a connection
+//!   that opens with the HTTP/2 preface is therefore ended here
+//!   ([`Preface`]). Nothing Hora is made for speaks it: browsers use HTTP/2
+//!   over TLS only, which is the reverse proxy's side.
 
 use std::collections::HashMap;
 use std::io;
@@ -343,6 +350,44 @@ impl Listener for Guarded {
     }
 }
 
+/// How an HTTP/2 connection in clear text begins. Its first line is enough:
+/// no HTTP/1 request has that version, nor `PRI` for a method.
+const HTTP2_PREFACE: &[u8] = b"PRI * HTTP/2.0";
+
+/// The first bytes of a connection, held against [`HTTP2_PREFACE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Preface {
+    /// As many bytes of it as this have arrived, and nothing else.
+    Matching(usize),
+    /// It began otherwise: HTTP/1.
+    Absent,
+    /// It is one.
+    Http2,
+}
+
+impl Preface {
+    /// The verdict once `bytes` have arrived too.
+    fn after(self, bytes: &[u8]) -> Self {
+        let mut state = self;
+        for &byte in bytes {
+            state = match state {
+                // The HTTP parser skips blank lines before a request, and
+                // would find the preface behind them.
+                Self::Matching(0) if matches!(byte, b'\r' | b'\n') => state,
+                Self::Matching(seen) if HTTP2_PREFACE.get(seen) == Some(&byte) => {
+                    if seen + 1 == HTTP2_PREFACE.len() {
+                        return Self::Http2;
+                    }
+                    Self::Matching(seen + 1)
+                }
+                Self::Matching(_) => return Self::Absent,
+                Self::Absent | Self::Http2 => return state,
+            };
+        }
+        state
+    }
+}
+
 /// One accepted connection: its slot, held until it closes, and the deadline
 /// of whatever it is doing now.
 pub(crate) struct Connection<S> {
@@ -360,6 +405,8 @@ pub(crate) struct Connection<S> {
     receiving: bool,
     /// A write is waiting for the client to read.
     stalled: bool,
+    /// Whether it opened with the HTTP/2 preface.
+    preface: Preface,
 }
 
 impl<S> Connection<S> {
@@ -373,6 +420,7 @@ impl<S> Connection<S> {
             timer: Box::pin(tokio::time::sleep_until(deadline)),
             receiving: false,
             stalled: false,
+            preface: Preface::Matching(0),
         }
     }
 
@@ -423,11 +471,20 @@ impl<S: AsyncRead + Unpin> AsyncRead for Connection<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if self.preface == Preface::Http2 {
+            return Poll::Ready(Ok(()));
+        }
         let before = buf.filled().len();
         match Pin::new(&mut self.stream).poll_read(cx, buf) {
             Poll::Ready(Ok(())) => {
                 if buf.filled().len() > before {
                     self.received();
+                    self.preface = self.preface.after(&buf.filled()[before..]);
+                    if self.preface == Preface::Http2 {
+                        // Read as the end of the stream: hyper never sees the
+                        // preface, and closes.
+                        buf.set_filled(before);
+                    }
                 }
                 Poll::Ready(Ok(()))
             }
@@ -726,6 +783,39 @@ mod tests {
     fn piped() -> (Connection<tokio::io::DuplexStream>, tokio::io::DuplexStream) {
         let (server, client) = tokio::io::duplex(1024);
         (Connection::new(server, None), client)
+    }
+
+    /// The preface ends the connection however it is cut up, and nothing
+    /// that is not one is mistaken for it.
+    #[tokio::test]
+    async fn the_http2_preface_reads_as_the_end_of_the_stream() {
+        for opening in [
+            &[&b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..]][..],
+            &[b"PRI * HT", b"TP/2.0\r\n\r\nSM\r\n\r\n"],
+            &[b"\r\n\r\nPRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"],
+        ] {
+            let (mut connection, mut client) = piped();
+            let mut read = Vec::new();
+            for part in opening {
+                client.write_all(part).await.expect("write");
+                connection.read_buf(&mut read).await.expect("read");
+            }
+            assert!(!read.ends_with(b"\r\n\r\n"), "{read:?}");
+            // And it stays ended, whatever else arrives.
+            client.write_all(b"more").await.expect("write");
+            assert_eq!(connection.read_buf(&mut read).await.expect("read"), 0);
+        }
+        for request in [
+            &b"GET / HTTP/1.1\r\n\r\n"[..],
+            b"PRI /x HTTP/1.1\r\n\r\n",
+            b"POST /PRI HTTP/1.1\r\n\r\nPRI * HTTP/2.0\r\n",
+        ] {
+            let (mut connection, mut client) = piped();
+            client.write_all(request).await.expect("write");
+            let mut read = Vec::new();
+            connection.read_buf(&mut read).await.expect("read");
+            assert_eq!(read, request);
+        }
     }
 
     #[tokio::test(start_paused = true)]

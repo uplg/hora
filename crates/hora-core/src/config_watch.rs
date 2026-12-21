@@ -307,7 +307,7 @@ fn unescape(field: &str) -> String {
 pub(crate) struct Reloader {
     path: PathBuf,
     requests: mpsc::Receiver<()>,
-    /// The text last handed out (or read at startup). A request that finds
+    /// The text last handed out (or loaded at startup). A request that finds
     /// the same text - a touch, a spurious event, the periodic re-read - is
     /// nothing to do, so a noisy source can never spin the supervisor. A text
     /// that failed validation is remembered too: it is refused once, not
@@ -329,12 +329,12 @@ pub(crate) struct Reloader {
 }
 
 impl Reloader {
-    /// A reloader fed by `requests`, starting from the text the file has now.
-    fn new(path: &Path, requests: mpsc::Receiver<()>) -> Self {
+    /// A reloader fed by `requests`, for a daemon that runs on `loaded`.
+    fn new(path: &Path, requests: mpsc::Receiver<()>, loaded: String) -> Self {
         Self {
             path: path.to_path_buf(),
             requests,
-            seen: std::fs::read_to_string(path).unwrap_or_default(),
+            seen: loaded,
             burst: None,
             unreadable: false,
             quiet: QUIET,
@@ -403,7 +403,12 @@ impl Reloader {
 /// file notifications, the periodic re-read - and return where the supervisor
 /// waits for the outcome. All of it stops when the [`Reloader`] is dropped.
 /// What the mount table says against live reload is logged here, once.
-pub(crate) fn start(config_path: &Path) -> Reloader {
+///
+/// `loaded` is the text the daemon runs on, read when it started. Opening the
+/// database (and migrating it) can take a while since: the file is compared
+/// with it once from the start, so an edit made in between is applied rather
+/// than taken for what is already in force.
+pub(crate) fn start(config_path: &Path, loaded: String) -> Reloader {
     let (tx, rx) = mpsc::channel(8);
     spawn_sighup(tx.clone());
 
@@ -429,7 +434,8 @@ pub(crate) fn start(config_path: &Path) -> Reloader {
     // The watches are in place before the reloader takes its first look at
     // the file, so a change made in between is announced, not lost.
     let follower = Follower::new(config_path, tx, how);
-    let reloader = Reloader::new(config_path, rx);
+    let mut reloader = Reloader::new(config_path, rx, loaded);
+    reloader.burst = Some(Instant::now());
     tokio::spawn(follower.run());
     reloader
 }

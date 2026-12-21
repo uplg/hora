@@ -31,6 +31,14 @@ fn args_parse_flags_and_fall_back() {
     ])
     .expect("parse");
     assert_eq!(interval, Duration::from_secs(1));
+
+    // An absurd interval is refused, and an empty token is none.
+    let args = |flag: &str, value: &str| {
+        parse_args(&["--url", "https://s", flag, value].map(ToOwned::to_owned))
+    };
+    assert!(args("--interval", "18446744073709551615").is_err());
+    let (_, token, _) = args("--token", "").expect("parse");
+    assert_eq!(token, None);
 }
 
 #[test]

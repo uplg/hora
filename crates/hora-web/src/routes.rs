@@ -405,7 +405,8 @@ pub(crate) fn make_request_span(
 
 pub(crate) fn build_cors(origins: &[String]) -> CorsLayer {
     let cors = CorsLayer::new().allow_methods([Method::GET]);
-    if origins.is_empty() {
+    // `*` among others is any origin too: in a list, tower-http panics on it.
+    if origins.is_empty() || origins.iter().any(|origin| origin == "*") {
         return cors.allow_origin(Any);
     }
     let parsed: Vec<HeaderValue> = origins

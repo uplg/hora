@@ -11,9 +11,9 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use hora_notify::{
-    DiscordNotifier, Dispatcher, EmailConfig, EmailNotifier, FreeMobileNotifier, GotifyNotifier,
-    HealthMap, MatrixNotifier, Notifier, NtfyNotifier, PushoverNotifier, SlackNotifier,
-    TelegramNotifier, WebhookNotifier,
+    DiscordNotifier, Dispatcher, EmailNotifier, FreeMobileNotifier, GotifyNotifier, HealthMap,
+    MatrixNotifier, Notifier, NtfyNotifier, PushoverNotifier, SlackNotifier, TelegramNotifier,
+    WebhookNotifier,
 };
 use reqwest::Client;
 
@@ -55,14 +55,13 @@ pub fn health_snapshot(notifiers: &Notifiers) -> Vec<ChannelHealthEntry> {
 }
 
 /// Instantiate the configured channels. Channels whose secret is empty (e.g. an
-/// unset `${VAR}`) are skipped rather than failing at send time - the load
-/// warned about each; a misconfigured email relay disables just that channel
-/// (warned, not fatal).
+/// unset `${VAR}`) are skipped rather than failing at send time, and so is a
+/// misconfigured email relay - the load warned about each.
 fn build_channels(config: &Config, client: &Client) -> Vec<(String, Box<dyn Notifier>)> {
     config
         .channels
         .iter()
-        .filter(|channel| channel.is_configured())
+        .filter(|channel| channel.disabled_reason().is_none())
         .filter_map(|channel| {
             let notifier: Box<dyn Notifier> = match channel {
                 Channel::Telegram { token, chat_id, .. } => Box::new(TelegramNotifier::new(
@@ -98,31 +97,11 @@ fn build_channels(config: &Config, client: &Client) -> Vec<(String, Box<dyn Noti
                     user.clone(),
                     pass.as_ref().to_owned(),
                 )),
-                Channel::Email {
-                    host,
-                    port,
-                    username,
-                    password,
-                    from,
-                    to,
-                    implicit_tls,
-                    ..
-                } => match EmailNotifier::new(EmailConfig {
-                    host: host.clone(),
-                    port: *port,
-                    username: username.clone(),
-                    password: password.as_ref().to_owned(),
-                    from: from.clone(),
-                    to: to.clone(),
-                    implicit_tls: *implicit_tls,
-                }) {
-                    Ok(notifier) => Box::new(notifier),
-                    Err(err) => {
-                        // A misconfigured relay disables just this channel.
-                        tracing::warn!("channel {}: {err:#}", channel.name());
-                        return None;
-                    }
-                },
+                // `disabled_reason` built it once already: a relay that cannot
+                // be made disables just this channel.
+                Channel::Email { .. } => {
+                    Box::new(EmailNotifier::new(channel.email_config()?).ok()?)
+                }
                 Channel::Ntfy { url, token, .. } => Box::new(
                     NtfyNotifier::new(
                         client.clone(),

@@ -56,6 +56,23 @@ impl CliError {
     }
 }
 
+/// Write to stdout: what `println!` and `print!` are in this binary (see
+/// `main.rs`). A reader that left early (`| head -1`) is no error: the rest
+/// of the output is dropped and the command finishes what it is doing - it
+/// may be rewriting the database - with its own exit code.
+pub(crate) fn print(args: std::fmt::Arguments<'_>) {
+    print_to(&mut std::io::stdout().lock(), args);
+}
+
+fn print_to(out: &mut impl std::io::Write, args: std::fmt::Arguments<'_>) {
+    if let Err(err) = out.write_fmt(args)
+        && err.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        // As the standard macros do: a full disk must not pass for success.
+        panic!("failed printing to stdout: {err}");
+    }
+}
+
 /// A [`CliError::Usage`] from any message.
 pub(crate) fn usage(message: impl Into<String>) -> CliError {
     CliError::Usage(message.into())

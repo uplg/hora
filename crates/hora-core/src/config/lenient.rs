@@ -7,23 +7,25 @@
 //! maintenance window on its own and drops the ones that do not, then runs
 //! the strict validation on what is left and drops the entry each error
 //! names, until the rest validates. References to what is gone are fixed
-//! rather than failed: a route loses the channel, a `depends_on` the monitor,
-//! a group token its group. Every removal becomes a [`ConfigIssue`], and the
-//! built-in monitor
-//! [`CONFIG_MONITOR_ID`] reports them like any outage. Only what has no
-//! partial form - the TOML syntax, the global sections (`[server]`,
-//! `[alerts]`, `[[peers]]`, ...) - still fails.
+//! rather than failed: a route loses the channel (and one left with none goes
+//! to every channel), a `depends_on` the monitor, a group token its group. A
+//! peer that does not validate is dropped the same way. Every change becomes
+//! a [`ConfigIssue`], and the built-in monitor [`CONFIG_MONITOR_ID`] reports
+//! them like any outage. Only what has no partial form - the TOML syntax, a
+//! section of the wrong shape (`[monitors]` for `[[monitors]]`), the global
+//! sections (`[server]`, `[alerts]`, ...) - still fails.
 //!
 //! The same rules apply to a live reload: an entry edited into an invalid
 //! state stops until it is fixed; an older version of it is never kept.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 use anyhow::Context as _;
 use serde::Deserialize;
 
 use super::env::{Lookup, expand_env_table};
+use super::validate::{BAD_PING_URL, RETENTION_TOO_SHORT};
 use super::{Channel, Config, Maintenance, Monitor, MonitorKind};
 
 /// Id of the built-in monitor that is down while the configuration has
@@ -141,16 +143,16 @@ pub(super) fn parse_lenient_with(
     exec_dir: Option<std::path::PathBuf>,
     lookup: Lookup<'_>,
 ) -> anyhow::Result<Config> {
-    let mut table: toml::Table = toml::from_str(raw).context("parsing config TOML")?;
+    let mut table = super::parse_table(raw)?;
     for warning in expand_env_table(&mut table, lookup) {
         tracing::warn!("{warning}");
     }
     let mut issues = Vec::new();
     // Each entry on its own: one that does not deserialize (a type error, an
     // unknown key, a monitor's own checks) goes, the rest stays.
-    let monitors = keep_valid::<Monitor>(&mut table, "monitors", "id", &mut issues);
-    let channels = keep_valid::<Channel>(&mut table, "channels", "name", &mut issues);
-    keep_valid::<Maintenance>(&mut table, "maintenance", "title", &mut issues);
+    let monitors = keep_valid::<Monitor>(&mut table, "monitors", "id", &mut issues)?;
+    let channels = keep_valid::<Channel>(&mut table, "channels", "name", &mut issues)?;
+    keep_valid::<Maintenance>(&mut table, "maintenance", "title", &mut issues)?;
 
     let mut config: Config = table.try_into().map_err(super::read_error)?;
     super::apply_env_overrides(&mut config);
@@ -158,7 +160,7 @@ pub(super) fn parse_lenient_with(
 
     // The strict validation on what is left, dropping the entry each error
     // names. Its warnings are said once, for the attempt that held.
-    let mut attempts = monitors + channels + config.maintenance.len() + 2;
+    let mut attempts = monitors + channels + config.maintenance.len() + config.peers.len() + 3;
     loop {
         prune(&mut config, &mut issues);
         let (validated, warnings) = super::captured_warnings(|| super::validate(&config));
@@ -181,7 +183,11 @@ pub(super) fn parse_lenient_with(
         attempts -= 1;
     }
 
-    config.cannot_alert = (channels > 0 && config.channels.is_empty())
+    report_token_clashes(&mut config, &mut issues);
+    // A channel left out by the dispatcher (its secret's variable is not set)
+    // alerts nobody, exactly like one that did not load.
+    let can_send = |channel: &Channel| channel.disabled_reason().is_none();
+    config.cannot_alert = (channels > 0 && !config.channels.iter().any(can_send))
         || (monitors > 0 && config.monitors.is_empty());
     add_builtins(&mut config, &mut issues);
     config.issues = issues;
@@ -190,14 +196,25 @@ pub(super) fn parse_lenient_with(
 
 /// Keep the entries of the array `key` that deserialize; report the others
 /// by their `label` field. Returns how many entries were configured.
+///
+/// # Errors
+///
+/// When `key` holds anything but an array: `[monitors]` with single brackets
+/// is one table. Read as "no monitor", a reload with that slip would stop
+/// every one of them without a word.
 fn keep_valid<T: serde::de::DeserializeOwned>(
     table: &mut toml::Table,
     key: &str,
     label: &str,
     issues: &mut Vec<ConfigIssue>,
-) -> usize {
-    let Some(toml::Value::Array(entries)) = table.remove(key) else {
-        return 0;
+) -> anyhow::Result<usize> {
+    let entries = match table.remove(key) {
+        None => return Ok(0),
+        Some(toml::Value::Array(entries)) => entries,
+        Some(_) => anyhow::bail!(
+            "{key} must be a list of tables: write [[{key}]], with double brackets, above \
+             each entry"
+        ),
     };
     let configured = entries.len();
     let mut kept = Vec::with_capacity(configured);
@@ -219,7 +236,7 @@ fn keep_valid<T: serde::de::DeserializeOwned>(
         }
     }
     table.insert(key.to_owned(), toml::Value::Array(kept));
-    configured
+    Ok(configured)
 }
 
 /// How an issue names the `index`th entry of the array `key`.
@@ -242,17 +259,19 @@ fn entry_item(key: &str, name: Option<&str>, index: usize) -> String {
 fn prune(config: &mut Config, issues: &mut Vec<ConfigIssue>) {
     prune_unnamed(config, issues);
     prune_dependencies(config, issues);
+    prune_values(config, issues);
 
-    let channels: HashSet<String> = config
-        .channels
-        .iter()
-        .map(|channel| channel.name().to_owned())
-        .collect();
-    // Who lost a route, per channel: one issue each, not one per route.
-    let mut removed: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut routes = Routes {
+        channels: config
+            .channels
+            .iter()
+            .map(|channel| channel.name().to_owned())
+            .collect(),
+        removed: BTreeMap::new(),
+        emptied: BTreeSet::new(),
+    };
     for monitor in &mut config.monitors {
-        let owner = format!("monitor {}", monitor.id);
-        drop_routes(&owner, &mut monitor.notify, &channels, &mut removed);
+        routes.fix(&format!("monitor {}", monitor.id), &mut monitor.notify);
     }
     let groups: HashSet<&str> = config
         .monitors
@@ -269,48 +288,76 @@ fn prune(config: &mut Config, issues: &mut Vec<ConfigIssue>) {
         }
     });
     for peer in &mut config.peers {
-        let owner = format!("peer {}", peer.id);
-        drop_routes(&owner, &mut peer.notify, &channels, &mut removed);
+        routes.fix(&format!("peer {}", peer.id), &mut peer.notify);
     }
-    drop_routes(
-        "updates",
-        &mut config.updates.notify,
-        &channels,
-        &mut removed,
-    );
-    drop_routes(
-        "alerts.notify_unconfirmed",
-        &mut config.alerts.notify_unconfirmed,
-        &channels,
-        &mut removed,
-    );
+    routes.fix("updates", &mut config.updates.notify);
+    // Unset, this one means the monitor's own channels.
+    routes.fix(UNCONFIRMED, &mut config.alerts.notify_unconfirmed);
     if let Some(digest) = &mut config.digest {
-        drop_routes("digest", &mut digest.notify, &channels, &mut removed);
+        routes.fix("digest", &mut digest.notify);
     }
     if let Some(builtin) = &mut config.config_monitor {
-        drop_routes(
-            "config_monitor",
-            &mut builtin.notify,
-            &channels,
-            &mut removed,
-        );
+        routes.fix("config_monitor", &mut builtin.notify);
     }
     if let Some(builtin) = &mut config.self_monitor {
-        drop_routes("self_monitor", &mut builtin.notify, &channels, &mut removed);
+        routes.fix("self_monitor", &mut builtin.notify);
     }
-    for (channel, owners) in removed {
-        let named = owners.iter().take(MAX_NAMED).cloned().collect::<Vec<_>>();
-        let more = match owners.len().saturating_sub(MAX_NAMED) {
-            0 => String::new(),
-            n => format!(" and {n} more"),
-        };
+    routes.report(issues);
+}
+
+/// Fix the values that have a safe reading, rather than drop the entry that
+/// holds them: the monitor goes on being checked, the peer being watched.
+fn prune_values(config: &mut Config, issues: &mut Vec<ConfigIssue>) {
+    // 0 days would erase every check at each purge.
+    if config.alerts.default_retention_days == 0 {
+        let days = super::default_retention_days();
+        config.alerts.default_retention_days = days;
         issues.push(ConfigIssue::new(
-            format!("notify {channel:?}"),
-            format!(
-                "the channel is not loaded; route removed from {}{more}",
-                named.join(", ")
-            ),
+            "alerts",
+            format!("default_{RETENTION_TOO_SHORT}; the default ({days}) is used"),
         ));
+    }
+    for monitor in &mut config.monitors {
+        if monitor.retention_days == Some(0) {
+            monitor.retention_days = None;
+            issues.push(ConfigIssue::new(
+                format!("monitor {}", monitor.id),
+                format!("{RETENTION_TOO_SHORT}; alerts.default_retention_days is used"),
+            ));
+        }
+    }
+    // A peer that is not watched either has nothing left: the validation
+    // refuses it, and it is dropped.
+    for peer in config.peers.iter_mut().filter(|peer| peer.is_watched()) {
+        if peer
+            .ping_url
+            .as_ref()
+            .is_some_and(|url| !super::validate::is_http_url(url.as_ref()))
+        {
+            peer.ping_url = None;
+            issues.push(ConfigIssue::new(
+                format!("peer {}", peer.id),
+                format!("{BAD_PING_URL}; the peer is watched but not pinged"),
+            ));
+        }
+    }
+}
+
+/// Report the tokens that serve two roles, which a strict load refuses. A
+/// group token is ignored: that takes back what it showed. A `push_token` or
+/// a `listen_token` stays as it is: leaving its monitor or its peer out would
+/// stop a check, and take nothing back - whoever holds it still has the
+/// server's token. Only the operator can change it.
+fn report_token_clashes(config: &mut Config, issues: &mut Vec<ConfigIssue>) {
+    for clash in super::validate::token_clashes(config) {
+        let mut issue = clash.issue;
+        if let Some(group) = clash.group {
+            config.server.group_tokens.remove(&group);
+            issue.reason.push_str("; token ignored");
+        } else {
+            issue.reason.push_str("; still accepted, change it");
+        }
+        issues.push(issue);
     }
 }
 
@@ -383,32 +430,82 @@ fn prune_dependencies(config: &mut Config, issues: &mut Vec<ConfigIssue>) {
 /// How many entries an issue names before it only counts the rest.
 const MAX_NAMED: usize = 5;
 
-/// Remove the routes to channels that are not loaded, noting `owner` under
-/// each such channel.
-fn drop_routes(
-    owner: &str,
-    routes: &mut Option<Vec<String>>,
-    channels: &HashSet<String>,
-    removed: &mut BTreeMap<String, Vec<String>>,
-) {
-    if let Some(routes) = routes {
-        routes.retain(|route| {
-            channels.contains(route) || {
-                removed
+/// `owners` as an issue lists them: the first [`MAX_NAMED`], and how many more.
+fn named<'a>(owners: impl ExactSizeIterator<Item = &'a String>) -> String {
+    let more = match owners.len().saturating_sub(MAX_NAMED) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    let named: Vec<&str> = owners.take(MAX_NAMED).map(String::as_str).collect();
+    format!("{}{more}", named.join(", "))
+}
+
+/// The owner of `[alerts] notify_unconfirmed`, as the issues name it.
+const UNCONFIRMED: &str = "alerts.notify_unconfirmed";
+
+/// The routes being fixed, against the channels that are loaded.
+struct Routes {
+    channels: HashSet<String>,
+    /// Who lost a route, per channel: one issue each, not one per route.
+    removed: BTreeMap<String, Vec<String>>,
+    /// Who lost the last one.
+    emptied: BTreeSet<String>,
+}
+
+impl Routes {
+    /// Remove from `routes` the channels that are not loaded. Left with none,
+    /// `owner` goes to every channel: an empty list would alert nobody, and
+    /// silence is the one thing a faulty channel must not cause. (A list
+    /// written empty is a choice, and stays.)
+    fn fix(&mut self, owner: &str, routes: &mut Option<Vec<String>>) {
+        let Some(names) = routes else { return };
+        let configured = names.len();
+        names.retain(|route| {
+            self.channels.contains(route) || {
+                self.removed
                     .entry(route.clone())
                     .or_default()
                     .push(owner.to_owned());
                 false
             }
         });
+        if names.is_empty() && configured > 0 {
+            *routes = None;
+            self.emptied.insert(owner.to_owned());
+        }
+    }
+
+    fn report(mut self, issues: &mut Vec<ConfigIssue>) {
+        for (channel, owners) in &self.removed {
+            issues.push(ConfigIssue::new(
+                format!("notify {channel:?}"),
+                format!(
+                    "the channel is not loaded; route removed from {}",
+                    named(owners.iter())
+                ),
+            ));
+        }
+        if self.emptied.remove(UNCONFIRMED) {
+            issues.push(ConfigIssue::new(
+                UNCONFIRMED,
+                "no channel is left; the monitor's own channels are used",
+            ));
+        }
+        if !self.emptied.is_empty() {
+            issues.push(ConfigIssue::new(
+                "notify",
+                format!(
+                    "no channel is left for {}; every channel is used",
+                    named(self.emptied.iter())
+                ),
+            ));
+        }
     }
 }
 
 /// Drop the entry the validation error `message` names, and say so. False
 /// when it names none: the error is about the file as a whole.
 fn drop_blamed(config: &mut Config, message: &str, issues: &mut Vec<ConfigIssue>) -> bool {
-    // A duplicate keeps the first: the error is about a later one.
-    let duplicate = message.contains("duplicate");
     if message.starts_with("digest:") {
         config.digest = None;
         issues.push(ConfigIssue::new(
@@ -430,30 +527,29 @@ fn drop_blamed(config: &mut Config, message: &str, issues: &mut Vec<ConfigIssue>
             return true;
         }
     }
-    let blamed = |prefixes: &[String]| prefixes.iter().any(|p| message.starts_with(p.as_str()));
-    let pick = |matches: Vec<usize>| {
-        if duplicate {
-            matches.last().copied()
-        } else {
-            matches.first().copied()
+    // No peer can confirm anything (any more), or one could only over a
+    // cleartext link: the alerts go out without their opinion.
+    if message.starts_with("confirm_with_peers requires")
+        || message.contains(": confirm_with_peers requires")
+    {
+        if let Some(health) = &mut config.health {
+            health.confirm_with_peers = false;
         }
-    };
+        for monitor in &mut config.monitors {
+            monitor.confirm_with_peers = None;
+        }
+        issues.push(ConfigIssue::new(
+            "confirm_with_peers",
+            format!("{message}; turned off"),
+        ));
+        return true;
+    }
 
-    let monitor = pick(
-        config
-            .monitors
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| {
-                let id = &m.id;
-                blamed(&[
-                    format!("monitor {id}:"),
-                    format!("monitor {id} "),
-                    format!("duplicate monitor id: {id}"),
-                ])
-            })
-            .map(|(index, _)| index)
-            .collect(),
+    let monitor = blamed(
+        message,
+        config.monitors.iter().map(|monitor| monitor.id.as_str()),
+        "monitor",
+        "duplicate monitor id",
     );
     if let Some(index) = monitor {
         let monitor = config.monitors.remove(index);
@@ -462,20 +558,11 @@ fn drop_blamed(config: &mut Config, message: &str, issues: &mut Vec<ConfigIssue>
         issues.push(ConfigIssue::new(owner, reason));
         return true;
     }
-    let channel = pick(
-        config
-            .channels
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| {
-                let name = c.name();
-                blamed(&[
-                    format!("channel {name}:"),
-                    format!("duplicate channel name: {name}"),
-                ])
-            })
-            .map(|(index, _)| index)
-            .collect(),
+    let channel = blamed(
+        message,
+        config.channels.iter().map(Channel::name),
+        "channel",
+        "duplicate channel name",
     );
     if let Some(index) = channel {
         let owner = format!("channel {}", config.channels.remove(index).name());
@@ -483,10 +570,22 @@ fn drop_blamed(config: &mut Config, message: &str, issues: &mut Vec<ConfigIssue>
         issues.push(ConfigIssue::new(owner, reason));
         return true;
     }
+    let peer = blamed(
+        message,
+        config.peers.iter().map(|peer| peer.id.as_str()),
+        "peer",
+        "duplicate peer id",
+    );
+    if let Some(index) = peer {
+        let owner = format!("peer {}", config.peers.remove(index).id);
+        let reason = without_owner(message, &owner);
+        issues.push(ConfigIssue::new(owner, reason));
+        return true;
+    }
     let window = config
         .maintenance
         .iter()
-        .position(|w| blamed(&[format!("maintenance window {:?}:", w.title)]));
+        .position(|w| message.starts_with(&format!("maintenance window {:?}:", w.title)));
     if let Some(index) = window {
         let title = config.maintenance.remove(index).title;
         let reason = without_owner(message, &format!("maintenance window {title:?}"));
@@ -494,6 +593,41 @@ fn drop_blamed(config: &mut Config, message: &str, issues: &mut Vec<ConfigIssue>
         return true;
     }
     false
+}
+
+/// The index of the entry the validation error `message` names, among the
+/// `names` of one `kind`.
+///
+/// - `<duplicate>: <name>`: the last entry of exactly that name. The first is
+///   kept, and so is one whose name only begins the same.
+/// - `<kind> <name>: ...` or `<kind> <name> ...`: the first of the longest
+///   name that fits, since a channel's or a peer's name is free text that may
+///   itself hold a colon or a space.
+fn blamed<'a>(
+    message: &str,
+    names: impl Iterator<Item = &'a str>,
+    kind: &str,
+    duplicate: &str,
+) -> Option<usize> {
+    let names: Vec<&str> = names.collect();
+    if let Some(twice) = message
+        .strip_prefix(duplicate)
+        .and_then(|rest| rest.strip_prefix(": "))
+    {
+        return names.iter().rposition(|name| *name == twice);
+    }
+    let rest = message.strip_prefix(kind)?.strip_prefix(' ')?;
+    names
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| {
+            rest.strip_prefix(**name)
+                .is_some_and(|after| after.starts_with([':', ' ']))
+        })
+        // `max_by_key` keeps the last maximum: the reverse, the first.
+        .rev()
+        .max_by_key(|(_, name)| name.len())
+        .map(|(index, _)| index)
 }
 
 /// `message` without the `owner` it starts with (`monitor api: ...`,
@@ -1036,5 +1170,189 @@ mod tests {
         .expect("loads");
         assert!(config.page.logo.is_none());
         assert!(has_issue(&config, "page.logo", "no logo shown"));
+    }
+
+    /// `[monitors]` is one table, not a list with one monitor. Read as none
+    /// at all, a reload with that slip stopped every monitor in silence.
+    #[test]
+    fn a_section_in_single_brackets_fails_the_load() {
+        let lookup = |_: &str| Err(std::env::VarError::NotPresent);
+        for (body, key) in [
+            (http("a").replace("[[monitors]]", "[monitors]"), "monitors"),
+            (WEBHOOK.replace("[[channels]]", "[channels]"), "channels"),
+            ("[maintenance]\ntitle = \"x\"\n".to_owned(), "maintenance"),
+        ] {
+            let error = parse_lenient_with(&format!("{HEAD}{body}"), None, &lookup)
+                .expect_err(key)
+                .to_string();
+            assert!(error.contains(&format!("write [[{key}]]")), "{error}");
+        }
+    }
+
+    /// Ids that begin alike are not duplicates of one another.
+    #[test]
+    fn a_duplicate_takes_no_neighbour_with_it() {
+        let config = load(&format!("{}{}{}", http("api"), http("api"), http("a")));
+        assert_eq!(
+            ids(&config),
+            ["api", "a", CONFIG_MONITOR_ID, SELF_MONITOR_ID]
+        );
+        assert_eq!(config.issues.len(), 1, "{:?}", config.issues);
+        let hook = |name: &str| WEBHOOK.replace("\"ok\"", &format!("{name:?}"));
+        let config = load(&format!("{}{}{}", hook("ops"), hook("ops"), hook("o")));
+        let names: Vec<_> = config.channels.iter().map(Channel::name).collect();
+        assert_eq!(names, ["ops", "o"]);
+        // Free text: the longest name that fits is the one meant.
+        assert_eq!(
+            blamed(
+                "channel ops: eu: sound",
+                ["ops", "ops: eu"].into_iter(),
+                "channel",
+                "duplicate channel name"
+            ),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn an_unknown_key_drops_only_its_channel() {
+        let typo = WEBHOOK.replace("\"ok\"", "\"typo\"") + "tokne = \"x\"\n";
+        let config = load(&format!("{WEBHOOK}{typo}{}", http("a")));
+        assert_eq!(config.channels.len(), 1);
+        assert!(
+            has_issue(&config, "channel typo", "unknown field `tokne`"),
+            "{:?}",
+            config.issues
+        );
+    }
+
+    /// Losing its last channel must not leave a monitor - the one that
+    /// reports this very fault included - without anybody to alert.
+    #[test]
+    fn a_route_left_empty_goes_to_every_channel() {
+        let config = load(&format!(
+            "[config_monitor]\nnotify = [\"broken\"]\n[alerts]\n\
+             notify_unconfirmed = [\"broken\"]\n{WEBHOOK}{BROKEN}{}notify = [\"broken\"]\n{}\
+             notify = []\n",
+            http("a"),
+            http("quiet")
+        ));
+        let notify = |id: &str| &config.find_monitor(id).expect("monitor").notify;
+        assert_eq!(*notify("a"), None);
+        assert_eq!(*notify(CONFIG_MONITOR_ID), None);
+        assert_eq!(*notify("quiet"), Some(Vec::new()), "empty by choice");
+        assert_eq!(config.alerts.notify_unconfirmed, None);
+        assert!(
+            has_issue(
+                &config,
+                "notify",
+                "no channel is left for config_monitor, monitor a; every channel is used"
+            ),
+            "{:?}",
+            config.issues
+        );
+        assert!(has_issue(
+            &config,
+            "alerts.notify_unconfirmed",
+            "own channels"
+        ));
+    }
+
+    /// Channels that all lost their secret deliver nothing: the heartbeat is
+    /// withheld as if none had loaded. One that works is enough.
+    #[test]
+    fn disabled_channels_only_mean_hora_cannot_alert() {
+        let off = WEBHOOK.replace("\"ok\"", "\"off\"").replace(
+            "https://hooks.example.com/x",
+            "${HORA_TEST_A_VARIABLE_NOBODY_SETS}",
+        );
+        let config = load(&format!("{off}{}", http("a")));
+        assert_eq!(config.issues, [], "a warning, as ever");
+        assert!(config.cannot_alert);
+        assert!(!load(&format!("{off}{WEBHOOK}{}", http("a"))).cannot_alert);
+        // An address the relay cannot be built from is no channel either.
+        let mail = "[[channels]]\nname = \"m\"\ntype = \"email\"\nhost = \"smtp.example\"\n\
+                    from = \"nobody\"\nto = \"ops@example.com\"\n";
+        assert!(load(&format!("{mail}{}", http("a"))).cannot_alert);
+    }
+
+    /// What newer versions refuse must not take a running node down: the
+    /// value is replaced, the monitor goes on being checked.
+    #[test]
+    fn a_retention_of_zero_days_falls_back_to_the_default() {
+        let config = load(&format!(
+            "[alerts]\ndefault_retention_days = 0\n{}retention_days = 0\n",
+            http("a")
+        ));
+        assert_eq!(ids(&config), ["a", CONFIG_MONITOR_ID, SELF_MONITOR_ID]);
+        assert_eq!(config.alerts.default_retention_days, 90);
+        assert_eq!(config.monitors[0].retention_days(90), 90);
+        assert!(has_issue(&config, "alerts", "the default (90) is used"));
+        assert!(has_issue(&config, "monitor a", "at least 1"));
+    }
+
+    #[test]
+    fn a_token_with_two_roles_is_reported_without_stopping_anything() {
+        const TOKEN: &str = "0123456789abcdef";
+        let config = load(&format!(
+            "auth_token = \"{TOKEN}\"\n[server.group_tokens]\nops = \"{TOKEN}\"\n\
+             [health]\nid = \"n\"\n[[peers]]\nid = \"b\"\nname = \"B\"\n\
+             expect_every_secs = 60\nlisten_token = \"{TOKEN}\"\n{}group = \"ops\"\n\
+             push_token = \"{TOKEN}\"\n",
+            http("a")
+        ));
+        assert!(config.server.auth_token.is_some());
+        assert!(config.server.group_tokens.is_empty());
+        assert!(config.find_monitor("a").is_some() && config.peers.len() == 1);
+        assert_eq!(config.issues.len(), 3, "{:?}", config.issues);
+        assert!(has_issue(
+            &config,
+            "server.group_tokens[\"ops\"]",
+            "token ignored"
+        ));
+        assert!(has_issue(&config, "monitor a", "push_token must differ"));
+        assert!(has_issue(&config, "peer b", "listen_token must differ"));
+        assert!(!format!("{:?}", config.issues).contains(TOKEN));
+    }
+
+    /// A `ping_url` that is none (its variable is not set) costs the ping,
+    /// not the watch; a peer left with nothing goes, and with the last one
+    /// that could confirm, the confirmation.
+    #[test]
+    fn a_faulty_peer_costs_what_is_faulty() {
+        let mesh = |peer: &str| {
+            format!(
+                "[health]\nid = \"n\"\nconfirm_with_peers = true\n[[peers]]\nid = \"b\"\n\
+                 name = \"B\"\n{peer}{}confirm_with_peers = true\n",
+                http("a")
+            )
+        };
+        let watched = "expect_every_secs = 60\nlisten_token = \"0123456789abcdef\"\n";
+        let config = load(&mesh(&format!("ping_url = \"\"\n{watched}")));
+        assert_eq!(config.peers.len(), 1);
+        assert!(config.peers[0].ping_url.is_none() && config.peers[0].is_watched());
+        assert!(has_issue(&config, "peer b", "watched but not pinged"));
+        assert!(has_issue(&config, "confirm_with_peers", "turned off"));
+        assert!(
+            config
+                .health
+                .is_some_and(|health| !health.confirm_with_peers)
+        );
+
+        let config = load(&mesh("ping_url = \"nowhere\"\n"));
+        assert_eq!(config.peers.len(), 0);
+        assert!(
+            has_issue(&config, "peer b", "ping_url must be"),
+            "{:?}",
+            config.issues
+        );
+        assert!(config.find_monitor("a").is_some());
+
+        // Over cleartext the peer's word is worth nothing; its heartbeat is.
+        let config = load(&mesh(&format!(
+            "ping_url = \"HTTP://b.example/api/push/n\"\n{watched}"
+        )));
+        assert_eq!(config.peers.len(), 1);
+        assert!(has_issue(&config, "confirm_with_peers", "turned off"));
     }
 }
