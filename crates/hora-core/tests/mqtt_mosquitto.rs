@@ -145,9 +145,15 @@ async fn mqtt_mosquitto_retained_periodic_restart_reload_and_one_connection() {
     assert!(!metric_check.outcome().is_up());
     // Reconnected with nothing cached yet: the scheduler's view gives no
     // verdict within the grace instead of a false down.
+    // A grace of a minute, not the one second of `periodic`: Hora may be back
+    // well before the publisher waited for above.
+    let patient = MqttSpec {
+        max_age_secs: Some(60),
+        ..periodic.clone()
+    };
     let mut settling = hub
-        .check(&periodic)
-        .with_grace(hora_core::mqtt::grace(60, &periodic));
+        .check(&patient)
+        .with_grace(hora_core::mqtt::grace(60, &patient));
     tokio::time::timeout(Duration::from_secs(20), async {
         while settling.verdict().is_some() {
             tokio::time::sleep(Duration::from_millis(25)).await;
