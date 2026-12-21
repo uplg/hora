@@ -2008,6 +2008,35 @@ async fn a_clock_in_the_past_never_deletes_buckets_whose_checks_are_gone() {
     assert_eq!(days, [(hour - SECONDS_PER_DAY, 9), (hour, 2)]);
 }
 
+/// Same board, two retentions: the hour whose checks only one monitor still
+/// has stays whole, and so does all below it. The roll-up resumes above the
+/// newest hour left, so anything dropped there would be a hole for good.
+#[tokio::test]
+async fn a_clock_in_the_past_leaves_no_hole_between_two_retentions() {
+    let store = Store::in_memory().await;
+    let first = 1_000 * SECONDS_PER_DAY;
+    let end = first + 3 * 3600;
+    for hour in 0..3 {
+        for id in ["long", "short"] {
+            insert(&store, id, first + hour * 3600 + 10, 1, Some(10)).await;
+        }
+    }
+    downsample_hourly(&store, end).await.unwrap();
+    sqlx::query("DELETE FROM checks WHERE monitor_id = 'short' AND time < ?")
+        .bind(first + 2 * 3600)
+        .execute(store.sqlx())
+        .await
+        .unwrap();
+
+    // In 1970 for several passes, then set right.
+    for pass in 1..=3 {
+        downsample_hourly(&store, pass * 3600).await.unwrap();
+    }
+    assert_eq!(count(&store, "checks_hourly").await, 4);
+    downsample_hourly(&store, end).await.unwrap();
+    assert_eq!(count(&store, "checks_hourly").await, 6);
+}
+
 /// With the caches: the clock goes back, and what is recorded then is inside
 /// what they had already closed.
 #[tokio::test]

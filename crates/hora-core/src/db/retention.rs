@@ -157,11 +157,14 @@ const MAX_FUTURE_HOURS_PER_CALL: i64 = 26;
 /// that ran ahead wrote them. Left in place they would be taken for the real
 /// ones when their hour comes.
 ///
-/// Only the buckets whose raw checks are all still there go, so nothing is
-/// lost even when it is *this* clock that is wrong (a board that boots in
-/// 1970 until NTP answers sees its whole history in the future): what is
-/// deleted is rolled up again later, and an older bucket, whose checks were
-/// pruned, stays. A few hours per call for the same reason.
+/// Only what can be rolled up again goes, so nothing is lost even when it is
+/// *this* clock that is wrong (a board that boots in 1970 until NTP answers
+/// sees its whole history in the future). An hour goes whole, and only while
+/// every bucket of it still has its raw checks; from the newest down, the
+/// first hour that has not ends the pass. The roll-up resumes above the newest
+/// hour left, whichever monitor it belongs to: an hour dropped below that one,
+/// or for some monitors only, would never be made again. A few hours per call
+/// for the same reason.
 async fn drop_future_hours(store: &Store, end: i64) -> sqlx::Result<()> {
     let hours: Vec<i64> = sqlx::query_scalar(
         "SELECT DISTINCT hour FROM checks_hourly WHERE hour >= ? ORDER BY hour DESC LIMIT ?",
@@ -172,16 +175,21 @@ async fn drop_future_hours(store: &Store, end: i64) -> sqlx::Result<()> {
     .await?;
     let mut dropped = 0;
     for hour in hours {
-        dropped += sqlx::query(
-            "DELETE FROM checks_hourly WHERE hour = ?1 \
-             AND up_count + down_count + degraded_count <= ( \
-                SELECT COUNT(*) FROM checks WHERE checks.monitor_id = checks_hourly.monitor_id \
-                AND time >= ?1 AND time < ?1 + 3600)",
+        let deleted = sqlx::query(
+            "DELETE FROM checks_hourly WHERE hour = ?1 AND NOT EXISTS ( \
+                SELECT 1 FROM checks_hourly AS bucket WHERE bucket.hour = ?1 \
+                AND bucket.up_count + bucket.down_count + bucket.degraded_count > ( \
+                    SELECT COUNT(*) FROM checks WHERE checks.monitor_id = bucket.monitor_id \
+                    AND time >= ?1 AND time < ?1 + 3600))",
         )
         .bind(hour)
         .execute(store.sqlx())
         .await?
         .rows_affected();
+        if deleted == 0 {
+            break;
+        }
+        dropped += deleted;
     }
     if dropped > 0 {
         tracing::warn!(
