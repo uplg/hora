@@ -227,13 +227,14 @@ pub async fn recent_checks(
     .await
 }
 
-/// A stored check reduced to what `hora tune` replays: when it ran, its status
-/// and the latency sample, if any.
+/// A stored check reduced to what `hora tune` replays: when it ran, its status,
+/// the latency sample, if any, and whether it is a heartbeat that did not come.
 #[derive(Debug, sqlx::FromRow)]
 pub struct CheckSample {
     pub time: i64,
     pub status: CheckStatus,
     pub latency_ms: Option<i64>,
+    pub missed: bool,
 }
 
 /// Every stored check for a monitor since `since`, oldest first - the raw
@@ -251,7 +252,7 @@ pub async fn check_samples(
     since: i64,
 ) -> sqlx::Result<Vec<CheckSample>> {
     sqlx::query_as::<_, CheckSample>(
-        "SELECT time, status, latency_ms FROM checks \
+        "SELECT time, status, latency_ms, source = 'miss' AS missed FROM checks \
          WHERE monitor_id = ? AND time >= ? ORDER BY time ASC",
     )
     .bind(monitor_id)

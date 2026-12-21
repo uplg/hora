@@ -64,6 +64,7 @@ pub(crate) async fn tune(args: &[String]) -> Result<(), CliError> {
             group: monitor.group.as_deref(),
             kind: monitor.kind().as_str(),
             interval_secs: monitor.interval_secs,
+            retry_interval_secs: monitor.retry_interval_secs,
             current_threshold: config.fail_threshold(&monitor.id),
             current_degraded_over_ms: monitor.degraded_over_ms,
         };
@@ -110,7 +111,16 @@ fn print_tuning(t: &hora_core::tune::MonitorTuning) {
         t.checks, t.down_checks, t.current_threshold
     );
 
-    if t.runs.is_empty() {
+    if t.missed_heartbeats > 0 {
+        println!(
+            "  missed heartbeats: {} outage{} - each alerts at once, whatever fail_threshold is",
+            t.missed_heartbeats,
+            if t.missed_heartbeats == 1 { "" } else { "s" }
+        );
+    }
+    if t.runs.is_empty() && t.missed_heartbeats > 0 {
+        println!("  no other failures in the window - nothing to tune for fail_threshold");
+    } else if t.runs.is_empty() {
         println!("  no failures in the window - nothing to tune for fail_threshold");
     } else {
         let lengths: Vec<String> = t.runs.iter().map(ToString::to_string).collect();
@@ -153,7 +163,9 @@ fn print_tuning(t: &hora_core::tune::MonitorTuning) {
 
 /// The one-line `fail_threshold` recommendation under the replay table.
 fn print_threshold_advice(t: &hora_core::tune::MonitorTuning) {
-    let interval = i64::try_from(t.interval_secs).unwrap_or(0);
+    let detect_after = |threshold| {
+        hora_core::tune::detect_after(threshold, t.interval_secs, t.retry_interval_secs)
+    };
     let longest = t.advice.longest_run;
 
     // Every failure was an isolated single-check blip: this is the anti-flap
@@ -210,7 +222,7 @@ fn print_threshold_advice(t: &hora_core::tune::MonitorTuning) {
             t.advice.longest_run
         ),
         std::cmp::Ordering::Greater => {
-            let delay = i64::from(rec - t.current_threshold).saturating_mul(interval);
+            let delay = detect_after(rec) - detect_after(t.current_threshold);
             println!(
                 "  -> raise fail_threshold to {rec}: {} alerts instead of {} over the window \
                  (drops flaps <= {flap_max}), same real outages, +{} to detect",
@@ -221,7 +233,7 @@ fn print_threshold_advice(t: &hora_core::tune::MonitorTuning) {
             println!("{}", apply_hint(&t.id, rec));
         }
         std::cmp::Ordering::Less => {
-            let saved = i64::from(t.current_threshold - rec).saturating_mul(interval);
+            let saved = detect_after(t.current_threshold) - detect_after(rec);
             println!(
                 "  -> fail_threshold {rec} would catch the same outages {} sooner; \
                  the current {} only adds delay (no extra flaps above {flap_max} to filter)",
