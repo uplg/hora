@@ -27,19 +27,30 @@ pub struct MonitorMonth {
     pub up: i64,
     pub down: i64,
     pub degraded: i64,
-    /// Availability in basis points (9 997 = 99.97%); `None` without checks.
+    /// Availability in basis points (9 997 = 99.97%), rounded down; `None`
+    /// without checks.
     pub uptime_bp: Option<i64>,
-    /// Incidents that overlapped the month.
+    /// Outages that overlapped the month. A down only this node saw is not
+    /// one: it counts in [`Self::local_incidents`] and nowhere else.
     pub incidents: usize,
+    /// Downs that overlapped the month and that only this node saw (see
+    /// [`db::Incident::seen_here_only`]). Their failed checks are in the
+    /// uptime all the same.
+    pub local_incidents: usize,
     /// Confirmed-down time within the month, seconds (incident spans clipped
     /// to the month's bounds; an open incident counts up to `now`).
     pub downtime_secs: i64,
     /// Mean time to repair: average duration of the incidents that *ended*
     /// inside the month. `None` when none did.
     pub mttr_secs: Option<i64>,
+    /// How many incidents that average is over, and their total length: what
+    /// an average over several monitors is made from.
+    pub repairs: usize,
+    pub repair_secs: i64,
     /// The availability SLO in basis points, when configured.
     pub slo_bp: Option<u32>,
-    /// Whether the month met the SLO target (only when both are known).
+    /// Whether the month met the SLO target (only when both are known),
+    /// decided on the counts, not on the rounded `uptime_bp`.
     pub slo_met: Option<bool>,
     /// The month's error budget at the SLO, minutes.
     pub budget_minutes: Option<i64>,
@@ -154,8 +165,9 @@ pub async fn build(store: &Store, config: &Config, month: &str) -> anyhow::Resul
         let uptime_bp = fmt::basis_points(available, total);
 
         let mut count = 0_usize;
+        let mut local_incidents = 0_usize;
         let mut downtime_secs = 0_i64;
-        let mut repairs: Vec<i64> = Vec::new();
+        let (mut repairs, mut repair_secs) = (0_usize, 0_i64);
         for incident in incidents
             .iter()
             .filter(|incident| incident.monitor_id == monitor.id)
@@ -165,20 +177,25 @@ pub async fn build(store: &Store, config: &Config, month: &str) -> anyhow::Resul
             if overlap <= 0 {
                 continue;
             }
+            if incident.seen_here_only() {
+                local_incidents += 1;
+                continue;
+            }
             count += 1;
             downtime_secs += overlap;
             if let (Some(ended), Some(duration)) = (incident.ended_at, incident.duration_s)
                 && ended >= start
                 && ended < end
             {
-                repairs.push(duration);
+                repairs += 1;
+                repair_secs += duration;
             }
         }
-        let mttr_secs = (!repairs.is_empty())
-            .then(|| repairs.iter().sum::<i64>() / i64::try_from(repairs.len()).unwrap_or(1));
+        let mttr_secs =
+            (repairs > 0).then(|| repair_secs / i64::try_from(repairs).unwrap_or(i64::MAX));
 
         let (slo_met, budget_minutes, budget_consumed_minutes) =
-            slo_columns(monitor, uptime_bp, available, total, start, covered_end);
+            slo_columns(monitor, available, total, start, covered_end);
 
         rows.push(MonitorMonth {
             id: monitor.id.clone(),
@@ -190,8 +207,11 @@ pub async fn build(store: &Store, config: &Config, month: &str) -> anyhow::Resul
             degraded,
             uptime_bp,
             incidents: count,
+            local_incidents,
             downtime_secs,
             mttr_secs,
+            repairs,
+            repair_secs,
             slo_bp: monitor.slo_uptime,
             slo_met,
             budget_minutes,
@@ -220,7 +240,6 @@ pub async fn build(store: &Store, config: &Config, month: &str) -> anyhow::Resul
 /// window setting governs alerting, not the calendar report).
 fn slo_columns(
     monitor: &Monitor,
-    uptime_bp: Option<i64>,
     available: i64,
     total: i64,
     start: i64,
@@ -234,7 +253,9 @@ fn slo_columns(
     let budget = slo::budget_minutes(month_days, slo_bp);
     let covered_minutes = (covered_end - start) / 60;
     let consumed = (total > 0).then(|| slo::consumed_minutes(available, total, covered_minutes));
-    let met = uptime_bp.map(|bp| bp >= i64::from(slo_bp));
+    // Exact: 99.895 % does not meet 99.9 %, however it is displayed.
+    let met = (total > 0)
+        .then(|| i128::from(available) * 10_000 >= i128::from(slo_bp) * i128::from(total));
     (met, Some(budget), consumed)
 }
 
@@ -274,6 +295,65 @@ mod tests {
         assert_eq!(previous_month(mid_january), "2025-12");
         let mid_june = crate::clock::parse_rfc3339("2026-06-12T10:00:00Z").unwrap();
         assert_eq!(previous_month(mid_june), "2026-05");
+    }
+
+    #[test]
+    fn a_target_is_met_or_missed_without_rounding() {
+        let config = crate::config::parse(
+            "[page]\n[server]\n[[monitors]]\nid = \"m\"\nname = \"M\"\n\
+             target = \"https://example.com\"\ninterval_secs = 60\nslo_uptime = 99.9\n",
+        )
+        .expect("config");
+        let met = |available, total| {
+            slo_columns(
+                &config.monitors[0],
+                available,
+                total,
+                0,
+                31 * SECONDS_PER_DAY,
+            )
+            .0
+        };
+        assert_eq!(met(9990, 10_000), Some(true));
+        // 99.895 % and 99.8999 %: both once read "99.90 %, met".
+        assert_eq!(met(19_979, 20_000), Some(false));
+        assert_eq!(met(99_899, 100_000), Some(false));
+        assert_eq!(met(0, 0), None);
+    }
+
+    /// A down only this node saw is counted apart; once the peers confirmed
+    /// it, it is an outage like any other.
+    #[tokio::test]
+    async fn a_down_seen_from_here_only_is_no_outage_of_the_month() {
+        let store = crate::db::Store::in_memory().await;
+        let (start, _) = month_bounds("2021-01").unwrap();
+        for (at, length, local_only) in [
+            (0, 600, Some(true)),
+            (7200, 120, Some(false)),
+            (9000, 60, None),
+        ] {
+            sqlx::query(
+                "INSERT INTO incidents \
+                    (monitor_id, started_at, ended_at, duration_s, local_only, created_at) \
+                 VALUES ('m', ?1, ?1 + ?2, ?2, ?3, ?1)",
+            )
+            .bind(start + at)
+            .bind(length)
+            .bind(local_only)
+            .execute(store.sqlx())
+            .await
+            .unwrap();
+        }
+        let config = crate::config::parse(
+            "[page]\n[server]\n[[monitors]]\nid = \"m\"\nname = \"M\"\n\
+             target = \"https://example.com\"\ninterval_secs = 60\n",
+        )
+        .expect("config");
+        let report = build(&store, &config, "2021-01").await.expect("report");
+        let row = &report.rows[0];
+        assert_eq!((row.incidents, row.local_incidents), (2, 1));
+        assert_eq!(row.downtime_secs, 180);
+        assert_eq!((row.repairs, row.mttr_secs), (2, Some(90)));
     }
 
     #[tokio::test]

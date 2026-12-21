@@ -7,16 +7,22 @@ use std::fmt::Write as _;
 use crate::display::DisplayState;
 use crate::summary::Summary;
 
-/// Render the summary as text. `operator` adds the watched peers (node names
-/// stay off public pages).
-pub(crate) fn render(summary: &Summary, operator: bool) -> String {
+/// Render the summary as text. `operator` adds the watched peers and whether
+/// they are heard; `private` says that something is watched, which this viewer
+/// may not see (as the page's private door does).
+pub(crate) fn render(summary: &Summary, operator: bool, private: bool) -> String {
     let mut out = String::with_capacity(2048);
     let _ = writeln!(out, "{}", summary.title);
     // Bytes would over-shoot on accented titles; chars is close enough.
     let _ = writeln!(out, "{}", "=".repeat(summary.title.chars().count()));
     let _ = writeln!(out);
     if summary.monitors.is_empty() {
-        let _ = writeln!(out, "Nothing to watch yet.");
+        let nothing = if private {
+            "This page is private: its services show with an access token."
+        } else {
+            "Nothing to watch yet."
+        };
+        let _ = writeln!(out, "{nothing}");
         let _ = writeln!(out, "{}", summary.when());
         return out;
     }
@@ -92,7 +98,13 @@ pub(crate) fn render(summary: &Summary, operator: bool) -> String {
                 let _ = writeln!(out, "      probably caused by {cause}");
             }
             if !monitor.impacted.is_empty() {
-                let _ = writeln!(out, "      {} depend on it", monitor.impacted.join(", "));
+                let verb = if monitor.impacted.len() == 1 {
+                    "depends"
+                } else {
+                    "depend"
+                };
+                let names = monitor.impacted.join(", ");
+                let _ = writeln!(out, "      {names} {verb} on it");
             }
         }
         let _ = writeln!(out);

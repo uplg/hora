@@ -1,6 +1,6 @@
 //! Handler error type: a 404 for missing resources, otherwise a logged 500.
 
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
 pub enum AppError {
@@ -20,7 +20,13 @@ impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         match self {
             Self::NotFound(what) => (StatusCode::NOT_FOUND, what).into_response(),
-            Self::Unauthorized(what) => (StatusCode::UNAUTHORIZED, what).into_response(),
+            // A 401 names the scheme that would do (RFC 9110, 11.6.1).
+            Self::Unauthorized(what) => (
+                StatusCode::UNAUTHORIZED,
+                [(header::WWW_AUTHENTICATE, "Bearer")],
+                what,
+            )
+                .into_response(),
             Self::BadRequest(what) => (StatusCode::BAD_REQUEST, what).into_response(),
             Self::Unavailable(what) => (StatusCode::SERVICE_UNAVAILABLE, what).into_response(),
             Self::Internal(err) => {

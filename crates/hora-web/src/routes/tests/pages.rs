@@ -678,10 +678,18 @@ async fn a_token_never_reaches_another_viewers_page() {
     assert!(!by_header.contains("0123456789abcdef"), "{by_header}");
     assert!(!by_header.contains("data-theme"), "{by_header}");
 
-    // A wrong token falls back to the public view: echoed in its own links
-    // only, never into the next anonymous visitor's page.
+    // A wrong token falls back to the public view and is not echoed: it
+    // opens nothing, so no link has a use for it.
     let wrong = fetch("/?token=guess-guess-guess", None).await;
-    assert!(wrong.contains("?token=guess-guess-guess"), "{wrong}");
+    assert!(!wrong.contains("guess-guess-guess"), "{wrong}");
+    let long = fetch(&format!("/?token={}", "a".repeat(5000)), None).await;
+    assert!(!long.contains("aaaaaaaa"), "{long}");
+    // Both credentials: the links carry the query's when that one opens the
+    // page, and never the header's.
+    let both = fetch("/?token=guess-guess-guess", Some("0123456789abcdef")).await;
+    assert!(both.contains("Operator"), "{both}");
+    assert!(!both.contains("guess-guess-guess"), "{both}");
+    assert!(!both.contains("0123456789abcdef"), "{both}");
     let public = fetch("/", None).await;
     assert!(!public.contains("guess-guess-guess"), "{public}");
     assert!(!public.contains("0123456789abcdef"), "{public}");
@@ -1063,5 +1071,200 @@ async fn a_monitor_is_down_on_the_page_by_its_own_fail_threshold() {
         )
         .await;
         assert!(badge.contains(&format!(">{word}<")), "{id}: {badge}");
+    }
+}
+
+/// Three tenants, one token naming one group and one naming two.
+const DEPENDENTS: &str = r#"
+        [page]
+        [server]
+        auth_token = "0123456789abcdef"
+        [server.group_tokens]
+        App = "appappappappapp1"
+        Left = "sharedsharedshared"
+        Other = "sharedsharedshared"
+        [[monitors]]
+        id = "web"
+        name = "Web"
+        target = "https://example.com"
+        interval_secs = 60
+        group = "App"
+        public_error_detail = true
+        depends_on = ["db", "intra", "gate"]
+        [[monitors]]
+        id = "intra"
+        name = "Intra"
+        target = "https://intra.example.com"
+        interval_secs = 60
+        group = "App"
+        public = false
+        [[monitors]]
+        id = "gate"
+        name = "Gateway"
+        target = "https://gate.example.com"
+        interval_secs = 60
+        group = "Other"
+        [[monitors]]
+        id = "db"
+        name = "Internal DB"
+        target = "https://db.internal"
+        interval_secs = 60
+        group = "Left"
+        public = false
+    "#;
+
+/// "Depends on" names only what the viewer may name: a private monitor of
+/// another group (or any, for the public) is not told.
+#[tokio::test]
+async fn dependencies_are_named_to_who_may_know_them() {
+    let app = app_from(DEPENDENTS).await;
+    let page = |query: &'static str| {
+        let app = app.clone();
+        async move {
+            let uri = format!("/monitor/web{query}");
+            body_text(app.oneshot(get(&uri)).await.unwrap()).await
+        }
+    };
+    let public = page("").await;
+    assert!(public.contains("Gateway"), "{public}");
+    assert!(
+        !public.contains("Internal DB") && !public.contains("Intra"),
+        "{public}"
+    );
+    let group = page("?token=appappappappapp1").await;
+    assert!(
+        group.contains("Intra") && group.contains("Gateway"),
+        "{group}"
+    );
+    assert!(!group.contains("Internal DB"), "{group}");
+    let operator = page("?token=0123456789abcdef").await;
+    assert!(operator.contains("Internal DB"), "{operator}");
+}
+
+/// The incident lists open to a group's token on its own group, and on
+/// nothing else; a token two groups share names neither.
+#[tokio::test]
+async fn a_group_token_reads_its_own_history() {
+    let (app, store) = app_with_pool(DEPENDENTS).await;
+    for monitor in ["web", "intra", "db", "gate"] {
+        hora_core::db::insert_incident_start(&store, monitor, None, None, None, &[], None, None)
+            .await
+            .unwrap();
+    }
+    for uri in ["/history", "/timeline", "/history.atom"] {
+        let page = |query: &'static str| {
+            let app = app.clone();
+            async move {
+                let uri = format!("{uri}{query}");
+                body_text(app.oneshot(get(&uri)).await.unwrap()).await
+            }
+        };
+        let group = page("?token=appappappappapp1").await;
+        assert!(
+            group.contains("Web") && group.contains("Intra"),
+            "{uri}: {group}"
+        );
+        assert!(!group.contains("Internal DB"), "{uri}: {group}");
+        // Its own group's lists: not even the other public services.
+        assert!(!group.contains("Gateway"), "{uri}: {group}");
+        for query in ["", "?token=sharedsharedshared"] {
+            let public = page(query).await;
+            assert!(
+                public.contains("Web") && public.contains("Gateway"),
+                "{uri}: {public}"
+            );
+            assert!(!public.contains("Intra"), "{uri}{query}: {public}");
+            assert!(!public.contains("Internal DB"), "{uri}{query}: {public}");
+            assert!(!public.contains("sharedshared"), "{uri}{query}: {public}");
+        }
+    }
+    // Its navigation goes round its own pages, token in hand.
+    let app = app.clone();
+    let page = body_text(
+        app.oneshot(get("/history?token=appappappappapp1"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        page.contains("href=\"/status/App?token=appappappappapp1\""),
+        "{page}"
+    );
+    assert!(
+        page.contains("?group=App&amp;token=appappappappapp1"),
+        "{page}"
+    );
+}
+
+/// The watched peers are the operator's to know, in the JSON as on the page.
+#[tokio::test]
+async fn only_the_operator_summary_lists_the_peers() {
+    let app = test_app().await;
+    for (query, listed) in [
+        ("", 0),
+        ("?token=viewviewviewview", 0),
+        ("?token=0123456789abcdef", 1),
+    ] {
+        let uri = format!("/api/summary{query}");
+        let body = body_text(app.clone().oneshot(get(&uri)).await.unwrap()).await;
+        let summary: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            summary["peers"].as_array().map(Vec::len),
+            Some(listed),
+            "{uri}"
+        );
+    }
+}
+
+/// An outage that began before the bar's first day and still runs is part
+/// of its figure, and so is the time of an open one.
+#[tokio::test]
+async fn an_outage_older_than_the_bar_counts_in_its_figure() {
+    let (app, store) = test_app_with_pool().await;
+    let now = jiff::Timestamp::now().as_second();
+    sqlx::query("INSERT INTO checks (time, monitor_id, status) VALUES (?, 'web', 0)")
+        .bind(now - 60)
+        .execute(store.fixture_pool())
+        .await
+        .unwrap();
+    for (started, ended) in [
+        (now - 200 * 86_400, None),
+        (now - 86_400, Some(now - 86_340)),
+    ] {
+        sqlx::query(
+            "INSERT INTO incidents (monitor_id, started_at, ended_at, duration_s, created_at) \
+             VALUES ('web', ?1, ?2, ?2 - ?1, ?1)",
+        )
+        .bind(started)
+        .bind(ended)
+        .execute(store.fixture_pool())
+        .await
+        .unwrap();
+    }
+    let page = body_text(app.oneshot(get("/monitor/web")).await.unwrap()).await;
+    assert!(page.contains("2 outages, 200 d"), "{page}");
+    assert!(page.contains("in all so far"), "{page}");
+}
+
+/// curl on a page whose services are all private: said to be private, as the
+/// page itself says, not empty.
+#[tokio::test]
+async fn curl_on_a_private_page_is_told_so() {
+    let monitor = "[[monitors]]\nid = \"a\"\nname = \"A\"\ntarget = \"https://a.example\"\n\
+                   interval_secs = 60\npublic = false\n";
+    for (monitors, said) in [
+        (monitor, "This page is private"),
+        ("", "Nothing to watch yet"),
+    ] {
+        let app = app_from(&format!(
+            "[page]\n[server]\nview_token = \"viewviewviewview\"\n{monitors}"
+        ))
+        .await;
+        let mut request = get("/");
+        request
+            .headers_mut()
+            .insert(header::USER_AGENT, "curl/8.0".parse().unwrap());
+        let text = body_text(app.oneshot(request).await.unwrap()).await;
+        assert!(text.contains(said), "{text}");
     }
 }

@@ -750,7 +750,15 @@ async fn incident_marks_give_the_last_end_and_the_open_start() {
     assert_eq!(marks["first"], mark(None, Some(70)));
     assert!(!marks.contains_key("never"));
 
-    // One monitor's own incidents, newest first, from `since`.
+    // One monitor's own incidents, newest first: those that ran past
+    // `since`, whenever they began.
+    assert_eq!(
+        super::monitor_incidents(&store, "calm", 40, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
     let starts: Vec<i64> = super::monitor_incidents(&store, "calm", 20, 10)
         .await
         .unwrap()

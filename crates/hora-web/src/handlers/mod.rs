@@ -14,7 +14,7 @@ use std::sync::LazyLock;
 
 use axum::Json;
 use axum::extract::State;
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use utoipa::OpenApi;
 use utoipa::openapi::security::{ApiKey, ApiKeyValue, Http, HttpAuthScheme, SecurityScheme};
@@ -152,7 +152,9 @@ pub(crate) async fn healthz(State(state): State<AppState>) -> Response {
     response
 }
 
-pub(crate) async fn openapi() -> Response {
+static OPENAPI: assets::StaticText = assets::StaticText::new(&OPENAPI_JSON);
+
+pub(crate) async fn openapi(asked: HeaderMap) -> Response {
     if OPENAPI_JSON.is_empty() {
         // The document is static; an empty one means generation failed at startup.
         return (
@@ -163,7 +165,7 @@ pub(crate) async fn openapi() -> Response {
     }
     (
         [(header::CONTENT_TYPE, "application/json")],
-        OPENAPI_JSON.as_str(),
+        OPENAPI.serve(&asked).await,
     )
         .into_response()
 }

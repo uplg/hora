@@ -54,6 +54,8 @@ pub struct Entry {
     pub detail: Option<String>,
     /// The incident behind a down/recovered entry, for the post-mortem link.
     pub incident_id: Option<i64>,
+    /// A down/recovered entry of a down only this node saw: no outage.
+    pub local_only: bool,
 }
 
 /// Everything the merge draws from. The caller decides what goes in - the
@@ -96,6 +98,48 @@ pub async fn fetch(store: &Store, since: i64, limit: i64) -> crate::db::Result<S
     })
 }
 
+/// An incident's entries: when it fell and, once over, when it recovered.
+fn push_incident(entries: &mut Vec<Entry>, incident: &Incident, name: &str, since: i64) {
+    let local_only = incident.seen_here_only();
+    let (fell, rose) = if local_only {
+        (
+            "unreachable from one checkpoint only",
+            "reachable again from that checkpoint",
+        )
+    } else {
+        ("down", "recovered")
+    };
+    if incident.started_at >= since {
+        let mut detail = incident.error.clone().unwrap_or_default();
+        if let Some(cause) = &incident.cause {
+            push_part(&mut detail, &format!("caused by {cause}"));
+        }
+        if let Some(event) = &incident.event {
+            push_part(&mut detail, &format!("recent change: {event}"));
+        }
+        entries.push(Entry {
+            at: incident.started_at,
+            kind: Kind::Down,
+            title: format!("{name} {fell}"),
+            detail: (!detail.is_empty()).then_some(detail),
+            incident_id: Some(incident.id),
+            local_only,
+        });
+    }
+    if let Some(ended) = incident.ended_at.filter(|&ended| ended >= since) {
+        entries.push(Entry {
+            at: ended,
+            kind: Kind::Recovered,
+            title: format!("{name} {rose}"),
+            detail: incident
+                .duration_s
+                .map(|secs| format!("after {}", fmt::duration(secs))),
+            incident_id: Some(incident.id),
+            local_only,
+        });
+    }
+}
+
 /// Merge the sources into one chronology, newest first, at most `limit`
 /// entries. `names` resolves monitor ids to display names (missing ids fall
 /// back to the id, like everywhere else). Pure, so the decision table is
@@ -111,33 +155,7 @@ pub fn merge<S: std::hash::BuildHasher>(
     let mut entries = Vec::new();
 
     for incident in &sources.incidents {
-        if incident.started_at >= since {
-            let mut detail = incident.error.clone().unwrap_or_default();
-            if let Some(cause) = &incident.cause {
-                push_part(&mut detail, &format!("caused by {cause}"));
-            }
-            if let Some(event) = &incident.event {
-                push_part(&mut detail, &format!("recent change: {event}"));
-            }
-            entries.push(Entry {
-                at: incident.started_at,
-                kind: Kind::Down,
-                title: format!("{} down", name(&incident.monitor_id)),
-                detail: (!detail.is_empty()).then_some(detail),
-                incident_id: Some(incident.id),
-            });
-        }
-        if let Some(ended) = incident.ended_at.filter(|&ended| ended >= since) {
-            entries.push(Entry {
-                at: ended,
-                kind: Kind::Recovered,
-                title: format!("{} recovered", name(&incident.monitor_id)),
-                detail: incident
-                    .duration_s
-                    .map(|secs| format!("after {}", fmt::duration(secs))),
-                incident_id: Some(incident.id),
-            });
-        }
+        push_incident(&mut entries, incident, &name(&incident.monitor_id), since);
     }
     for event in &sources.events {
         entries.push(Entry {
@@ -146,6 +164,7 @@ pub fn merge<S: std::hash::BuildHasher>(
             title: event.title.clone(),
             detail: None,
             incident_id: None,
+            local_only: false,
         });
     }
     for alert in &sources.alerts {
@@ -160,6 +179,7 @@ pub fn merge<S: std::hash::BuildHasher>(
             ),
             detail: (!alert.message.is_empty()).then(|| alert.message.clone()),
             incident_id: None,
+            local_only: false,
         });
     }
     for announcement in &sources.announcements {
@@ -169,6 +189,7 @@ pub fn merge<S: std::hash::BuildHasher>(
             title: format!("announced: {}", announcement.title),
             detail: (!announcement.body.is_empty()).then(|| announcement.body.clone()),
             incident_id: None,
+            local_only: false,
         });
     }
     for silence in &sources.silences {
@@ -186,6 +207,7 @@ pub fn merge<S: std::hash::BuildHasher>(
             ),
             detail: silence.reason.clone(),
             incident_id: None,
+            local_only: false,
         });
     }
     entries.extend(
@@ -230,6 +252,7 @@ fn maintenance_entry(window: &MaintenanceWindow, name: &impl Fn(&str) -> String)
         ),
         detail: Some(detail),
         incident_id: None,
+        local_only: false,
     }
 }
 
@@ -260,12 +283,27 @@ mod tests {
             snapshot: None,
             event: Some("deploy api v2.3, 3 min before".to_owned()),
             vantage: None,
+            local_only: None,
             created_at: started,
         }
     }
 
     fn names() -> HashMap<String, String> {
         HashMap::from([("api".to_owned(), "API".to_owned())])
+    }
+
+    #[test]
+    fn a_down_seen_from_here_only_is_not_called_down() {
+        let sources = Sources {
+            incidents: vec![Incident {
+                local_only: Some(true),
+                ..incident(7, 100, Some(160))
+            }],
+            ..Sources::default()
+        };
+        let entries = merge(&sources, &names(), 0, 100);
+        assert_eq!(entries[1].title, "API unreachable from one checkpoint only");
+        assert!(entries.iter().all(|entry| entry.local_only));
     }
 
     #[test]

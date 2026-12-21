@@ -2,6 +2,7 @@
 
 use crate::badge::{Style, badge};
 use axum::extract::{Path, Query, State};
+use axum::http::header;
 use axum::response::IntoResponse;
 use serde::Deserialize;
 
@@ -47,7 +48,15 @@ pub(crate) async fn heatmap_svg(
             Ok::<_, hora_core::db::Error>(crate::heatmap::render(&cells, now, &monitor.name, true))
         })
         .await?;
-    Ok(svg_response(svg.as_ref().clone()))
+    // Opened on its own, the image is a document: under the pages' policy its
+    // dark theme (its own `<style>`) was refused. Nothing else may load.
+    Ok((
+        [(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+        )],
+        svg_response(svg.as_ref().clone()),
+    ))
 }
 
 #[derive(Deserialize)]

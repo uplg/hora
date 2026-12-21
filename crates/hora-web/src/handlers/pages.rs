@@ -38,6 +38,18 @@ fn wants_text(headers: &HeaderMap) -> bool {
             .is_some_and(|accept| accept.contains("text/plain") && !accept.contains("text/html"))
 }
 
+/// What a status page's answer depends on beside its URL (see
+/// [`wants_text`]): a cache in front must not hand `curl`'s text to a browser.
+const VARY: [(header::HeaderName, &str); 1] = [(header::VARY, "user-agent, accept")];
+
+/// The chrome of a page as `audience` sees it, its links carrying the
+/// request's `?token=` when that is what opened it.
+fn carrying(chrome: Chrome, viewer: &Viewer, audience: &Audience) -> Chrome {
+    chrome
+        .carry_token(viewer.query_token_opens(audience))
+        .seen_by(audience)
+}
+
 /// The status page - whole, or one group's - as `audience` sees it: the HTML
 /// page or, for text clients, plain text. Rendered once per snapshot and
 /// audience, then served from memory; the page's per-request parts (the
@@ -66,9 +78,9 @@ async fn status_response(
                 || {
                     let whole = snapshot.summary(config, audience);
                     let body = match group {
-                        None => text::render(&whole, operator),
+                        None => text::render(&whole, operator, !config.monitors.is_empty()),
                         Some(_) => match scoped(&whole) {
-                            Some(view) => text::render(&view, operator),
+                            Some(view) => text::render(&view, operator, false),
                             None => return Ok(None),
                         },
                     };
@@ -77,11 +89,13 @@ async fn status_response(
             )
             .await?
             .ok_or(AppError::NotFound("unknown group"))?;
-        return Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], body).into_response());
+        let content_type = [(header::CONTENT_TYPE, "text/plain; charset=utf-8")];
+        return Ok((VARY, content_type, body).into_response());
     }
     // Only the anonymous view can be the private door, so only it varies
     // with whether a token came.
-    let bad_token = chrome.req.has_token && *audience == Audience::Public;
+    let bad_token = chrome.req.has_token() && *audience == Audience::Public;
+    let chrome = carrying(chrome, viewer, audience);
     let req = chrome.req.clone();
     let page = snapshot
         .page(
@@ -108,7 +122,7 @@ async fn status_response(
                 };
                 let html = StatusTemplate {
                     page: status_page::build(summary, config, &ask),
-                    chrome: chrome.cached().at("status").operator(operator),
+                    chrome: chrome.cached().at("status"),
                 }
                 .render();
                 Ok::<_, AppError>(Some(html))
@@ -116,7 +130,7 @@ async fn status_response(
         )
         .await?
         .ok_or(AppError::NotFound("unknown group"))?;
-    Ok(Html(page.serve(&req)).into_response())
+    Ok((VARY, Html(page.serve(&req))).into_response())
 }
 
 pub(crate) async fn page(
@@ -234,11 +248,11 @@ pub(crate) async fn monitor_page(
         &incidents,
         &summary.events,
         heatmap,
-        operator || visibility.detailed(&id),
+        &visibility,
         operator || group_view,
     );
     let html = crate::monitor_page::MonitorTemplate {
-        chrome: chrome.at("status").operator(operator),
+        chrome: carrying(chrome, &viewer, &audience).at("status"),
         page,
     }
     .render();
@@ -261,7 +275,7 @@ pub(crate) async fn watchers_page(
     let summary = state.snapshot().await.summary(config, &viewer.audience);
     let incidents = db::recent_incidents(&state.store, 1000).await?;
     let html = crate::watchers::WatchersTemplate {
-        chrome: chrome.at("watchers").operator(true),
+        chrome: carrying(chrome, &viewer, &viewer.audience).at("watchers"),
         page: crate::watchers::build(config, &health, &summary, &incidents),
     }
     .render();
@@ -297,13 +311,7 @@ pub(crate) async fn report_page(
             "month must be YYYY-MM and not in the future",
         ));
     };
-    // How far back a monthly report may reach: the daily aggregates it reads
-    // live that long; an older month would only be an empty - and needlessly
-    // expensive - report.
-    if end
-        <= jiff::Timestamp::now().as_second()
-            - db::AGGREGATE_RETENTION_DAYS * hora_core::SECONDS_PER_DAY
-    {
+    if crate::report::is_forgotten(end, jiff::Timestamp::now().as_second()) {
         return Err(AppError::BadRequest(
             "month is older than the retained history (12 months)",
         ));
@@ -313,6 +321,7 @@ pub(crate) async fn report_page(
         None => viewer.audience.clone(),
     };
     let visibility = Visibility::new(config, &audience);
+    let chrome = carrying(chrome, &viewer, &audience);
 
     // The built report does not depend on the audience (rows are filtered
     // below), so one copy per month serves every viewer for a minute.
@@ -340,7 +349,6 @@ pub(crate) async fn report_page(
             &report,
             config,
             &visibility,
-            &audience,
             query.group.as_deref(),
             &chrome,
         )?;
@@ -384,7 +392,6 @@ fn render_report(
     report: &hora_core::report::MonthReport,
     config: &hora_core::config::Config,
     visibility: &Visibility<'_>,
-    audience: &Audience,
     group: Option<&str>,
     chrome: &Chrome,
 ) -> Result<String, AppError> {
@@ -411,13 +418,9 @@ fn render_report(
         crate::report::span(&report.month),
         if services == 1 { "" } else { "s" }
     );
-    let (prev, next) = crate::report::neighbours(&report.month);
+    let (prev, next) = crate::report::neighbours(&report.month, jiff::Timestamp::now());
     let html = crate::report::ReportTemplate {
-        chrome: chrome
-            .clone()
-            .cached()
-            .at("report")
-            .operator(*audience == Audience::Operator),
+        chrome: chrome.clone().cached().at("report"),
         title,
         label: report.label.clone(),
         lede,
@@ -523,15 +526,15 @@ pub(crate) async fn incident_page(
     let markdown = hora_core::postmortem::render(&incident, &monitor_name);
     let operator = viewer.is_operator();
     let html = crate::history::IncidentTemplate {
-        chrome: chrome.at("history").operator(operator),
+        chrome: carrying(chrome, &viewer, &audience).at("history"),
         row: crate::history::incident_rows(std::slice::from_ref(&incident), &monitor_names(config))
             .remove(0),
         markdown,
         owl: crate::render::owl(
-            if incident.ended_at.is_some() {
-                "up"
-            } else {
-                "down"
+            match (incident.ended_at, incident.seen_here_only()) {
+                (Some(_), _) => "up",
+                (None, true) => "degraded",
+                (None, false) => "down",
             },
             80,
         ),
@@ -556,7 +559,8 @@ pub(crate) async fn history_page(
     chrome: Chrome,
 ) -> Result<Html<String>, AppError> {
     let config = &viewer.config;
-    let visibility = Visibility::new(config, &viewer.audience);
+    let audience = viewer.audience_or_group();
+    let visibility = Visibility::new(config, &audience);
     let incidents = visible_incidents(&state.store, &visibility, 100).await?;
     let pushed_alerts = visible_pushed_alerts(&state.store, &visibility, 100).await?;
     // Event markers are operator info (deploy titles).
@@ -568,7 +572,7 @@ pub(crate) async fn history_page(
     // The latency heatmaps live on each monitor's own page now.
     let names = monitor_names(config);
     let html = history::HistoryTemplate {
-        chrome: chrome.at("history").operator(viewer.is_operator()),
+        chrome: carrying(chrome, &viewer, &audience).at("history"),
         incidents: history::incident_rows(&incidents, &names),
         pushed_alerts: history::alert_rows(&pushed_alerts, &names),
         events: history::event_rows(&events),
@@ -584,8 +588,8 @@ const TIMELINE_LIMIT: usize = 200;
 /// The unified chronology (`/timeline`): downs/recoveries, operator events,
 /// pushed alerts, announcements, silences and planned maintenance merged
 /// newest-first. The operator view gets everything; anyone else gets the
-/// same subset they may see elsewhere - sanitized visible incidents and
-/// announcements - and never the operator streams (events, silences, alert
+/// same subset they may see elsewhere - sanitized visible incidents (a group
+/// token's: its group's) and announcements - and never the operator streams (events, silences, alert
 /// detail, who planned which maintenance for which host).
 pub(crate) async fn timeline_page(
     State(state): State<AppState>,
@@ -593,7 +597,8 @@ pub(crate) async fn timeline_page(
     chrome: Chrome,
 ) -> Result<Html<String>, AppError> {
     let config = &viewer.config;
-    let visibility = Visibility::new(config, &viewer.audience);
+    let audience = viewer.audience_or_group();
+    let visibility = Visibility::new(config, &audience);
     let since = jiff::Timestamp::now().as_second() - TIMELINE_DAYS * hora_core::SECONDS_PER_DAY;
 
     let sources = if visibility.sees_operator_streams() {
@@ -620,7 +625,7 @@ pub(crate) async fn timeline_page(
     let entries = hora_core::timeline::merge(&sources, &names, since, TIMELINE_LIMIT);
 
     let html = history::TimelineTemplate {
-        chrome: chrome.at("timeline").operator(viewer.is_operator()),
+        chrome: carrying(chrome, &viewer, &audience).at("timeline"),
         entries: history::timeline_rows(&entries),
     }
     .render();
@@ -633,7 +638,8 @@ pub(crate) async fn history_atom(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, AppError> {
     let config = &viewer.config;
-    let visibility = Visibility::new(config, &viewer.audience);
+    let audience = viewer.audience_or_group();
+    let visibility = Visibility::new(config, &audience);
     let incidents = visible_incidents(&state.store, &visibility, 50).await?;
     // Absolute feed links: scheme from the proxy's x-forwarded-proto (plain
     // http when absent), host from the Host header.
