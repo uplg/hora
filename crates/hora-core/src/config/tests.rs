@@ -3621,3 +3621,33 @@ fn retry_interval_secs_is_bounded_by_the_interval_and_refused_on_push() {
     let err = load(push).unwrap_err().to_string();
     assert!(err.contains("does not apply to a push monitor"), "{err}");
 }
+
+#[test]
+fn a_certificate_out_of_reach_behind_an_https_proxy_is_said() {
+    let warnings = |target: &str, extra: &str| {
+        let toml = format!(
+            "[page]\n[server]\n[[monitors]]\nid = \"a\"\nname = \"A\"\n\
+             target = \"{target}\"\ninterval_secs = 60\n{extra}\n"
+        );
+        let (loaded, warnings) = captured_warnings(|| load(&toml));
+        loaded.expect("config");
+        warnings
+    };
+    let proxy = "proxy = \"https://proxy.example:3129\"";
+    let said = warnings("https://example.com", proxy);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("monitor a: the certificate cannot be read"));
+    for (target, extra) in [
+        (
+            "https://example.com",
+            format!("{proxy}\ncheck_cert = false"),
+        ),
+        ("http://example.com", proxy.to_owned()),
+        (
+            "https://example.com",
+            "proxy = \"http://proxy.example:3128\"".to_owned(),
+        ),
+    ] {
+        assert_eq!(warnings(target, &extra), Vec::<String>::new());
+    }
+}

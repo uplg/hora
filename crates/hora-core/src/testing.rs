@@ -99,20 +99,34 @@ pub(crate) fn events(posts: &Posts) -> Vec<String> {
 /// A TLS server presenting the fixture certificate and answering every
 /// request with an empty 200. Returns its port.
 pub(crate) async fn tls_server() -> u16 {
+    tls_server_with_key(
+        include_bytes!("../testdata/localhost.key.der"),
+        &tokio_rustls::rustls::version::TLS13,
+    )
+    .await
+}
+
+/// [`tls_server`] signing its handshakes with `key` (PKCS#8 DER), the
+/// certificate's own or not, over one TLS version.
+pub(crate) async fn tls_server_with_key(
+    key: &[u8],
+    version: &'static tokio_rustls::rustls::SupportedProtocolVersion,
+) -> u16 {
     use tokio_rustls::rustls::ServerConfig;
-    use tokio_rustls::rustls::crypto::aws_lc_rs::default_provider;
+    use tokio_rustls::rustls::crypto::aws_lc_rs::{default_provider, sign::any_supported_type};
     use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use tokio_rustls::rustls::sign::{CertifiedKey, SingleCertAndKey};
 
     let cert = CertificateDer::from(include_bytes!("../testdata/localhost.cert.der").to_vec());
-    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-        include_bytes!("../testdata/localhost.key.der").to_vec(),
-    ));
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec()));
+    // Not `with_single_cert`, which refuses a key that is not the
+    // certificate's.
+    let certified = CertifiedKey::new(vec![cert], any_supported_type(&key).unwrap());
     let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(&[version])
         .unwrap()
         .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
-        .unwrap();
+        .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified)));
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
