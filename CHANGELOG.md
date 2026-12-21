@@ -5,13 +5,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
 ## [0.15.0] - 2026-12-21
 
 The result of a complete review of the project, security included. Two
 behaviours are new: Hora no longer takes its own loss of network for an
 outage of everything, and ntfy says which node a notification comes from.
 Two migrations, both quick. Some configs are now refused by `hora check`: see
-the [upgrade notes](UPGRADES.md).
+the [upgrade notes](https://github.com/uplg/hora/blob/main/UPGRADES.md).
 
 ### Added
 
