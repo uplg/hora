@@ -177,7 +177,8 @@ rate_limit_burst = 30
 fail_threshold = 3
 # Also alert when a monitor is *degraded* (up, but slower than its `degraded_over_ms`),
 # not only when it is down. Uses the same fail_threshold. Requires `degraded_over_ms`
-# set on the monitor - without it, a monitor is never degraded. Default: false.
+# set on the monitor, except where the monitor says so itself: a push sent with
+# `status=degraded`, an exec plugin that exits 1. Default: false.
 # alert_on_degraded = false
 # Warn this many days before a TLS certificate expires.
 cert_expiry_days = 14
@@ -303,7 +304,7 @@ default_retention_days = 90
 # at = "2026-06-07T12:00:00Z"      # optional, RFC 3339
 
 # --- Monitors -------------------------------------------------------------
-# kind = "http" (default), "tcp", "icmp", "push" or "dns".
+# kind = "http" (default), "tcp", "icmp", "push", "dns", "mqtt" or "exec".
 # For http: target is a URL; up = 2xx (or what expected_status lists if set).
 # For tcp:  target is "host:port"; up = TCP connect succeeds.
 # For icmp: target is a host or IP (no port); up = ICMP echo reply. Uses an

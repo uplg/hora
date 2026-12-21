@@ -31,16 +31,21 @@ Building needs Rust 1.99.1 or later, a C toolchain and `cmake`, for
 
 ## Quality gate
 
-`just gate` runs exactly what CI runs:
+`just gate` runs the checks of CI that need only your machine:
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo deny check      # licences, advisories, banned crates
-cargo audit
+cargo audit           # and again for fuzz/Cargo.lock
 cargo test --workspace --locked
+(cd fuzz && RUSTFLAGS="--cfg fuzzing" cargo check --locked --bins)
 python3 brand/src/tokens.py --check   # design tokens in step with their source
 ```
+
+CI adds what needs Docker (the MQTT monitors against a Mosquitto broker, the
+image's smoke test: `just mqtt-integration`, `just image-smoke`) and a build
+with the oldest Rust the project promises.
 
 `just fix` applies formatting and the machine-applicable lints. `just deps`
 reports what is behind on every surface (crates, these docs, pinned Actions,
@@ -78,9 +83,10 @@ The [changelog page](/hora/changelog/) renders the repository's
 
 Hora is under the [MIT licence](https://github.com/uplg/hora/blob/main/LICENSE).
 
-The status page embeds the [Cal Sans](https://github.com/calcom/font) font,
-under the SIL Open Font License (see
-[`crates/hora-web/assets/OFL.txt`](https://github.com/uplg/hora/blob/main/crates/hora-web/assets/OFL.txt)).
+The status page embeds [Cal Sans](https://github.com/calcom/font), Fraunces
+and Mona Sans Mono, under the SIL Open Font License: the licences sit next to
+the fonts in
+[`crates/hora-web/assets/fonts/`](https://github.com/uplg/hora/tree/main/crates/hora-web/assets/fonts).
 This site also uses Fraunces, Borel Display and Mona Sans Mono, all under
 the same licence; the licence files sit next to the fonts in
 `docs/public/fonts/`.

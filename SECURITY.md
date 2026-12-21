@@ -120,9 +120,10 @@ What already stands between a mistake and a release:
   again every day and opens an issue on a new advisory.
 - Parsers that read untrusted input (configuration, HTTP requests, the peer
   wire format, certificates, remote JSON, Kuma imports) have fuzz targets
-  in [`fuzz/`](fuzz).
-- Every GitHub Action is pinned to a commit, and each job runs with the
-  least permissions it needs.
+  in [`fuzz/`](fuzz), which CI keeps building.
+- Every GitHub Action is pinned to a commit and every container image the
+  build starts from to a digest, and each job runs with the least
+  permissions it needs.
 - The image runs as an unprivileged user (`10001`) and is published with
   build provenance and an SBOM.
 

@@ -20,6 +20,8 @@ documents every option; this page covers the mechanics.
 | `[[maintenance]]` | Scheduled windows that mute alerts |
 | `[[incidents]]` | Manual announcements shown as a status page banner |
 | `[[monitors]]` | The monitors themselves |
+| `[digest]` | The periodic recap sent to your channels (optional) |
+| `[updates]` | The daily check for a new Hora release, and who is told ([Upgrading](../upgrading/#knowing-a-new-release-is-out)) |
 | `[health]` / `[[peers]]` | Mutual surveillance ([dead-man's switch](../guides/peers/)) |
 | `[config_monitor]` / `[self_monitor]` | Name, group and routes of the built-in [configuration](#a-faulty-entry-does-not-stop-the-daemon) and [self-check](../guides/peers/#the-self-check-monitor) monitors (optional) |
 
@@ -153,8 +155,8 @@ pause, so there is no window where nothing is watching.
 
 A few `[server]` settings are read once at startup and need a restart:
 `bind`, `allowed_origins`, the rate limit (`rate_limit_burst`,
-`rate_limit_refill_secs`), `client_ip_header`, `max_connections`,
-`max_connections_per_ip` and `database`.
+`rate_limit_refill_secs`), `client_ip_header`, `trusted_proxies`,
+`max_connections`, `max_connections_per_ip`, `database_path` and `database`.
 
 ### Connections and memory
 

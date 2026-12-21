@@ -14,6 +14,8 @@ Editor...) at it.
 | --- | --- |
 | `GET /` | The HTML status page - or an aligned plain-text rendering for curl/wget. |
 | `GET /metrics` | Prometheus metrics (text exposition format). |
+| `GET /monitor/{id}` | One monitor's page: its days, latency, heatmap and incidents. |
+| `GET /watchers` | The mesh as the operator sees it: who watches whom, and what the peers answered. Requires `server.auth_token` (404 otherwise). |
 | `GET /history` | Incident history page (HTML). |
 | `GET /history.atom` | Incident history as an Atom feed. |
 | `GET /status/{group}` | Status page restricted to one display group ([group tokens](../../guides/multi-tenant/) accepted). |
@@ -34,6 +36,7 @@ Editor...) at it.
 | `GET /api/badge/{id}/status` | Embeddable SVG status badge. |
 | `GET /api/badge/{id}/uptime` | Embeddable SVG 24 h uptime badge. |
 | `GET /api/openapi.json` | The OpenAPI 3.1 spec, generated from the code. |
+| `GET /logo`, `GET /logo-dark` | The logo set by `page.logo`, and its dark variant. |
 | `GET /healthz` | Health of this node and its view of watched peers, as JSON. Answers **503** when the node is degraded (stalled scheduler, unwritable database, or checks skipped because the host is out of file descriptors or memory: `probes_ok` is then `false`), 200 otherwise. |
 
 ## Authentication
@@ -244,7 +247,7 @@ Prometheus text format. Per monitor: `hora_monitor_status{id,name,status}`
 unknown, so a restart never reads as an outage),
 `hora_monitor_uptime_ratio`, `hora_monitor_last_latency_ms`,
 `hora_monitor_latency_ms{quantile}` (a gauge) and `hora_cert_expiry_days`.
-Private monitors need the operator token.
+Private monitors need the operator token or the read-only one (`view_token`).
 
 ## Rate limiting & security headers
 
@@ -270,10 +273,13 @@ client_ip_header = "x-real-ip"          # nginx: proxy_set_header X-Real-IP $rem
 # client_ip_header = "cf-connecting-ip" # behind Cloudflare
 ```
 
-Only name a header your proxy overwrites, and block direct access to the
-origin. Hora takes the first address of the header, so `x-forwarded-for`
-is safe only with a proxy that replaces it (Caddy's default) rather than
-appending to what the client sent (nginx's `$proxy_add_x_forwarded_for`).
+Only name a header your proxy sets, and block direct access to the origin.
+A proxy that appends to what the client sent (`x-forwarded-for` with nginx's
+`$proxy_add_x_forwarded_for`, or HAProxy, which adds a line of its own) is
+fine: Hora counts the addresses **from the right**, across every line of the
+header, and never reads the ones a client could have written. Say how many
+proxies are really in front with `server.trusted_proxies` (default 1): with
+two, the second address from the right is the client's.
 
 `allowed_origins` controls CORS (empty = allow any, since the data is
 read-only and public). Responses carry a strict CSP (no script,
