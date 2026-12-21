@@ -58,6 +58,35 @@ docker run --rm -v "$PWD/hora-config:/etc/hora" ghcr.io/uplg/hora:latest check
 As a rule, deploy a new binary before a config that uses its new keys: an
 older binary refuses keys it does not know.
 
+## 0.13 to 0.14
+
+No migration, and two new optional keys: `gitea` and `forgejo` in a
+monitor's [`release`](../guides/monitors/). One thing changes without a key
+being set: **MQTT monitors reconnect with a backoff**, about 1, 2, 4, 8 and
+16 s apart, then every 15 to 30 s, where they tried every second. A broker
+back after a minute or more is found again up to 30 s later than before.
+
+From 0.13.0, note that 0.13.1 refuses a cron `schedule` or maintenance `cron`
+with a stray comma (`5, * * * *`): run `hora check` first.
+
+## 0.12 to 0.13
+
+No migration, and a config that loads on 0.12 loads the same. What changes
+without a key being set:
+
+- **The daemon no longer exits on a config it cannot load.** A faulty entry
+  is left out and the rest runs; a file that cannot be read at all leaves
+  Hora answering `503` and reading it again every 5 s. If a deploy counted
+  on the process exiting, run `hora check` before it instead.
+- **A reload with a faulty entry applies the rest**, where the whole reload
+  used to be refused. See
+  [A faulty entry does not stop the daemon](../configuration/#a-faulty-entry-does-not-stop-the-daemon).
+- **Two built-in monitors, `hora-config` and `hora-self`**, alert through
+  every channel when the configuration has issues or part of Hora is broken.
+  Both ids are now reserved.
+- **A missed heartbeat is down on the second its interval runs out**, no
+  longer at the next minute.
+
 ## 0.11 to 0.12
 
 0.12 closes doors that 0.11 only warned about. Three schema migrations run
