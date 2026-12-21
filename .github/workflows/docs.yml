@@ -11,14 +11,21 @@ on:
       # The docs render the changelog (src/pages/changelog.astro).
       - "CHANGELOG.md"
       - ".github/workflows/docs.yml"
+  # Built, not deployed: a page that no longer builds shows before the merge.
+  pull_request:
+    paths:
+      - "docs/**"
+      - "CHANGELOG.md"
+      - ".github/workflows/docs.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# One Pages deployment at a time; never cancel a deploy mid-flight.
+# One Pages deployment at a time; never cancel a deploy mid-flight. A pull
+# request deploys nothing and queues on its own.
 concurrency:
-  group: pages
+  group: ${{ github.event_name == 'pull_request' && format('docs-{0}', github.ref) || 'pages' }}
   cancel-in-progress: false
 
 jobs:
@@ -37,12 +44,14 @@ jobs:
         working-directory: docs
       - run: bun run build
         working-directory: docs
-      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: docs/dist
 
   deploy:
     needs: build
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # Only the deploy job may publish to Pages (OIDC token + Pages write).

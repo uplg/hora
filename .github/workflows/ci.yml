@@ -57,6 +57,33 @@ jobs:
         run: .github/scripts/mqtt-integration.sh
       - name: Design tokens in step with brand/tokens.json
         run: python3 brand/src/tokens.py --check
+      # The targets are run by hand (`just fuzz`); here they only have to keep
+      # compiling, which nothing else notices when a function they call changes.
+      - name: Fuzz targets still build
+        working-directory: fuzz
+        env:
+          RUSTFLAGS: --cfg fuzzing
+        run: cargo check --locked --bins
+
+  # The oldest Rust the manifests promise (`rust-version`), read from there.
+  msrv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read rust-version
+        id: msrv
+        run: |
+          version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo check --workspace --locked
 
   deny:
     runs-on: ubuntu-latest
@@ -65,19 +92,52 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # First, and cheap: a tag that does not name the version it holds would
+      # publish an image whose binary calls itself something else.
+      - name: The tag is the version of Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "tag $GITHUB_REF_NAME, but Cargo.toml says $version" >&2
+            exit 1
+          fi
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
 
   # RustSec advisory scanning lives in audit.yml (path-filtered + scheduled);
   # releases stay gated on advisories regardless, since `deny` checks the same
   # database on every run.
   #
-  # The image, one architecture per runner (both compile from scratch: side
-  # by side on one runner they took nine minutes). Every run builds the amd64
-  # one and smoke-tests it, so a broken Dockerfile or build setting shows on
-  # the pull request, not on the day of a release; a tag builds both and
-  # pushes each by digest, untagged, for `publish` to assemble.
+  # Every run builds the amd64 image and smoke-tests it, so a broken
+  # Dockerfile or build setting shows on the pull request, not on the day of
+  # a release. It pushes nothing, and holds no right to.
   image:
-    needs: [check, deny]
+    needs: [check, msrv, deny]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build for the smoke test
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: hora:smoke
+          cache-from: type=gha,scope=image-amd64
+          cache-to: type=gha,mode=max,scope=image-amd64
+      - name: Smoke test
+        run: .github/scripts/image-smoke.sh hora:smoke
+
+  # On a tag: one architecture per runner (both compile from scratch: side by
+  # side on one runner they took nine minutes), each pushed by digest,
+  # untagged, for `publish` to assemble.
+  push:
+    needs: [image]
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -86,7 +146,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        arch: ${{ startsWith(github.ref, 'refs/tags/v') && fromJSON('["amd64", "arm64"]') || fromJSON('["amd64"]') }}
+        arch: [amd64, arm64]
     outputs:
       amd64: ${{ steps.digest.outputs.amd64 }}
       arm64: ${{ steps.digest.outputs.arm64 }}
@@ -104,31 +164,16 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/${{ github.repository_owner }}/hora
-      - name: Build for the smoke test
-        if: matrix.arch == 'amd64'
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          platforms: linux/amd64
-          load: true
-          tags: hora:smoke
-          cache-from: type=gha,scope=image-amd64
-          cache-to: type=gha,mode=max,scope=image-amd64
-      - name: Smoke test
-        if: matrix.arch == 'amd64'
-        run: .github/scripts/image-smoke.sh hora:smoke
       - name: Log in to GHCR
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      # For amd64 this is the image just tested: every layer comes from the
-      # builder's cache, only the attestations and the push are new.
+      # For amd64 this is the image `image` tested: every layer comes from its
+      # cache, only the attestations and the push are new.
       - name: Build and push by digest
         id: build
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -141,7 +186,6 @@ jobs:
           sbom: true
       - name: Hand the digest to the publish job
         id: digest
-        if: startsWith(github.ref, 'refs/tags/v')
         env:
           ARCH: ${{ matrix.arch }}
           DIGEST: ${{ steps.build.outputs.digest }}
@@ -152,7 +196,7 @@ jobs:
   # One multi-architecture image under the release's tags, from the two
   # digests: nothing is rebuilt here.
   publish:
-    needs: [image]
+    needs: [push]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -180,8 +224,8 @@ jobs:
         env:
           IMAGE: ghcr.io/${{ github.repository_owner }}/hora
           TAGS: ${{ steps.meta.outputs.tags }}
-          AMD64: ${{ needs.image.outputs.amd64 }}
-          ARM64: ${{ needs.image.outputs.arm64 }}
+          AMD64: ${{ needs.push.outputs.amd64 }}
+          ARM64: ${{ needs.push.outputs.arm64 }}
         run: |
           test -n "$AMD64" && test -n "$ARM64"
           set --
