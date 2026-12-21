@@ -86,7 +86,9 @@ pub(crate) async fn timeline(args: &[String]) -> Result<(), CliError> {
 
     let (config, store) = open_database().await?;
     let since = jiff::Timestamp::now().as_second() - days * hora_core::SECONDS_PER_DAY;
-    let sources = hora_core::timeline::fetch(&store, since, 500).await?;
+    // All of the window: a chronology cut short without a word reads as
+    // "nothing else happened". `--days` is what bounds it.
+    let sources = hora_core::timeline::fetch(&store, since, i64::MAX).await?;
     // Peers by id (a planned window names the one that announced it), the
     // monitors on top.
     let names: std::collections::HashMap<String, String> = config
@@ -100,7 +102,7 @@ pub(crate) async fn timeline(args: &[String]) -> Result<(), CliError> {
                 .map(|monitor| (monitor.id.clone(), monitor.name.clone())),
         )
         .collect();
-    let entries = hora_core::timeline::merge(&sources, &names, since, 200);
+    let entries = hora_core::timeline::merge(&sources, &names, since, usize::MAX);
 
     println!("hora timeline - last {}", days_label(days));
     if entries.is_empty() {

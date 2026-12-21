@@ -7,18 +7,29 @@ use std::time::Duration;
 use super::Store;
 
 use crate::SECONDS_PER_DAY;
-use crate::config::{Config, Peer};
+use crate::config::{CONFIG_MONITOR_ID, Config, MonitorKind, Peer, SELF_MONITOR_ID};
 use crate::histogram::LatencyHistogram;
 
+use super::aggregates::hourly_frontier;
 use super::annotations::{meta_delete, meta_set};
+use super::checks::copy_last_heartbeats;
 use super::maintenance::{maintenance_selectors, prune_maintenance_windows};
-use super::{CERT_PIN_AGAINST_META_PREFIX, HEARTBEAT_EXPECTED_META_PREFIX};
+use super::{
+    CERT_PIN_AGAINST_META_PREFIX, HEARTBEAT_EXPECTED_META_PREFIX, LAST_HEARTBEAT_META_PREFIX,
+    OPTIMIZE,
+};
 
 /// Raw checks roll up into hourly buckets once the hour ended this long ago.
 /// Checks are stamped with the time they are recorded, so an ended hour only
 /// needs a margin for an insert whose timestamp was taken just before the
 /// boundary and committed just after it.
 const HOURLY_ROLLUP_LAG_SECS: i64 = 300;
+/// Raw checks are kept at least this long, whatever the retention: the status
+/// page's 24h window reads them, and its cache takes the ones it slid past
+/// back out by reading them once more, up to an hour later (see
+/// [`super::WindowCache`]). With `retention_days = 1` a prune in between
+/// deleted them first, and they stayed counted.
+const MIN_RAW_SECS: i64 = 26 * 3600;
 /// Hourly buckets roll up into daily ones (and are pruned) once older than this.
 const DOWNSAMPLE_DAILY_AFTER_DAYS: i64 = 90;
 /// Daily buckets and closed incidents are kept this long.
@@ -36,6 +47,7 @@ const ORPHAN_META_PREFIX: &str = "orphan_since:";
 /// (see [`delete_orphans`]).
 const PER_ID_META_PREFIXES: &[&str] = &[
     HEARTBEAT_EXPECTED_META_PREFIX,
+    LAST_HEARTBEAT_META_PREFIX,
     CERT_PIN_AGAINST_META_PREFIX,
     crate::alert_once::META_PREFIXES[0],
     crate::alert_once::META_PREFIXES[1],
@@ -71,7 +83,7 @@ async fn prune_pushed_alerts(store: &Store, cutoff: i64) -> sqlx::Result<()> {
     Ok(())
 }
 
-/// Drop silences that have expired before `cutoff`.
+/// Drop silences that expired before `cutoff`.
 pub(super) async fn prune_silences(store: &Store, cutoff: i64) -> sqlx::Result<()> {
     sqlx::query("DELETE FROM silences WHERE until < ?")
         .bind(cutoff)
@@ -95,17 +107,25 @@ pub(super) async fn prune_silences(store: &Store, cutoff: i64) -> sqlx::Result<(
 /// recorded at the current time, so no raw row can appear below a bucket that
 /// was complete when written.
 ///
+/// Unless the clock ran ahead and was set back: the buckets it left at or
+/// after the current hour are then neither complete nor a floor. They are
+/// ignored, and cleared to be rolled up again once their hour really ends
+/// (see [`drop_future_hours`]).
+///
 /// # Errors
 ///
 /// Returns an error if the aggregation fails.
 pub async fn downsample_hourly(store: &Store, cutoff: i64) -> sqlx::Result<()> {
-    let newest: Option<i64> = sqlx::query_scalar("SELECT MAX(hour) FROM checks_hourly")
-        .fetch_one(store.sqlx())
-        .await?;
-    let floor = newest.map_or(i64::MIN, |hour| hour + 3600);
     // Only whole hours below the cutoff: with none ended since the newest
     // bucket (most ticks), there is nothing to scan at all.
     let end = cutoff.div_euclid(3600) * 3600;
+    drop_future_hours(store, end).await?;
+    let newest: Option<i64> =
+        sqlx::query_scalar("SELECT MAX(hour) FROM checks_hourly WHERE hour < ?")
+            .bind(end)
+            .fetch_one(store.sqlx())
+            .await?;
+    let floor = newest.map_or(i64::MIN, |hour| hour + 3600);
     if end <= floor {
         return Ok(());
     }
@@ -127,6 +147,49 @@ pub async fn downsample_hourly(store: &Store, cutoff: i64) -> sqlx::Result<()> {
     .bind(end)
     .execute(store.sqlx())
     .await?;
+    Ok(())
+}
+
+/// How many hours of buckets one [`drop_future_hours`] call looks at.
+const MAX_FUTURE_HOURS_PER_CALL: i64 = 26;
+
+/// Delete the hourly buckets at or after `end`, the current hour: a clock
+/// that ran ahead wrote them. Left in place they would be taken for the real
+/// ones when their hour comes.
+///
+/// Only the buckets whose raw checks are all still there go, so nothing is
+/// lost even when it is *this* clock that is wrong (a board that boots in
+/// 1970 until NTP answers sees its whole history in the future): what is
+/// deleted is rolled up again later, and an older bucket, whose checks were
+/// pruned, stays. A few hours per call for the same reason.
+async fn drop_future_hours(store: &Store, end: i64) -> sqlx::Result<()> {
+    let hours: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT hour FROM checks_hourly WHERE hour >= ? ORDER BY hour DESC LIMIT ?",
+    )
+    .bind(end)
+    .bind(MAX_FUTURE_HOURS_PER_CALL)
+    .fetch_all(store.sqlx())
+    .await?;
+    let mut dropped = 0;
+    for hour in hours {
+        dropped += sqlx::query(
+            "DELETE FROM checks_hourly WHERE hour = ?1 \
+             AND up_count + down_count + degraded_count <= ( \
+                SELECT COUNT(*) FROM checks WHERE checks.monitor_id = checks_hourly.monitor_id \
+                AND time >= ?1 AND time < ?1 + 3600)",
+        )
+        .bind(hour)
+        .execute(store.sqlx())
+        .await?
+        .rows_affected();
+    }
+    if dropped > 0 {
+        tracing::warn!(
+            "the clock went back: {dropped} hourly bucket(s) from {} on were in the future and \
+             were dropped; their checks are kept and rolled up again when those hours end",
+            crate::fmt::utc(end)
+        );
+    }
     Ok(())
 }
 
@@ -223,7 +286,26 @@ pub async fn roll_up_recent(store: &Store, now: i64) -> sqlx::Result<()> {
 ///
 /// Returns an error if the aggregation fails.
 pub async fn downsample_daily(store: &Store, cutoff: i64) -> sqlx::Result<()> {
-    let newest: Option<i64> = sqlx::query_scalar("SELECT MAX(day) FROM checks_daily")
+    // Days at or after the cutoff are a clock's that ran months ahead (see
+    // `drop_future_hours`): not a floor, and rolled up again from the hourly
+    // buckets where those still hold as many checks.
+    let end = cutoff.div_euclid(86400) * 86400;
+    let dropped = sqlx::query(
+        "DELETE FROM checks_daily WHERE day >= ? \
+         AND up_count + down_count + degraded_count <= ( \
+            SELECT COALESCE(SUM(h.up_count + h.down_count + h.degraded_count), 0) \
+            FROM checks_hourly AS h WHERE h.monitor_id = checks_daily.monitor_id \
+            AND h.hour >= checks_daily.day AND h.hour < checks_daily.day + 86400)",
+    )
+    .bind(end)
+    .execute(store.sqlx())
+    .await?
+    .rows_affected();
+    if dropped > 0 {
+        tracing::warn!("the clock went back: {dropped} daily bucket(s) written too early dropped");
+    }
+    let newest: Option<i64> = sqlx::query_scalar("SELECT MAX(day) FROM checks_daily WHERE day < ?")
+        .bind(end)
         .fetch_one(store.sqlx())
         .await?;
     let floor = newest.map_or(i64::MIN, |day| day + 86400);
@@ -275,21 +357,43 @@ pub async fn prune_daily(store: &Store, cutoff: i64) -> sqlx::Result<()> {
     Ok(())
 }
 
+/// How a [`roll_up_history`] pass went.
+#[derive(Debug)]
+pub(super) struct RolledUp {
+    /// Every raw check below this is in the hourly buckets.
+    pub(super) until: i64,
+    /// The steps that failed, for `hora compact`, which has no log to show.
+    pub(super) failures: Vec<String>,
+}
+
 /// Downsample old history and age the aggregates out. Failures are logged and
-/// non-fatal: the retention pruning in [`prune`] still runs.
-pub(super) async fn roll_up_history(store: &Store, now: i64, pace: &Pace) {
+/// non-fatal: the retention pruning in [`prune`] still runs, up to what is
+/// rolled up.
+pub(super) async fn roll_up_history(store: &Store, now: i64, pace: &Pace) -> RolledUp {
+    let mut failures = Vec::new();
+    let mut failed = |failure: String| {
+        tracing::warn!("{failure}");
+        failures.push(failure);
+    };
     // Downsample before any deletion: every ended hour rolls up into an hourly
     // bucket, hourly buckets older than 90 days into daily ones. Each bucket is
     // written exactly once (see `downsample_hourly`), so the aggregates survive
     // after retention prunes the raw rows they came from.
-    if let Err(err) = roll_up_recent(store, now).await {
-        tracing::warn!("hourly downsampling failed: {err}");
-    }
+    let ended = (now - HOURLY_ROLLUP_LAG_SECS).div_euclid(3600) * 3600;
+    let until = match roll_up_recent(store, now).await {
+        Ok(()) => ended,
+        Err(err) => {
+            failed(format!("hourly downsampling failed: {err}"));
+            // What earlier passes rolled up; nothing, if that cannot be read.
+            let frontier = hourly_frontier(store, ended).await.ok().flatten();
+            frontier.unwrap_or(i64::MIN)
+        }
+    };
     let daily_cutoff = now - DOWNSAMPLE_DAILY_AFTER_DAYS * SECONDS_PER_DAY;
     let daily_rolled = match downsample_daily(store, daily_cutoff).await {
         Ok(()) => true,
         Err(err) => {
-            tracing::warn!("daily downsampling failed: {err}");
+            failed(format!("daily downsampling failed: {err}"));
             false
         }
     };
@@ -301,41 +405,42 @@ pub(super) async fn roll_up_history(store: &Store, now: i64, pace: &Pace) {
     // the next pass rather than taking that day out of the history for good.
     let hourly_prune_cutoff = (daily_cutoff / 86400) * 86400;
     if !daily_rolled {
-        tracing::warn!("hourly prune skipped: its daily roll-up did not complete");
+        failed("hourly prune skipped: its daily roll-up did not complete".to_owned());
     } else if let Err(err) = prune_hourly(store, hourly_prune_cutoff, pace).await {
-        tracing::warn!("hourly prune failed: {err}");
+        failed(format!("hourly prune failed: {err}"));
     }
     let yearly_cutoff = now - AGGREGATE_RETENTION_DAYS * SECONDS_PER_DAY;
     if let Err(err) = prune_daily(store, yearly_cutoff).await {
-        tracing::warn!("daily prune failed: {err}");
+        failed(format!("daily prune failed: {err}"));
     }
     // Closed incidents age out with the daily aggregates; open ones are kept
     // (they are still being displayed, and close on the next healthy tick).
     if let Err(err) = prune_incidents(store, yearly_cutoff).await {
-        tracing::warn!("incident prune failed: {err}");
+        failed(format!("incident prune failed: {err}"));
     }
-    // Expired silences are dead weight the moment they lapse.
-    if let Err(err) = prune_silences(store, now).await {
-        tracing::warn!("silence prune failed: {err}");
+    // Expired silences and announcements too: they mute and show nothing any
+    // more, but the timeline still tells what was muted and announced.
+    if let Err(err) = prune_silences(store, yearly_cutoff).await {
+        failed(format!("silence prune failed: {err}"));
     }
     // Planned maintenance windows age out with the closed incidents: a
     // window that ended still marks its days on the status page's bars and
     // in the monthly reports, which reach a year back.
     if let Err(err) = prune_maintenance_windows(store, yearly_cutoff).await {
-        tracing::warn!("maintenance-window prune failed: {err}");
+        failed(format!("maintenance-window prune failed: {err}"));
     }
-    // Same for expired announcements (the active query already hides them).
-    if let Err(err) = prune_announcements(store, now).await {
-        tracing::warn!("announcement prune failed: {err}");
+    if let Err(err) = prune_announcements(store, yearly_cutoff).await {
+        failed(format!("announcement prune failed: {err}"));
     }
     // Pushed alerts age out with the closed incidents (a year of timeline).
     if let Err(err) = prune_pushed_alerts(store, yearly_cutoff).await {
-        tracing::warn!("pushed-alert prune failed: {err}");
+        failed(format!("pushed-alert prune failed: {err}"));
     }
     // Event markers too: a year covers any incident they could correlate with.
     if let Err(err) = prune_events(store, yearly_cutoff).await {
-        tracing::warn!("event prune failed: {err}");
+        failed(format!("event prune failed: {err}"));
     }
+    RolledUp { until, failures }
 }
 
 /// The daemon's prune tick, paced and budgeted (see [`Pace::online`]).
@@ -351,23 +456,58 @@ pub(crate) async fn prune(store: &Store, config: &Config) -> anyhow::Result<bool
 /// `purge_removed` (the explicit `hora compact --purge-removed`) instead of
 /// after their grace period. `pace` paces the sliced deletes (see
 /// [`delete_sliced`]): no pause and no deadline offline, where no writer waits.
+/// Returns the roll-up steps that failed (see [`roll_up_history`]).
 pub(super) async fn prune_with(
     store: &Store,
     config: &Config,
     purge_removed: bool,
     pace: &Pace,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<String>> {
     let now = jiff::Timestamp::now().as_second();
 
-    roll_up_history(store, now, pace).await;
+    let rolled_up = roll_up_history(store, now, pace).await;
+
+    // Before anything raw goes: the last heartbeat of a job that runs less
+    // often than the retention is what its next one is judged against.
+    let heartbeat_ids: Vec<&str> = config
+        .monitors
+        .iter()
+        .filter(|monitor| matches!(monitor.spec, MonitorKind::Push(_)))
+        .map(|monitor| monitor.id.as_str())
+        .chain(
+            config
+                .peers
+                .iter()
+                .filter(|peer| peer.is_watched())
+                .map(Peer::listen_id),
+        )
+        .collect();
+    copy_last_heartbeats(store, &heartbeat_ids).await?;
+    // A push monitor turned into another kind: were it turned back, the old
+    // heartbeat would read as months late.
+    for monitor in &config.monitors {
+        if !heartbeat_ids.contains(&monitor.id.as_str()) {
+            meta_delete(
+                store,
+                &format!("{LAST_HEARTBEAT_META_PREFIX}{}", monitor.id),
+            )
+            .await?;
+        }
+    }
 
     // Trim each monitor's history to its retention window. Monitors are grouped
     // by cutoff (most share the default), so this is one sliced delete per
-    // distinct retention rather than one per monitor.
+    // distinct retention rather than one per monitor. Never past what is
+    // rolled up: the raw checks are the hourly buckets' only source, so what a
+    // failed roll-up left out stays for the next pass.
+    let cutoff_for = |retention_days: u16| {
+        (now - i64::from(retention_days) * SECONDS_PER_DAY)
+            .min(now - MIN_RAW_SECS)
+            .min(rolled_up.until)
+    };
     let mut ids_by_cutoff: HashMap<i64, Vec<&str>> = HashMap::new();
     for monitor in &config.monitors {
-        let retention = i64::from(monitor.retention_days(config.alerts.default_retention_days));
-        let cutoff = now - retention * SECONDS_PER_DAY;
+        let cutoff = cutoff_for(monitor.retention_days(config.alerts.default_retention_days));
         ids_by_cutoff
             .entry(cutoff)
             .or_default()
@@ -375,7 +515,7 @@ pub(super) async fn prune_with(
     }
     // Watched peers store their heartbeats under `listen_id`; trim them to the
     // default retention like any other check series.
-    let peer_cutoff = now - i64::from(config.alerts.default_retention_days) * SECONDS_PER_DAY;
+    let peer_cutoff = cutoff_for(config.alerts.default_retention_days);
     for peer in config.peers.iter().filter(|peer| peer.is_watched()) {
         ids_by_cutoff
             .entry(peer_cutoff)
@@ -392,8 +532,8 @@ pub(super) async fn prune_with(
     // Keep the planner statistics current as the tables grow and the prunes
     // reshape them - same rationale as the call in [`connect`]; cheap unless
     // the data actually drifted.
-    sqlx::query("PRAGMA optimize").execute(store.sqlx()).await?;
-    Ok(())
+    sqlx::query(OPTIMIZE).execute(store.sqlx()).await?;
+    Ok(rolled_up.failures)
 }
 
 /// The time span one retention `DELETE` on `checks` covers. A prune tick
@@ -594,10 +734,44 @@ const ORPHAN_TABLES: [&str; 9] = [
     "checks_daily",
 ];
 
+/// The ids in the database that are not in `keep`, each with the tables still
+/// holding its rows.
+async fn find_orphans(
+    store: &Store,
+    keep: &std::collections::HashSet<&str>,
+) -> sqlx::Result<BTreeMap<String, Vec<&'static str>>> {
+    let mut orphans: BTreeMap<String, Vec<&'static str>> = BTreeMap::new();
+    for table in ORPHAN_TABLES {
+        // A plain DISTINCT read: on `checks` it walks the covering index
+        // (fractions of a second even at millions of rows) and, being a read,
+        // never holds the write lock. (A recursive-CTE "skip scan" would seek
+        // instead of scanning, but its correlated MIN subquery loops forever
+        // under some query plans - the UNIQUE autoindex triggers it - so the
+        // boring query wins.)
+        // The interpolated name comes from the ORPHAN_TABLES const, not input.
+        let present: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT DISTINCT monitor_id FROM {table}"
+        )))
+        .fetch_all(store.sqlx())
+        .await?;
+        for id in present {
+            if !keep.contains(id.as_str()) {
+                orphans.entry(id).or_default().push(table);
+            }
+        }
+    }
+    Ok(orphans)
+}
+
 /// Drop everything left behind by monitors removed from the config - once they
 /// have been gone for [`ORPHAN_GRACE_SECS`]. Both monitor ids and watched
 /// peers' listen ids are kept, so the sweep never deletes a peer's heartbeat
-/// history.
+/// history, and so are Hora's own built-in monitors: a strict load (`hora
+/// compact`) does not list them.
+///
+/// While the configuration has issues nothing is deleted nor marked: an entry
+/// left out for a typo is missing from `config` exactly like one removed on
+/// purpose, and an issue does not always name the id it cost.
 ///
 /// The first sweep that finds an id missing records when (`orphan_since:<id>`
 /// in `meta`) and logs a warning naming the ids and the deletion date; an id
@@ -633,29 +807,10 @@ pub(super) async fn delete_orphans(
                 .filter(|peer| peer.is_watched())
                 .map(Peer::listen_id),
         )
+        .chain([CONFIG_MONITOR_ID, SELF_MONITOR_ID])
         .collect();
 
-    // Orphaned id -> the tables still holding its rows.
-    let mut orphans: BTreeMap<String, Vec<&'static str>> = BTreeMap::new();
-    for table in ORPHAN_TABLES {
-        // A plain DISTINCT read: on `checks` it walks the covering index
-        // (fractions of a second even at millions of rows) and, being a read,
-        // never holds the write lock. (A recursive-CTE "skip scan" would seek
-        // instead of scanning, but its correlated MIN subquery loops forever
-        // under some query plans - the UNIQUE autoindex triggers it - so the
-        // boring query wins.)
-        // The interpolated name comes from the ORPHAN_TABLES const, not input.
-        let present: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT DISTINCT monitor_id FROM {table}"
-        )))
-        .fetch_all(store.sqlx())
-        .await?;
-        for id in present {
-            if !keep.contains(id.as_str()) {
-                orphans.entry(id).or_default().push(table);
-            }
-        }
-    }
+    let orphans = find_orphans(store, &keep).await?;
 
     // When each orphan was first seen missing. Marks of ids that came back
     // (or whose rows are gone anyway) are dropped, so a later removal starts
@@ -676,19 +831,34 @@ pub(super) async fn delete_orphans(
         }
     }
 
+    if !config.issues.is_empty() {
+        if !orphans.is_empty() {
+            tracing::info!(
+                "keeping the history of {} id(s) missing from the config while it has issues",
+                orphans.len()
+            );
+        }
+        return Ok(());
+    }
+
     let mut scheduled = Vec::new();
     for (id, tables) in &orphans {
         let key = format!("{ORPHAN_META_PREFIX}{id}");
         let since = missing_since.get(id).copied();
         let expired = since.is_some_and(|since| now - since >= ORPHAN_GRACE_SECS);
         if purge || expired {
-            for &table in tables {
-                if table == CHECKS.table {
-                    let ids = serde_json::to_string(&[id])?;
-                    let all = i64::MAX;
-                    delete_sliced(store, CHECKS, Some(&ids), all, ORPHAN_SLICE_SECS, pace).await?;
+            if tables.contains(&CHECKS.table) {
+                let ids = serde_json::to_string(&[id])?;
+                let all = i64::MAX;
+                delete_sliced(store, CHECKS, Some(&ids), all, ORPHAN_SLICE_SECS, pace).await?;
+                if !pace.finished() {
+                    // Out of time with checks left: the rest, the mark above
+                    // all, stays, so the next tick (minutes away) goes on
+                    // instead of starting another week of grace.
                     continue;
                 }
+            }
+            for &table in tables.iter().filter(|&&table| table != CHECKS.table) {
                 sqlx::query(sqlx::AssertSqlSafe(format!(
                     "DELETE FROM {table} WHERE monitor_id = ?"
                 )))
@@ -759,10 +929,11 @@ async fn delete_orphan_windows(
     Ok(())
 }
 
-/// Drop closed incidents older than `cutoff` (by start time). Open incidents
-/// are never pruned here.
+/// Drop the incidents that ended before `cutoff`. By their end, not their
+/// start: an outage longer than the retention would go the moment it closes.
+/// Open incidents are never pruned here.
 pub(super) async fn prune_incidents(store: &Store, cutoff: i64) -> sqlx::Result<()> {
-    sqlx::query("DELETE FROM incidents WHERE ended_at IS NOT NULL AND started_at < ?")
+    sqlx::query("DELETE FROM incidents WHERE ended_at < ?")
         .bind(cutoff)
         .execute(store.sqlx())
         .await?;

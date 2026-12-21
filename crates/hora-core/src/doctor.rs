@@ -165,6 +165,9 @@ fn needs_ipv6(config: &Config) -> bool {
 /// it does not (the daemon creates it on first start - doctor must not).
 async fn database(config: &Config) -> Finding {
     let path = &config.server.database_path;
+    if let Err(err) = crate::db::check_not_lost(path) {
+        return Finding::new("database", Status::Fail, format!("{err:#}"));
+    }
     if path != ":memory:" && !path.starts_with("file:") && !std::path::Path::new(path).exists() {
         return Finding::new(
             "database",
@@ -172,6 +175,19 @@ async fn database(config: &Config) -> Finding {
             format!("{path} does not exist yet - created on first start"),
         );
     }
+    // Like every command that opens the database: not while a compaction has
+    // it to itself.
+    let _writers = match crate::db::lock_writers(path, false) {
+        Ok(lock) => lock,
+        Err(crate::db::LockError::Busy(_)) => {
+            return Finding::new(
+                "database",
+                Status::Warn,
+                format!("hora compact is rewriting {path} - try again once it has finished"),
+            );
+        }
+        Err(err) => return Finding::new("database", Status::Fail, err.to_string()),
+    };
     match crate::db::check_writable(path).await {
         Ok(()) => Finding::new("database", Status::Ok, format!("{path} is writable")),
         Err(err) => Finding::new("database", Status::Fail, format!("{path}: {err}")),
