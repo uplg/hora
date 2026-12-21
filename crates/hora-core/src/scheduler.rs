@@ -32,9 +32,6 @@ pub(crate) enum AlertLevel {
     /// Peer watches only: down locally but a witness still sees the peer, a
     /// partition reported once as a link-degraded event, not an outage.
     Partition,
-    /// Peer watches only: down locally and no witness reachable, so probably
-    /// *this* node is isolated - nothing was announced.
-    Isolated,
 }
 
 /// Edge-triggered burn-rate alert state: each severity fires once when its

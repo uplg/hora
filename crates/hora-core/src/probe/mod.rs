@@ -97,6 +97,18 @@ impl Outcome {
         self.reason == Some(FailureKind::Local)
     }
 
+    /// Whether a failed *ICMP* check could not open its socket here (no
+    /// permission to ping, no IPv6 on this host): recorded like any failure of
+    /// this node's own monitor, which is misconfigured, but no testimony about
+    /// the target for a peer that asks. Read from the wording, which the
+    /// target has no part in for this kind.
+    #[must_use]
+    pub fn could_not_ping(&self) -> bool {
+        self.error
+            .as_deref()
+            .is_some_and(|error| error.contains(icmp::SOCKET_UNAVAILABLE))
+    }
+
     /// A failed check that is this host's own exhaustion becomes a local
     /// fault: by the cause its error names when it names one, else by asking
     /// whether a socket can still be opened at all.
@@ -136,7 +148,7 @@ impl Outcome {
 
 /// Pause before a retry, long enough for a micro-blip (packet loss, a
 /// connection reset mid-deploy) to pass, short next to any real interval.
-const RETRY_DELAY: Duration = Duration::from_secs(1);
+pub(crate) const RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// Probe a monitor according to its kind, re-trying failures up to the
 /// monitor's `probe_retries` (default 1). Only the final attempt is reported:

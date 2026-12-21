@@ -148,6 +148,19 @@ impl Config {
         self.health.as_ref()?.host.as_deref()
     }
 
+    /// This node's id (`[health] id`) when it is one of several Hora nodes,
+    /// i.e. at least one peer is known to be one ([`Peer::is_hora_node`]):
+    /// what a message must say to tell which node sent it. `None` for a node
+    /// on its own, external receivers or not.
+    #[must_use]
+    pub fn mesh_id(&self) -> Option<&str> {
+        let health = self.health.as_ref()?;
+        self.peers
+            .iter()
+            .any(Peer::is_hora_node)
+            .then_some(health.id.as_str())
+    }
+
     /// Whether `host` names a machine this configuration knows: this node's
     /// own, a peer's, or one a monitor is labelled with.
     #[must_use]

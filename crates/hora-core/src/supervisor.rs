@@ -133,14 +133,16 @@ impl<T: PartialEq> Fleet<T> {
 const LIVENESS_CHECK: Duration = Duration::from_secs(30);
 
 /// The shared handles threaded from [`start`] through the reload loop into each
-/// spawned monitor: the database pool, the notifier client (used to rebuild
-/// channels on reload), the hot-swappable notifier set, and the scheduler
+/// spawned monitor: the database pool, the mesh client, the notifier client
+/// (used to rebuild channels on reload), the hot-swappable notifier set, and the scheduler
 /// liveness beacon.
 struct Deps {
     store: Store,
     /// The shared MQTT connections, one per used broker.
     mqtt: Arc<crate::mqtt::MqttHub>,
     client: Client,
+    /// The channels' own (see [`notify_client`](crate::http::notify_client)).
+    notify_client: Client,
     /// The monitors' probe clients, one per proxy (see [`ProbeClients`]).
     probe_clients: Mutex<ProbeClients>,
     notifier: Notifiers,
@@ -174,7 +176,13 @@ pub fn start(
     last_tick: Arc<AtomicU64>,
     shutdown: watch::Receiver<bool>,
 ) -> Handle {
-    let notifier = notifications::shared(&initial, &client);
+    // No option of its own can make it fail where `client` was built; better
+    // a channel that follows one redirect too many than no channel.
+    let notify_client = crate::http::notify_client().unwrap_or_else(|err| {
+        error!("cannot build the notification client, using the shared one: {err:#}");
+        client.clone()
+    });
+    let notifier = notifications::shared(&initial, &notify_client);
     let (tx, rx) = watch::channel(Arc::new(initial));
     let (alerts_tx, alerts_rx) = mpsc::unbounded_channel();
     let coalescer = coalesce::spawn(
@@ -189,6 +197,7 @@ pub fn start(
         store,
         mqtt,
         client,
+        notify_client,
         probe_clients: Mutex::default(),
         notifier: Arc::clone(&notifier),
         alerts: alerts_tx,
@@ -257,7 +266,8 @@ async fn supervise(
             break;
         };
 
-        let Some(config) = apply_reload(&raw, &config_path, &tx, &deps.notifier, &deps.client)
+        let Some(config) =
+            apply_reload(&raw, &config_path, &tx, &deps.notifier, &deps.notify_client)
         else {
             continue;
         };

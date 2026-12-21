@@ -1,14 +1,11 @@
 //! Matrix notifier (client-server API).
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use async_trait::async_trait;
 use reqwest::{Client, Url};
 use serde::Serialize;
 
 use crate::message::{Markup, Message};
-use crate::util::{Unit, send_retrying};
+use crate::util::{Unit, send_retrying, unique_id};
 use crate::{Event, Notifier};
 
 /// No hard limit short of the 64 KiB event size, but a wall of text helps no
@@ -59,19 +56,6 @@ impl MatrixNotifier {
         Some(url)
     }
 
-    /// Transaction id unique per notification (per access token, per the spec):
-    /// wall-clock nanoseconds plus a process-wide counter, so two events rendered
-    /// in the same instant never collide. Retries of one notification reuse it
-    /// on purpose: the homeserver then deduplicates a message it already stored
-    /// when only the response was lost.
-    fn txn_id() -> String {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
-        format!("hora-{nanos}-{}", COUNTER.fetch_add(1, Ordering::Relaxed))
-    }
-
     /// Plain `m.text`: the icon and headline, then the body lines.
     fn render(event: Event<'_>) -> String {
         Message::render(event)
@@ -84,6 +68,24 @@ impl MatrixNotifier {
 struct RoomMessage<'a> {
     msgtype: &'a str,
     body: &'a str,
+    /// Present and empty: this message mentions nobody. Without it a server
+    /// looks for mentions in the text, and an error or a pushed alert that
+    /// says `@room` notifies the whole room.
+    #[serde(rename = "m.mentions")]
+    mentions: Mentions,
+}
+
+#[derive(Serialize)]
+struct Mentions {}
+
+impl<'a> RoomMessage<'a> {
+    fn new(body: &'a str) -> Self {
+        Self {
+            msgtype: "m.text",
+            body,
+            mentions: Mentions {},
+        }
+    }
 }
 
 #[async_trait]
@@ -93,16 +95,17 @@ impl Notifier for MatrixNotifier {
     }
 
     async fn notify(&self, event: Event<'_>) -> anyhow::Result<()> {
-        let Some(url) = self.message_url(&Self::txn_id()) else {
+        // Transaction id unique per notification (per access token, per the
+        // spec). Retries of one notification reuse it on purpose: the
+        // homeserver then deduplicates a message it already stored when only
+        // the response was lost.
+        let Some(url) = self.message_url(&unique_id()) else {
             tracing::warn!("{}: homeserver is not a valid URL, skipping", self.name());
             anyhow::bail!("homeserver is not a valid URL");
         };
         let url = url.to_string();
         let text = Self::render(event);
-        let body = RoomMessage {
-            msgtype: "m.text",
-            body: &text,
-        };
+        let body = RoomMessage::new(&text);
         // The access token rides in the `Authorization` header (not the URL), but
         // pass it as the redaction secret so it can never surface in a log line.
         send_retrying(
@@ -190,10 +193,23 @@ mod tests {
 
     #[test]
     fn txn_ids_are_unique_and_path_safe() {
-        let a = MatrixNotifier::txn_id();
-        let b = MatrixNotifier::txn_id();
+        let a = unique_id();
+        let b = unique_id();
         assert_ne!(a, b);
         assert!(a.starts_with("hora-"));
         assert!(a.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'));
+    }
+
+    #[test]
+    fn a_message_mentions_nobody() {
+        let message = serde_json::to_value(RoomMessage::new("@room is down")).unwrap();
+        assert_eq!(
+            message,
+            serde_json::json!({
+                "msgtype": "m.text",
+                "body": "@room is down",
+                "m.mentions": {},
+            })
+        );
     }
 }

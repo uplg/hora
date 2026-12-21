@@ -16,12 +16,14 @@ const COLOR_DEGRADED: u32 = 0x00DF_B317;
 const COLOR_INFO: u32 = 0x0035_82F6;
 
 /// Discord markdown for the embed. Prose is escaped (see [`escape_markdown`]);
-/// a backtick inside code would close the fence early.
+/// a backtick inside code would close the fence early. The fence opens on a
+/// line of its own: Discord takes text right after it for the name of a
+/// language, and drops the first line of a longer error.
 const MARKDOWN: Markup = Markup {
     text: escape_markdown,
     code: neutralise_backticks,
     bold: ("", ""),
-    block: ("```", "```"),
+    block: ("```\n", "```"),
     inline: ("`", "`"),
 };
 
@@ -218,7 +220,7 @@ mod tests {
         assert_eq!(down.title, "\u{1F534} API is DOWN");
         assert_eq!(
             down.description.as_deref(),
-            Some("```boom```\ncaused by DB")
+            Some("```\nboom```\ncaused by DB")
         );
         assert_eq!(down.color, COLOR_DOWN);
 
@@ -283,7 +285,7 @@ mod tests {
         assert_eq!(down.title, "\u{1F534} my\\_db\\_primary is DOWN");
         let body = down.description.expect("down has a body");
         // Code is shown as is: nothing renders inside a fence.
-        assert!(body.contains("```connection_refused *now*```"), "{body}");
+        assert!(body.contains("```\nconnection_refused *now*```"), "{body}");
         assert!(body.contains("caused by core\\_switch"), "{body}");
 
         // A producer's text cannot plant a masked link, a mention or a heading.

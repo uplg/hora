@@ -28,11 +28,19 @@ use super::fingerprint::check_fingerprint;
 use super::wire::{ProbeRequest, ProbeResponse, disclosed_target};
 use crate::config::{Config, Kind, Monitor};
 
-/// Hard per-peer deadline for one confirmation probe. The responder bounds
-/// its own probe by the monitor's timeout; this is the requester's backstop,
-/// and the worst case the confirmation can add to an alert (probes run
+/// Hard per-peer deadline for one confirmation probe, on the side that asks:
+/// the worst case the confirmation can add to an alert (probes run
 /// concurrently).
 pub const PROBE_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How long the side that answers probes the target before it answers "down",
+/// whatever the monitor's own timeout: far enough under [`PROBE_DEADLINE`] for
+/// the answer to travel. With both at 10 s, the default timeout, the one who
+/// asked had always hung up first, and no peer could ever confirm the commonest
+/// outage of all, a target that no longer answers. A node that still waits
+/// 10 s simply goes on not being heard; one that asks notices nothing.
+pub const ANSWER_DEADLINE: Duration = Duration::from_secs(7);
+const _: () = assert!(ANSWER_DEADLINE.as_secs() + 2 < PROBE_DEADLINE.as_secs());
 
 /// A confirmation probe response is one small JSON object; cap the body so a
 /// compromised peer can't stream hundreds of MB into memory within the timeout.

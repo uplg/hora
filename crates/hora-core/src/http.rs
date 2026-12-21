@@ -18,9 +18,9 @@ const MAX_REDIRECTS: usize = 10;
 const OUTER_DEADLINE_SLACK: Duration = Duration::from_secs(2);
 
 /// Build an HTTP client with Hora's user-agent and timeout backstops, optionally
-/// routed through a `proxy` (`http(s)://…` or `socks5://…`). Used for notifiers
-/// and for the peer mesh (heartbeats, witness polls, confirmation probes, the
-/// vantage poll).
+/// routed through a `proxy` (`http(s)://…` or `socks5://…`). Used for the peer
+/// mesh (heartbeats, witness polls, confirmation probes, the vantage poll);
+/// the notifiers have [`notify_client`].
 ///
 /// Follows redirects only within the request's origin (plus an `http` to
 /// `https` upgrade on the same host): these requests carry custom secret
@@ -36,6 +36,26 @@ pub fn client(proxy: Option<&str>) -> reqwest::Result<Client> {
     build(
         proxy,
         Policy::custom(same_origin_redirect),
+        None,
+        Reuse::Pooled,
+        Certs::Verified,
+    )
+}
+
+/// Like [`client`], for the notification channels: of the redirects it would
+/// follow, only a 307 or a 308. On any other the request's method becomes
+/// `GET` and its body is dropped, and a server that answers that `GET` with a
+/// 200 - an `http` URL redirected to `https`, a missing trailing slash - would
+/// make a notification that never arrived count as delivered. The 3xx comes
+/// back instead, and the channel reports it with the new address.
+///
+/// # Errors
+///
+/// Returns an error if the client cannot be built.
+pub fn notify_client() -> reqwest::Result<Client> {
+    build(
+        None,
+        Policy::custom(same_request_redirect),
         None,
         Reuse::Pooled,
         Certs::Verified,
@@ -158,6 +178,18 @@ fn same_origin_redirect(attempt: Attempt) -> reqwest::redirect::Action {
         return attempt.error("too many redirects");
     }
     attempt.follow()
+}
+
+/// The redirect policy of [`notify_client`]: [`same_origin_redirect`], and only
+/// for the statuses that repeat the request as it was.
+fn same_request_redirect(attempt: Attempt) -> reqwest::redirect::Action {
+    use reqwest::StatusCode;
+    match attempt.status() {
+        StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT => {
+            same_origin_redirect(attempt)
+        }
+        _ => attempt.stop(),
+    }
 }
 
 /// Whether a redirect from `initial` to `next` keeps the secret headers on the

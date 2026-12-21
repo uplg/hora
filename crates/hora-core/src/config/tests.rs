@@ -1431,6 +1431,7 @@ fn confirm_with_peers_requires_health_and_a_probeable_peer() {
             id = "hora-b"
             name = "B"
             ping_url = "https://b.example:8443/api/push/hora-a"
+            ping_token = "tok"
             [[monitors]]
             id = "web"
             name = "Web"
@@ -1704,6 +1705,47 @@ fn out_only_peer_is_valid_without_watch() {
     );
     assert!(!config.peers[0].is_watched());
     validate(&config).expect("OUT-only peer valid");
+}
+
+/// A dead-man receiver is not a node of the mesh: nothing is derived from its
+/// URL, neither a witness nor somewhere to send this node's targets.
+#[test]
+fn an_external_receiver_is_never_asked_anything() {
+    let mesh = |peer: &str| {
+        parse(&format!(
+            "[page]\n[server]\n[health]\nid = \"hora-a\"\n\
+             [[peers]]\nid = \"p\"\nname = \"P\"\n{peer}\n"
+        ))
+    };
+    let config = mesh("ping_url = \"https://hc-ping.com/abc\"");
+    let peer = &config.peers[0];
+    assert_eq!(peer.effective_witness_url(), None);
+    assert_eq!(peer.probe_url(), None);
+    assert_eq!(peer.monitors_url(), None);
+    assert!(!peer.is_hora_node());
+    assert_eq!(config.mesh_id(), None);
+
+    // A peer that is only watched may be a cron job.
+    let config = mesh("expect_every_secs = 60\nlisten_token = \"a-long-enough-listen-token\"");
+    assert_eq!(config.mesh_id(), None);
+
+    // Each of these is only ever said of another Hora.
+    for hora in [
+        "ping_url = \"https://b.example/api/push/a\"\nping_token = \"tok\"",
+        "ping_url = \"https://b.example/api/push/a\"\nwitness_url = \"https://b.example/healthz\"",
+        "expect_every_secs = 60\nlisten_token = \"a-long-enough-listen-token\"\n\
+         accept_maintenance_secs = 900",
+    ] {
+        assert_eq!(mesh(hora).mesh_id(), Some("hora-a"), "{hora}");
+    }
+
+    // An explicit witness_url stands without a token (/healthz takes none);
+    // the authenticated API is still not asked.
+    let config = mesh(
+        "ping_url = \"https://b.example/api/push/a\"\nwitness_url = \"https://b.example/healthz\"",
+    );
+    assert!(config.peers[0].effective_witness_url().is_some());
+    assert_eq!(config.peers[0].probe_url(), None);
 }
 
 #[test]

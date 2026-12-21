@@ -40,6 +40,7 @@ const PER_ID_META_PREFIXES: &[&str] = &[
     crate::alert_once::META_PREFIXES[0],
     crate::alert_once::META_PREFIXES[1],
     crate::alert_once::META_PREFIXES[2],
+    crate::mesh::peer::ALERT_META_PREFIX,
 ];
 
 /// Drop announcements whose expiry passed before `cutoff`.

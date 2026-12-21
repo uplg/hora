@@ -23,7 +23,8 @@ use crate::error::AppError;
         (status = 200, description = "This vantage's verdict on the target", body = hora_core::mesh::wire::ProbeResponse),
         (status = 400, description = "Exec, push and mqtt monitors are not network probes"),
         (status = 401, description = "Unknown requesting peer, or missing/wrong X-Push-Token"),
-        (status = 404, description = "The target is not in this node's configuration, or not checked the way the request's `check` says")
+        (status = 404, description = "The target is not in this node's configuration, or not checked the way the request's `check` says"),
+        (status = 503, description = "This node cannot run the check itself (out of descriptors or memory, no permission to ping): it has no verdict")
     )
 )]
 pub(crate) async fn peer_probe(
@@ -74,9 +75,10 @@ pub(crate) async fn peer_probe(
         ))?;
 
     // Single attempt (no retries): the requester wants a fast vantage check,
-    // not this node's anti-flap pipeline. The outer timeout is a backstop on
-    // top of the probe's own; if even that elapses, the target is
-    // unresponsive *from here*, which is a down verdict in its own right.
+    // not this node's anti-flap pipeline. The outer timeout cuts a probe
+    // whose own is longer, while the requester still listens; a target silent
+    // for that long is unresponsive *from here*, which is a down verdict in
+    // its own right.
     let mut probe_monitor = monitor.clone();
     probe_monitor.probe_retries = Some(0);
     let client = state
@@ -95,7 +97,7 @@ pub(crate) async fn peer_probe(
         ));
     };
     let outcome = match tokio::time::timeout(
-        hora_core::mesh::confirm::PROBE_DEADLINE,
+        hora_core::mesh::confirm::ANSWER_DEADLINE,
         hora_core::probe::run(&client, &probe_monitor, probe),
     )
     .await
@@ -108,10 +110,10 @@ pub(crate) async fn peer_probe(
             }));
         }
     };
-    // Out of descriptors or memory here: this vantage has no verdict, and
-    // "down" would be a false one. No answer is what the requester expects
+    // Out of descriptors or memory here, or not allowed to ping: this vantage
+    // has no verdict, and "down" would be a false one. No answer is what the requester expects
     // of a vantage that cannot see.
-    if outcome.is_local_fault() {
+    if outcome.is_local_fault() || (request.kind == Kind::Icmp && outcome.could_not_ping()) {
         return Err(AppError::Unavailable(
             "this node cannot run checks right now",
         ));
