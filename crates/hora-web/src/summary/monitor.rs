@@ -96,7 +96,7 @@ pub(crate) fn build_monitor_view(
     visibility: &Visibility<'_>,
 ) -> MonitorView {
     let recent = data.recent.get(&monitor.id).map_or_default(Vec::as_slice);
-    let status = ctx.status_of(monitor, data.recent);
+    let status = ctx.status_of(monitor, data.recent, data.marks);
 
     let uptime_permille = data
         .availability

@@ -49,15 +49,23 @@ pub(crate) struct SummaryCtx {
 
 impl SummaryCtx {
     /// A monitor's status from the fetched checks, by its own failure
-    /// threshold: what its alert goes by, so the page never shows "down" for
-    /// a monitor that has not alerted, nor "degraded" for one that has.
+    /// threshold and its open incident: what its alert goes by, so the page
+    /// never shows "down" for a monitor that has not alerted, nor "degraded"
+    /// for one that has.
     pub(crate) fn status_of(
         &self,
         monitor: &Monitor,
         recent: &HashMap<String, Vec<Latest>>,
+        marks: &HashMap<String, db::IncidentMarks>,
     ) -> MonitorState {
         let checks = recent.get(&monitor.id).map_or_default(Vec::as_slice);
-        db::derive_status(checks, i64::from(monitor.fail_threshold(&self.alerts)))
+        db::derive_confirmed_status(
+            checks,
+            i64::from(monitor.fail_threshold(&self.alerts)),
+            marks
+                .get(&monitor.id)
+                .is_some_and(|marks| marks.open_since.is_some()),
+        )
     }
 }
 
@@ -162,7 +170,7 @@ pub(crate) async fn build_summary(
     let (availability, percentiles) = split_window(&window);
     let statuses: HashMap<String, MonitorState> = monitors
         .iter()
-        .map(|monitor| (monitor.id.clone(), ctx.status_of(monitor, &recent)))
+        .map(|monitor| (monitor.id.clone(), ctx.status_of(monitor, &recent, &marks)))
         .collect();
 
     let data = MonitorData {

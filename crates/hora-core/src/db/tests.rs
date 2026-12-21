@@ -439,6 +439,11 @@ async fn prune_removes_orphans_and_expired_rows() {
         .await
         .unwrap();
 
+    meta_set(&store, "reminded:never", "5").await.unwrap();
+    meta_set(&store, "alerted:degraded:never", "warning")
+        .await
+        .unwrap();
+
     let config: Config = toml::from_str(
         r#"
             [page]
@@ -470,6 +475,9 @@ async fn prune_removes_orphans_and_expired_rows() {
     assert!(expected("gone").await.is_some(), "kept through the grace");
     assert!(expected("keep").await.is_some());
     assert_eq!(expected("never").await, None, "nothing to wait for");
+    for key in ["reminded:never", "alerted:degraded:never"] {
+        assert_eq!(meta_get(&store, key).await.unwrap(), None, "{key}");
+    }
 
     // A week later the sweep deletes it entirely, mark included.
     delete_orphans(
@@ -1591,6 +1599,110 @@ async fn an_incident_is_unannounced_until_marked() {
     assert!(incident_notified(&store, id + 1).await.unwrap());
 }
 
+/// Upgraded with a year of incidents and an outage in progress: no recovery
+/// of the past is owed, and a down that names its cause is taken for folded.
+#[tokio::test]
+async fn an_upgrade_owes_no_old_recovery() {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    let mut before = migrator();
+    before.migrations = before
+        .migrations
+        .iter()
+        .filter(|migration| migration.version < 26)
+        .cloned()
+        .collect();
+    before.run(&pool).await.unwrap();
+    for (monitor, start, end, cause, local_only) in [
+        ("old", 100, Some(200), None, None),
+        ("old", 300, Some(400), Some("db"), None),
+        ("db", 500, None, None, None),
+        ("api", 500, None, Some("db"), None),
+        ("edge", 500, None, Some("db"), Some(true)),
+    ] {
+        sqlx::query(
+            "INSERT INTO incidents (monitor_id, started_at, ended_at, cause, local_only, created_at) \
+             VALUES (?, ?, ?, ?, ?, 0)",
+        )
+        .bind(monitor)
+        .bind(start)
+        .bind(end)
+        .bind(cause)
+        .bind(local_only)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    migrator().run(&pool).await.unwrap();
+    let store = Store::from_pools(pool, None);
+    assert_eq!(incident_owing_recovery(&store, "old").await.unwrap(), None);
+    let mut folded = Vec::new();
+    for id in 1..=5 {
+        assert_eq!(recovery_owed(&store, id).await.unwrap(), None);
+        // A channel that takes something now does not make the others look
+        // as if they had missed the down.
+        mark_recovery_taken(&store, id, "ops").await.unwrap();
+        folded.push(incident_folded(&store, id).await.unwrap());
+        mark_incident_taken(&store, id, "ops").await.unwrap();
+        assert_eq!(recovery_owed(&store, id).await.unwrap(), None);
+    }
+    assert_eq!(folded, [false, false, false, true, false]);
+    end_open_incidents(&store, "db").await.unwrap();
+    assert_eq!(incident_owing_recovery(&store, "db").await.unwrap(), None);
+    // The highest id is known from before the upgrade, even once purged.
+    sqlx::query("DELETE FROM incidents WHERE id = 5")
+        .execute(store.sqlx())
+        .await
+        .unwrap();
+    let next = insert_incident_start(&store, "new", None, None, None, &[], None, None)
+        .await
+        .unwrap();
+    assert_eq!(next, 6);
+    assert_eq!(recovery_owed(&store, next).await.unwrap(), Some(Vec::new()));
+}
+
+/// Who is owed a recovery: each channel that took the down, until it takes
+/// the recovery, on the monitor's latest incident only.
+#[tokio::test]
+async fn a_recovery_is_owed_to_who_took_the_down() {
+    let store = Store::in_memory().await;
+    let open = || async {
+        insert_incident_start(&store, "m", None, None, None, &[], None, None)
+            .await
+            .unwrap()
+    };
+    let first = open().await;
+    for channel in ["ops", "phone", "ops"] {
+        mark_incident_taken(&store, first, channel).await.unwrap();
+    }
+    let owed = || async { recovery_owed(&store, first).await.unwrap().unwrap() };
+    assert_eq!(owed().await, ["ops", "phone"]);
+    assert_eq!(incident_owing_recovery(&store, "m").await.unwrap(), None);
+    end_open_incidents(&store, "m").await.unwrap();
+    assert_eq!(
+        incident_owing_recovery(&store, "m").await.unwrap(),
+        Some(first)
+    );
+    mark_recovery_taken(&store, first, "ops").await.unwrap();
+    assert_eq!(owed().await, ["phone"]);
+    // Given up after a day of refusals: a later start owes nothing.
+    forget_recovery(&store, first).await.unwrap();
+    assert_eq!(incident_owing_recovery(&store, "m").await.unwrap(), None);
+
+    // Folded, released, taken.
+    let second = open().await;
+    assert_eq!(incident_owing_recovery(&store, "m").await.unwrap(), None);
+    mark_incident_folded(&store, second).await.unwrap();
+    assert!(incident_notified(&store, second).await.unwrap());
+    assert!(incident_folded(&store, second).await.unwrap());
+    mark_incident_unannounced(&store, second).await.unwrap();
+    assert!(!incident_notified(&store, second).await.unwrap());
+    assert!(!incident_folded(&store, second).await.unwrap());
+}
+
 /// A missed heartbeat is down at once on the page, as it is for the alert; a
 /// check that ran and failed still needs the threshold, and so does a peer.
 #[test]
@@ -1610,8 +1722,13 @@ fn a_missed_heartbeat_is_down_without_the_threshold() {
 
     assert_eq!(derive_status(&[miss(), up()], 3), MonitorState::Down);
     assert_eq!(derive_status(&[failed, up()], 3), MonitorState::Degraded);
-    // A job that says "down" is a check that ran: the threshold applies.
-    assert_eq!(derive_status(&[pushed, up()], 3), MonitorState::Degraded);
+    // A job that says "down" is a check that ran: the threshold applies -
+    // until the scheduler, which looked at it often enough, confirmed it.
+    let pushed = [pushed, up()];
+    let status = |open| derive_confirmed_status(&pushed, 3, open);
+    assert_eq!(status(false), MonitorState::Degraded);
+    assert_eq!(status(true), MonitorState::Down);
+    assert_eq!(derive_confirmed_status(&[up()], 3, true), MonitorState::Up);
     assert_eq!(
         derive_status_by_threshold(&[miss(), up()], 3),
         MonitorState::Degraded

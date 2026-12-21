@@ -31,7 +31,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::warn;
 
-use crate::config::{Config, MonitorKind, SELF_MONITOR_ID};
+use crate::config::{Config, Monitor, MonitorKind, SELF_MONITOR_ID};
 use crate::db::{self, Store};
 use crate::status::CheckStatus;
 
@@ -125,8 +125,23 @@ pub(crate) struct Observed {
 
 /// Whether the self-check watches `monitor`'s checks: push monitors (the
 /// built-ins among them) watch their own deadline.
-fn watched(monitor: &crate::config::Monitor) -> bool {
+fn watched(monitor: &Monitor) -> bool {
     !matches!(monitor.spec, MonitorKind::Push(_))
+}
+
+/// The longest one check of `monitor` may take: every attempt running into
+/// its timeout (on both address families when it probes both), with the pause
+/// between attempts.
+pub(crate) fn longest_check_secs(monitor: &Monitor) -> u64 {
+    let retries = match &monitor.spec {
+        MonitorKind::Push(_) | MonitorKind::Mqtt(_) => return 0,
+        MonitorKind::Exec(_) => 0,
+        _ => u64::from(monitor.probe_retries()),
+    };
+    let attempt = monitor
+        .timeout_secs
+        .saturating_mul(1 + u64::from(monitor.dual_stack()));
+    attempt.saturating_mul(retries + 1).saturating_add(retries)
 }
 
 /// Everything wrong right now, in a fixed order.
@@ -150,7 +165,8 @@ pub(crate) fn findings(config: &Config, seen: &Observed, now: i64) -> Vec<String
         ));
     }
     for monitor in config.monitors.iter().filter(|monitor| watched(monitor)) {
-        let period = monitor.interval_secs.max(monitor.timeout_secs);
+        // Nothing is recorded before the last retry is over.
+        let period = monitor.interval_secs.max(longest_check_secs(monitor));
         let allowed = i64::try_from(period.saturating_mul(STALE_PERIODS) + STALE_SLACK_SECS)
             .unwrap_or(i64::MAX);
         let since = seen
@@ -330,6 +346,31 @@ mod tests {
         assert_eq!(state(&found).0, CheckStatus::Down);
         let found = findings(&config(), &seen(&[("web", NOW - 240)], NOW - 3600), NOW);
         assert_eq!(found, Vec::<String>::new(), "on the bound is in time");
+    }
+
+    /// A failing target is probed through every retry before its check is
+    /// recorded: slow, not stopped.
+    #[test]
+    fn a_monitor_still_retrying_is_not_reported() {
+        let config = crate::config::parse(
+            r#"
+            [page]
+            [server]
+            [[monitors]]
+            id = "slow"
+            name = "Slow"
+            target = "https://example.com"
+            interval_secs = 10
+            timeout_secs = 30
+            probe_retries = 5
+            "#,
+        )
+        .unwrap();
+        // Six attempts of 30 s and five pauses.
+        assert_eq!(longest_check_secs(&config.monitors[0]), 185);
+        let stale = |ago| findings(&config, &seen(&[("slow", NOW - ago)], NOW - 7200), NOW);
+        assert_eq!(stale(3 * 185 + 60), Vec::<String>::new());
+        assert_eq!(stale(3 * 185 + 61).len(), 1);
     }
 
     #[test]

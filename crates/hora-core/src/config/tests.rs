@@ -3898,7 +3898,7 @@ fn settings_without_effect_are_warned_about() {
     let http = MINIMAL.replace("https://", "http://");
     let server = |line: &str| MINIMAL.replace("[server]", &format!("[server]\n{line}"));
     let mqtt = "[page]\n[server]\n[health]\nid = \"a\"\n[[peers]]\nid = \"b\"\nname = \"B\"\n\
-                ping_url = \"https://b.example/api/push/a\"\n[[brokers]]\nname = \"home\"\n\
+                ping_url = \"https://b.example/api/push/a\"\nping_token = \"a-long-enough-ping-token\"\n[[brokers]]\nname = \"home\"\n\
                 url = \"mqtt://broker.example\"\n[[monitors]]\nid = \"door\"\nname = \"Door\"\n\
                 kind = \"mqtt\"\nbroker = \"home\"\ntopic = \"door\"\ninterval_secs = 60\n\
                 confirm_with_peers = true\n";

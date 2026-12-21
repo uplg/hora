@@ -578,23 +578,36 @@ impl std::fmt::Display for CancelError {
 impl std::error::Error for CancelError {}
 
 /// Cancel a window planned on this node, whether it has started or not, and
-/// return it. The peers it was announced to drop it at the next heartbeat,
-/// which no longer lists it.
+/// return it. One under way ends now: what it already muted stays on record
+/// (the page's bars, the monthly report). One that is over has nothing left
+/// to cancel, and is not found. The peers it was announced to drop it at the
+/// next heartbeat, which no longer lists it.
 ///
 /// # Errors
 ///
 /// See [`CancelError`].
 pub async fn cancel(store: &Store, id: i64) -> Result<MaintenanceWindow, CancelError> {
-    let window = db::maintenance_window(store, id)
+    let now = Timestamp::now().as_second();
+    let mut window = db::maintenance_window(store, id)
         .await
         .map_err(CancelError::Database)?
+        .filter(|window| window.ends_at >= now)
         .ok_or(CancelError::NotFound)?;
     if let Some(Origin::Peer(peer)) = Origin::parse(&window.origin) {
         return Err(CancelError::FromPeer(peer));
     }
-    db::delete_maintenance_window(store, id)
-        .await
-        .map_err(CancelError::Database)?;
+    // A window includes its last second: it mutes nothing from this one on.
+    let last = now - 1;
+    if window.starts_at < last {
+        db::end_maintenance_window(store, id, last)
+            .await
+            .map_err(CancelError::Database)?;
+        window.ends_at = last;
+    } else {
+        db::delete_maintenance_window(store, id)
+            .await
+            .map_err(CancelError::Database)?;
+    }
     Ok(window)
 }
 

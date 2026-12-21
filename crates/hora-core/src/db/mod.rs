@@ -73,9 +73,9 @@ pub use certs::{
     upsert_domain_expiry,
 };
 pub use checks::{
-    CheckSample, Heartbeat, Latest, check_samples, derive_status, derive_status_by_threshold,
-    insert_check, insert_heartbeat_miss, insert_push, last_check_time, last_check_times,
-    last_heartbeat, last_heartbeat_time, recent_checks,
+    CheckSample, Heartbeat, Latest, check_samples, derive_confirmed_status, derive_status,
+    derive_status_by_threshold, insert_check, insert_heartbeat_miss, insert_push, last_check_time,
+    last_check_times, last_heartbeat, last_heartbeat_time, recent_checks,
 };
 pub use compact::{
     Compacted, DbLock, LockError, ObjectSize, SizeReport, StoreSize, apply_retention,
@@ -86,9 +86,11 @@ pub use compact::{
 pub use incidents::update_incident_end;
 pub use incidents::{
     Incident, IncidentMarks, IncidentMarksCache, end_open_incidents, find_open_incident,
-    incident_by_id, incident_local_only, incident_marks, incident_notified, incidents_between,
-    insert_incident_start, latest_incident_id, mark_incident_notified, monitor_incidents,
-    recent_incidents, set_incident_local_only, set_incident_note, update_incident_vantage,
+    forget_recovery, incident_by_id, incident_folded, incident_local_only, incident_marks,
+    incident_notified, incident_owing_recovery, incidents_between, insert_incident_start,
+    latest_incident_id, mark_incident_folded, mark_incident_notified, mark_incident_taken,
+    mark_incident_unannounced, mark_recovery_taken, monitor_incidents, recent_incidents,
+    recovery_owed, set_incident_local_only, set_incident_note, update_incident_vantage,
 };
 pub use maintenance::{
     MaintenanceWindow, NewMaintenanceWindow, delete_maintenance_window, end_maintenance_window,

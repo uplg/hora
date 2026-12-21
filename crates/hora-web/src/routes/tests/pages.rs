@@ -1081,8 +1081,8 @@ const DEPENDENTS: &str = r#"
         auth_token = "0123456789abcdef"
         [server.group_tokens]
         App = "appappappappapp1"
-        Left = "sharedsharedshared"
-        Other = "sharedsharedshared"
+        Left = "leftleftleftleft"
+        Other = "otherotherother1"
         [[monitors]]
         id = "web"
         name = "Web"
@@ -1142,7 +1142,7 @@ async fn dependencies_are_named_to_who_may_know_them() {
 }
 
 /// The incident lists open to a group's token on its own group, and on
-/// nothing else; a token two groups share names neither.
+/// nothing else; a token that is no group's opens nothing.
 #[tokio::test]
 async fn a_group_token_reads_its_own_history() {
     let (app, store) = app_with_pool(DEPENDENTS).await;
@@ -1167,7 +1167,7 @@ async fn a_group_token_reads_its_own_history() {
         assert!(!group.contains("Internal DB"), "{uri}: {group}");
         // Its own group's lists: not even the other public services.
         assert!(!group.contains("Gateway"), "{uri}: {group}");
-        for query in ["", "?token=sharedsharedshared"] {
+        for query in ["", "?token=nobodysnobodys1"] {
             let public = page(query).await;
             assert!(
                 public.contains("Web") && public.contains("Gateway"),
@@ -1175,7 +1175,7 @@ async fn a_group_token_reads_its_own_history() {
             );
             assert!(!public.contains("Intra"), "{uri}{query}: {public}");
             assert!(!public.contains("Internal DB"), "{uri}{query}: {public}");
-            assert!(!public.contains("sharedshared"), "{uri}{query}: {public}");
+            assert!(!public.contains("nobodysnobodys"), "{uri}{query}: {public}");
         }
     }
     // Its navigation goes round its own pages, token in hand.
