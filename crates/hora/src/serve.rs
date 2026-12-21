@@ -121,6 +121,14 @@ pub(crate) async fn serve() -> anyhow::Result<()> {
         store.clone(),
         handle.config.clone(),
         Arc::clone(&handle.self_health),
+        Arc::clone(&handle.connectivity),
+        shutdown_rx.clone(),
+    );
+
+    // Whether this host itself is offline, and telling so afterwards.
+    let connectivity_task = hora_core::connectivity::spawn(
+        Arc::clone(&handle.connectivity),
+        handle.notifier.clone(),
         shutdown_rx.clone(),
     );
 
@@ -136,7 +144,8 @@ pub(crate) async fn serve() -> anyhow::Result<()> {
         handle.notifier.clone(),
     )
     .with_vantage(vantage_map)
-    .with_updates(updates);
+    .with_updates(updates)
+    .with_connectivity(Arc::clone(&handle.connectivity));
     // Build the status summary while the server comes up, so the first page
     // view finds it ready instead of waiting for it.
     state.start_refresher();
@@ -156,6 +165,7 @@ pub(crate) async fn serve() -> anyhow::Result<()> {
             updates_task,
             config_task,
             self_task,
+            connectivity_task,
         ],
     );
     serve_until_stopped(

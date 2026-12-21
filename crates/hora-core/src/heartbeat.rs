@@ -1,6 +1,7 @@
 //! Heartbeat evaluation, shared by push monitors (the scheduler) and watched
 //! peers (the mesh): when a heartbeat is due, and what the stored ones say.
 
+use crate::connectivity::Connectivity;
 use crate::db::Store;
 use crate::status::CheckStatus;
 use tracing::error;
@@ -85,6 +86,17 @@ pub(crate) struct HeartbeatWatch {
     /// schedule's grace), at most [`GRACE_MAX_SECS`], from its start. `None`
     /// for a monitor already down: a restart must not make it look settled.
     pub(crate) grace_until: Option<i64>,
+    /// The same grace in seconds, given again after this host was offline.
+    pub(crate) grace_secs: i64,
+}
+
+/// What may keep a late heartbeat from counting as missed: this host was
+/// offline (see [`Connectivity::hold`]), for so many seconds of grace after.
+pub(crate) type Excuse<'a> = (&'a Connectivity, i64);
+
+/// The grace of a heartbeat tolerated `secs` late, in seconds.
+pub(crate) fn grace_secs(secs: u64) -> i64 {
+    i64::try_from(secs.min(GRACE_MAX_SECS)).unwrap_or(0)
 }
 
 impl HeartbeatWatch {
@@ -109,11 +121,12 @@ impl HeartbeatWatch {
             Cadence::Every(secs) => *secs,
             Cadence::Cron { grace_secs, .. } => *grace_secs,
         };
-        let grace = i64::try_from(tolerance.min(GRACE_MAX_SECS)).unwrap_or(0);
+        let grace = grace_secs(tolerance);
         Self {
             cadence,
             expected_since: heartbeat_expected_since(store, &monitor.id, now).await,
             grace_until: (!already_down).then(|| now.saturating_add(grace)),
+            grace_secs: grace,
         }
     }
 }
@@ -254,6 +267,7 @@ fn judge_heartbeat(
 /// misses recorded here carry a fresh timestamp, so measuring from them would
 /// reset the clock each tick and the monitor would flap instead of confirming
 /// down (see [`db::last_heartbeat`]).
+#[cfg(test)]
 pub(crate) async fn heartbeat_outcome_for(
     store: &Store,
     id: &str,
@@ -262,9 +276,18 @@ pub(crate) async fn heartbeat_outcome_for(
     record_every: i64,
     now: i64,
 ) -> Option<Outcome> {
-    heartbeat_evaluation_for(store, id, cadence, expected_since, None, record_every, now)
-        .await?
-        .outcome
+    heartbeat_evaluation_for(
+        store,
+        id,
+        cadence,
+        expected_since,
+        None,
+        None,
+        record_every,
+        now,
+    )
+    .await?
+    .outcome
 }
 
 /// What [`heartbeat_outcome_for`] found, and when its verdict changes next
@@ -280,13 +303,16 @@ pub(crate) struct HeartbeatEvaluation {
 /// [`heartbeat_outcome_for`], with the deadline it judged against: a push
 /// monitor's task sleeps until then instead of looking again and again. A
 /// heartbeat overdue before `grace_until` has no outcome yet (see
-/// [`HeartbeatWatch::grace_until`]). `None` on a read error (logged).
+/// [`HeartbeatWatch::grace_until`]), nor has one this host could not receive
+/// (`excuse`). `None` on a read error (logged).
+#[expect(clippy::too_many_arguments, reason = "all that a verdict depends on")]
 pub(crate) async fn heartbeat_evaluation_for(
     store: &Store,
     id: &str,
     cadence: &Cadence,
     expected_since: i64,
     grace_until: Option<i64>,
+    excuse: Option<Excuse<'_>>,
     record_every: i64,
     now: i64,
 ) -> Option<HeartbeatEvaluation> {
@@ -309,6 +335,14 @@ pub(crate) async fn heartbeat_evaluation_for(
         HeartbeatVerdict::Overdue(..) if grace_until.is_some_and(|until| now <= until) => None,
         HeartbeatVerdict::OnTime(outcome) => Some(outcome),
         HeartbeatVerdict::Overdue(kind, reason) => {
+            if let Some((connectivity, grace)) = excuse
+                && let Some(until) = connectivity.hold(late_at.unwrap_or(now), grace, now).await
+            {
+                return Some(HeartbeatEvaluation {
+                    outcome: None,
+                    late_at: Some(until.saturating_add(1)),
+                });
+            }
             // Recorded so the page and history show it; marked as a miss so it
             // never reads as a heartbeat (or as the job's own down). At most
             // one row per `record_every`: the monitor is looked at far more
@@ -698,6 +732,7 @@ mod tests {
                     &watch.cadence,
                     watch.expected_since,
                     watch.grace_until,
+                    None,
                     0,
                     now,
                 )

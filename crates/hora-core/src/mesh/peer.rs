@@ -25,8 +25,9 @@ use tracing::{error, info, warn};
 use super::wire::{HealthReport, HealthStatus, HeartbeatBody, PeerSeen, PeerState};
 use crate::alert_once;
 use crate::config::{Config, Health, Monitor, Peer};
+use crate::connectivity::Connectivity;
 use crate::db;
-use crate::heartbeat::{Cadence, heartbeat_expected_since, heartbeat_outcome_for};
+use crate::heartbeat::{Cadence, heartbeat_evaluation_for, heartbeat_expected_since};
 use crate::notifications::Notifiers;
 use crate::scheduler::{AlertCell, AlertLevel, AlertState, muted};
 
@@ -392,6 +393,10 @@ enum Verdict {
 /// effect without a restart (the captured `peer` is replaced by a fresh task,
 /// which picks up the previous one's alert state from `alert_state`).
 #[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what the supervisor shares with each watch"
+)]
 pub(crate) fn spawn_watch(
     peer: Peer,
     config: watch::Receiver<Arc<Config>>,
@@ -399,6 +404,7 @@ pub(crate) fn spawn_watch(
     client: Client,
     notifier: Notifiers,
     alert_state: AlertCell,
+    connectivity: Arc<Connectivity>,
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -429,6 +435,7 @@ pub(crate) fn spawn_watch(
             state,
             isolated_since: None,
             alert_state,
+            connectivity,
             saved,
         };
 
@@ -478,6 +485,7 @@ struct PeerWatch {
     /// partition already reported is neither reported again after it nor
     /// left without its recovery.
     isolated_since: Option<i64>,
+    connectivity: Arc<Connectivity>,
     /// Where `state` outlives this task.
     alert_state: AlertCell,
     /// The level the database holds, which outlives the process.
@@ -490,17 +498,23 @@ impl PeerWatch {
         let now = jiff::Timestamp::now().as_second();
         // `None` = never pinged and not yet late (or a read error): nothing
         // to react to.
-        let Some(outcome) = heartbeat_outcome_for(
+        let evaluation = heartbeat_evaluation_for(
             &self.store,
             self.peer.listen_id(),
             &self.cadence,
             self.expected_since,
+            None,
+            // Its heartbeats could not come in while this host was offline.
+            Some((
+                &self.connectivity,
+                crate::heartbeat::grace_secs(self.peer.expect_every_secs.unwrap_or(60)),
+            )),
             // A peer's watch ticks at its own heartbeat cadence already.
             0,
             now,
         )
-        .await
-        else {
+        .await;
+        let Some(outcome) = evaluation.and_then(|evaluation| evaluation.outcome) else {
             return;
         };
 
@@ -920,11 +934,12 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let task = spawn_watch(
             config.peers[0].clone(),
-            config_rx,
+            config_rx.clone(),
             store.clone(),
             client.clone(),
             crate::notifications::shared(config, &client),
             AlertCell::default(),
+            Connectivity::online(config_rx, store.clone()),
             shutdown_rx,
         );
         (task, shutdown_tx, now + secs)
@@ -1236,9 +1251,11 @@ mod tests {
         let saved = load_level(store, &peer).await;
         let mut state = AlertState::default();
         state.level = saved;
+        let config_rx = watch::channel(Arc::new(config.clone())).1;
         PeerWatch {
             peer,
-            config: watch::channel(Arc::new(config.clone())).1,
+            connectivity: Connectivity::online(config_rx.clone(), store.clone()),
+            config: config_rx,
             store: store.clone(),
             client: client.clone(),
             notifier: crate::notifications::shared(config, &client),

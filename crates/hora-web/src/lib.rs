@@ -114,6 +114,9 @@ pub struct AppState {
     /// A newer Hora than this build, written by the daemon's update task and
     /// shown on the operator's status page. Empty when there is none.
     updates: hora_core::updates::UpdateSlot,
+    /// Whether this host is the one that is offline: a peer asking for a check
+    /// then gets no verdict. `None` without the daemon.
+    connectivity: Option<Arc<hora_core::connectivity::Connectivity>>,
 }
 
 impl AppState {
@@ -139,6 +142,7 @@ impl AppState {
             flood: Arc::new(flood::Flood::default()),
             vantage: hora_core::mesh::vantage::new_map(),
             updates: hora_core::updates::new_slot(),
+            connectivity: None,
         }
     }
 
@@ -147,6 +151,16 @@ impl AppState {
     #[must_use]
     pub fn with_vantage(mut self, vantage: hora_core::mesh::vantage::VantageMap) -> Self {
         self.vantage = vantage;
+        self
+    }
+
+    /// Attach the daemon's view of this host's network.
+    #[must_use]
+    pub fn with_connectivity(
+        mut self,
+        connectivity: Arc<hora_core::connectivity::Connectivity>,
+    ) -> Self {
+        self.connectivity = Some(connectivity);
         self
     }
 

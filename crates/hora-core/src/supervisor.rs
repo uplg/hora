@@ -45,6 +45,7 @@ use tracing::{error, info, warn};
 use crate::coalesce::{self, AlertMsg};
 use crate::config::{self, Config, Monitor, Peer};
 use crate::config_watch;
+use crate::connectivity::Connectivity;
 use crate::mesh::peer::spawn_watch;
 use crate::notifications::{self, Notifiers};
 use crate::scheduler::{self, AlertCell};
@@ -168,6 +169,8 @@ struct Deps {
     /// gets a clone.
     alerts: mpsc::UnboundedSender<AlertMsg>,
     last_tick: Arc<AtomicU64>,
+    /// Whether this host is the one that is offline.
+    connectivity: Arc<Connectivity>,
     /// Reaped tasks and a dead coalescer, for the self-check and the heartbeat.
     self_health: Arc<SelfHealth>,
 }
@@ -177,6 +180,8 @@ struct Deps {
 pub struct Handle {
     pub config: watch::Receiver<Arc<Config>>,
     pub notifier: Notifiers,
+    /// This host's view of its own network.
+    pub connectivity: Arc<Connectivity>,
     /// Reaped tasks and a dead coalescer, for the self-check and the heartbeat.
     pub self_health: Arc<SelfHealth>,
     /// The supervise task; await it on shutdown to drain the monitor tasks.
@@ -214,6 +219,7 @@ pub fn start(
         shutdown.clone(),
     );
     let (mqtt, mqtt_task) = crate::mqtt::spawn(rx.clone(), shutdown.clone());
+    let connectivity = Connectivity::new(rx.clone(), store.clone());
     let deps = Deps {
         store,
         mqtt,
@@ -223,6 +229,7 @@ pub fn start(
         notifier: Arc::clone(&notifier),
         alerts: alerts_tx,
         last_tick,
+        connectivity: Arc::clone(&connectivity),
         self_health: Arc::default(),
     };
     let self_health = Arc::clone(&deps.self_health);
@@ -236,6 +243,7 @@ pub fn start(
     Handle {
         config: rx,
         notifier,
+        connectivity,
         self_health,
         task,
     }
@@ -421,6 +429,7 @@ async fn reconcile(
                     client,
                     confirm_client: deps.client.clone(),
                     alerts: deps.alerts.clone(),
+                    connectivity: Arc::clone(&deps.connectivity),
                     last_tick: Arc::clone(&deps.last_tick),
                     alert_state: fleet.alert_state(&monitor.id),
                     reannounce_secs: scheduler::REANNOUNCE_SECS,
@@ -513,6 +522,7 @@ async fn reconcile_peers(
                 deps.client.clone(),
                 Arc::clone(&deps.notifier),
                 fleet.alert_state(&peer.id),
+                Arc::clone(&deps.connectivity),
                 shutdown.clone(),
             );
             fleet.running.insert(

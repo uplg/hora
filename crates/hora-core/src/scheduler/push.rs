@@ -22,6 +22,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use crate::config::{Monitor, PushSpec};
+use crate::connectivity::Connectivity;
 use crate::db::{PushSubscription, Store};
 use crate::heartbeat::{HeartbeatWatch, heartbeat_evaluation_for};
 use crate::probe::Outcome;
@@ -121,7 +122,12 @@ impl PushDriver {
     /// Read the latest heartbeat and judge it, as polling did. Until
     /// [`PushDriver::plan`] says otherwise, the next look is at the deadline
     /// (or, after a read error, one polling period on).
-    pub(super) async fn evaluate(&mut self, store: &Store, monitor: &Monitor) -> Option<Outcome> {
+    pub(super) async fn evaluate(
+        &mut self,
+        store: &Store,
+        monitor: &Monitor,
+        connectivity: &Connectivity,
+    ) -> Option<Outcome> {
         // Before the read, never after: a heartbeat stored while it runs
         // must still wake the next wait.
         self.changes.mark_seen();
@@ -133,6 +139,7 @@ impl PushDriver {
             &self.watch.cadence,
             self.watch.expected_since,
             self.watch.grace_until,
+            Some((connectivity, self.watch.grace_secs)),
             i64::try_from(monitor.interval_secs).unwrap_or(i64::MAX),
             jiff::Timestamp::now().as_second(),
         )

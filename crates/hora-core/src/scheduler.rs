@@ -14,6 +14,7 @@ use tracing::{error, info, warn};
 use crate::alert_once::{self, Watch};
 use crate::coalesce::{AlertMsg, BurnAlert, DegradedAlert, DownAlert, RecoveredAlert, ResumedDown};
 use crate::config::{Config, Monitor, MonitorKind, NetworkProbe};
+use crate::connectivity::Connectivity;
 use crate::probe::Outcome;
 use crate::status::MonitorState;
 use crate::topology;
@@ -280,6 +281,8 @@ pub struct MonitorDeps {
     pub confirm_client: Client,
     pub alerts: mpsc::UnboundedSender<AlertMsg>,
     pub last_tick: Arc<AtomicU64>,
+    /// Whether this host is the one that is offline.
+    pub connectivity: Arc<Connectivity>,
     /// Survives this task: see [`AlertCell`].
     pub alert_state: AlertCell,
     /// How long a confirmed down may stay unannounced before it is sent
@@ -417,6 +420,7 @@ async fn run(
         confirm_client,
         alerts,
         last_tick,
+        connectivity,
         alert_state,
         reannounce_secs,
     } = deps;
@@ -503,6 +507,7 @@ async fn run(
             exec_dir.as_deref(),
             heartbeat.as_mut(),
             mqtt_check.as_mut(),
+            &connectivity,
         )
         .await
         else {
@@ -1269,10 +1274,12 @@ async fn tick_outcome(
     exec_dir: Option<&std::path::Path>,
     heartbeat: Option<&mut push::PushDriver>,
     mqtt: Option<&mut crate::mqtt::Check<'_>>,
+    connectivity: &Arc<Connectivity>,
 ) -> Option<Outcome> {
+    let began = tokio::time::Instant::now();
     let outcome = match &monitor.spec {
         // Built with the task for every push monitor.
-        MonitorKind::Push(_) => return heartbeat?.evaluate(store, monitor).await,
+        MonitorKind::Push(_) => return heartbeat?.evaluate(store, monitor, connectivity).await,
         MonitorKind::Exec(spec) => match exec_dir {
             Some(dir) => crate::exec::run(dir, monitor, spec)
                 .await
@@ -1299,6 +1306,13 @@ async fn tick_outcome(
             outcome.error.as_deref().unwrap_or("out of resources"),
             jiff::Timestamp::now().as_second(),
         );
+        return None;
+    }
+    if outcome.is_up() {
+        connectivity.reached(monitor, began).await;
+    } else if connectivity.excuses(monitor, outcome.reason, began).await {
+        // Same for one that found no network (see `connectivity`).
+        info!(monitor = %monitor.id, "check skipped: this host is offline");
         return None;
     }
     if let Err(err) = db::insert_check(store, &monitor.id, &outcome).await {
@@ -2106,6 +2120,7 @@ mod tests {
                 confirm_client: client.clone(),
                 alerts: alerts.clone(),
                 last_tick: Arc::new(AtomicU64::new(0)),
+                connectivity: Connectivity::online(config.clone(), store.clone()),
                 alert_state: cell.clone(),
                 reannounce_secs,
             },
@@ -2861,11 +2876,13 @@ mod tests {
         let mut driver =
             push::PushDriver::new(&store, &monitor, spec, every, Duration::ZERO, false).await;
         let last_tick = AtomicU64::new(0);
+        let (_tx, rx) = watch::channel(Arc::new(config.clone()));
+        let connectivity = Connectivity::online(rx, store.clone());
         let looks = async {
             loop {
                 driver.wait(&last_tick).await;
                 let outcome = driver
-                    .evaluate(&store, &monitor)
+                    .evaluate(&store, &monitor, &connectivity)
                     .await
                     .expect("a heartbeat");
                 driver.plan(&outcome, true);

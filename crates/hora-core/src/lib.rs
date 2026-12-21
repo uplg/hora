@@ -9,6 +9,7 @@ pub mod config;
 pub mod config_status;
 pub mod config_watch;
 mod connect;
+pub mod connectivity;
 pub mod db;
 pub mod digest;
 pub mod display;

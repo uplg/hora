@@ -121,6 +121,30 @@ pub(super) fn is_url_safe_id(id: &str) -> bool {
 /// [`Channel::disabled_reason`]).
 type Channels<'a> = HashMap<&'a str, bool>;
 
+/// The most addresses `[connectivity] targets` holds: all are asked at once.
+const MAX_REFERENCES: usize = 16;
+
+fn validate_connectivity(connectivity: &super::Connectivity) -> anyhow::Result<()> {
+    let targets = &connectivity.targets;
+    anyhow::ensure!(
+        !connectivity.check || !targets.is_empty(),
+        "connectivity.targets is empty: list at least one host:port, or set check = false"
+    );
+    anyhow::ensure!(
+        targets.len() <= MAX_REFERENCES,
+        "connectivity.targets holds {} addresses, at most {MAX_REFERENCES} are allowed",
+        targets.len()
+    );
+    for target in targets {
+        anyhow::ensure!(
+            !target.contains(char::is_whitespace)
+                && super::split_host_port(target).is_some_and(|(_, port)| port != 0),
+            "connectivity.targets: {target:?} must be host:port (IPv6 as [::1]:443)"
+        );
+    }
+    Ok(())
+}
+
 /// Every `notify` route must name a configured channel. One that leads to
 /// disabled channels only is a warning: it alerts nobody.
 fn validate_routes(
@@ -329,6 +353,7 @@ pub(super) fn validate(config: &Config) -> anyhow::Result<()> {
     validate_confirm(config)?;
     validate_exec(config)?;
     validate_digest(config, &channel_names)?;
+    validate_connectivity(&config.connectivity)?;
     validate_routes("updates", config.updates.notify.as_deref(), &channel_names)?;
     validate_routes(
         "alerts.notify_unconfirmed",

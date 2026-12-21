@@ -82,6 +82,10 @@ pub struct Config {
     /// one message per release). On by default.
     #[serde(default)]
     pub updates: Updates,
+    /// Telling this host being offline from every target being down (see
+    /// [`crate::connectivity`]). On by default.
+    #[serde(default)]
+    pub connectivity: Connectivity,
     /// How the built-in configuration monitor ([`CONFIG_MONITOR_ID`]) shows
     /// and alerts. It exists whether or not the section does (after a
     /// lenient load; a strict one adds no built-in monitor).
@@ -215,6 +219,44 @@ impl Default for Updates {
             notify: None,
         }
     }
+}
+
+/// `[connectivity]`: whether, and how, Hora finds out that its own host is
+/// offline.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Connectivity {
+    /// `false` contacts nothing: every failed check counts as its target's.
+    #[serde(default = "default_true")]
+    pub check: bool,
+    /// What is connected to (`host:port`, closed at once, nothing sent) when a
+    /// check fails for lack of an answer. The host is offline when none
+    /// answers.
+    #[serde(default = "default_references")]
+    pub targets: Vec<String>,
+}
+
+impl Default for Connectivity {
+    fn default() -> Self {
+        Self {
+            check: true,
+            targets: default_references(),
+        }
+    }
+}
+
+/// Public resolvers of three unrelated operators, by address (a name would
+/// need the network to resolve), and one of them over IPv6 for a host that
+/// has nothing else.
+fn default_references() -> Vec<String> {
+    [
+        "1.1.1.1:443",
+        "8.8.8.8:443",
+        "86.54.11.100:443",
+        "[2606:4700:4700::1111]:443",
+    ]
+    .map(str::to_owned)
+    .to_vec()
 }
 
 pub(super) fn default_true() -> bool {

@@ -96,6 +96,12 @@ pub(crate) async fn peer_probe(
             "exec, push and mqtt monitors are not network probes",
         ));
     };
+    let began = tokio::time::Instant::now();
+    let offline = async |reason| match &state.connectivity {
+        Some(connectivity) => connectivity.excuses(&probe_monitor, reason, began).await,
+        None => false,
+    };
+    let unavailable = || AppError::Unavailable("this node cannot run checks right now");
     let outcome = match tokio::time::timeout(
         hora_core::mesh::confirm::ANSWER_DEADLINE,
         hora_core::probe::run(&client, &probe_monitor, probe),
@@ -104,19 +110,23 @@ pub(crate) async fn peer_probe(
     {
         Ok(outcome) => outcome,
         Err(_elapsed) => {
+            if offline(Some(hora_core::probe::FailureKind::Timeout)).await {
+                return Err(unavailable());
+            }
             return Ok(Json(hora_core::mesh::wire::ProbeResponse {
                 up: false,
                 error: Some("probe timed out at this vantage".to_owned()),
             }));
         }
     };
-    // Out of descriptors or memory here, or not allowed to ping: this vantage
+    // Out of descriptors or memory here, not allowed to ping, or offline: this vantage
     // has no verdict, and "down" would be a false one. No answer is what the requester expects
     // of a vantage that cannot see.
-    if outcome.is_local_fault() || (request.kind == Kind::Icmp && outcome.could_not_ping()) {
-        return Err(AppError::Unavailable(
-            "this node cannot run checks right now",
-        ));
+    if outcome.is_local_fault()
+        || (request.kind == Kind::Icmp && outcome.could_not_ping())
+        || (!outcome.is_up() && offline(outcome.reason).await)
+    {
+        return Err(unavailable());
     }
     Ok(Json(hora_core::mesh::wire::ProbeResponse {
         up: outcome.is_up(),

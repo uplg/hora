@@ -32,6 +32,7 @@ use tokio::task::JoinHandle;
 use tracing::warn;
 
 use crate::config::{Config, Monitor, MonitorKind, SELF_MONITOR_ID};
+use crate::connectivity::Connectivity;
 use crate::db::{self, Store};
 use crate::status::CheckStatus;
 
@@ -121,6 +122,8 @@ pub(crate) struct Observed {
     pub(crate) coalescer_dead: bool,
     /// Checks were skipped lately for lack of descriptors or memory.
     pub(crate) probes_starved: bool,
+    /// Since when this host has been offline.
+    pub(crate) offline_since: Option<i64>,
 }
 
 /// Whether the self-check watches `monitor`'s checks: push monitors (the
@@ -158,6 +161,12 @@ pub(crate) fn findings(config: &Config, seen: &Observed, now: i64) -> Vec<String
         found.push(
             "checks are being skipped: this host is out of file descriptors or memory".to_owned(),
         );
+    }
+    if let Some(since) = seen.offline_since {
+        found.push(format!(
+            "this host has been offline since {}: checks of what is on the internet are skipped",
+            crate::fmt::utc(since)
+        ));
     }
     for task in &seen.deaths {
         found.push(format!(
@@ -213,6 +222,7 @@ pub fn spawn(
     store: Store,
     config: watch::Receiver<Arc<Config>>,
     health: Arc<SelfHealth>,
+    connectivity: Arc<Connectivity>,
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -222,14 +232,17 @@ pub fn spawn(
         loop {
             let snapshot = config.borrow().clone();
             let now = jiff::Timestamp::now().as_second();
-            // Late itself: every monitor gets the grace of a new one again,
-            // instead of an alert for each on waking up.
-            if slept(looked.replace(now), now) {
+            // Late itself, or offline since the last look (checks are skipped
+            // then): every monitor gets the grace of a new one again, instead
+            // of an alert for each on waking up.
+            let previous = looked.replace(now);
+            if slept(previous, now) || connectivity.offline_after(previous.unwrap_or(now)) {
                 for seen in first_seen.values_mut() {
                     *seen = now;
                 }
             }
-            let seen = observe(&store, &snapshot, &health, &mut first_seen, now).await;
+            let mut seen = observe(&store, &snapshot, &health, &mut first_seen, now).await;
+            seen.offline_since = connectivity.offline_since();
             let (status, message) = state(&findings(&snapshot, &seen, now));
             let due = recorded.as_ref().is_none_or(|(was, said, at)| {
                 *was != status || *said != message || now - at >= REFRESH_SECS
@@ -282,6 +295,7 @@ async fn observe(
         deaths: health.recent_deaths(now),
         coalescer_dead: health.cannot_deliver(),
         probes_starved: crate::probe::local::recent(now),
+        offline_since: None,
     }
 }
 
@@ -324,6 +338,15 @@ mod tests {
                 .collect(),
             ..Observed::default()
         }
+    }
+
+    #[test]
+    fn an_offline_host_is_a_finding() {
+        let mut seen = seen(&[("web", NOW)], NOW);
+        seen.offline_since = Some(NOW - 600);
+        let found = findings(&config(), &seen, NOW);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].starts_with("this host has been offline since"));
     }
 
     #[test]
@@ -468,7 +491,13 @@ mod spawn_tests {
         health.coalescer_died();
         let (_tx, rx) = watch::channel(config);
         let (stop, stopped) = watch::channel(false);
-        let task = spawn(store.clone(), rx, health, stopped);
+        let task = spawn(
+            store.clone(),
+            rx.clone(),
+            health,
+            Connectivity::online(rx, store.clone()),
+            stopped,
+        );
         let beat = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let Some(beat) = db::last_heartbeat(&store, SELF_MONITOR_ID).await.unwrap() {
