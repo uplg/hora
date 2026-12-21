@@ -371,6 +371,28 @@ pub fn derive_status(recent: &[Latest], threshold: i64) -> MonitorState {
     }
 }
 
+/// [`derive_status`] for a monitor whose open incident is known: an incident
+/// is opened when the outage is confirmed and closed by the first check that
+/// passes, so with one open a failing monitor is down however few failures
+/// are stored. The scheduler counts looks, the history counts rows, and a
+/// job that pushed `status=down` once is looked at several times: it alerted
+/// while the page still said "degraded".
+#[must_use]
+pub fn derive_confirmed_status(
+    recent: &[Latest],
+    threshold: i64,
+    incident_open: bool,
+) -> MonitorState {
+    let failing = recent
+        .first()
+        .is_some_and(|latest| latest.status == CheckStatus::Down);
+    if incident_open && failing {
+        MonitorState::Down
+    } else {
+        derive_status(recent, threshold)
+    }
+}
+
 /// [`derive_status`] without the missed-heartbeat rule: every failure, a
 /// miss included, needs `threshold` in a row. A watched peer's status: its
 /// alert keeps the threshold (a peer's silence is weighed with the mesh).

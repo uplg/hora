@@ -68,18 +68,35 @@ impl Cadence {
     }
 }
 
+/// The longest a start of Hora, or the return of a cause, holds back the
+/// verdict on a late heartbeat. An hour lets every frequent job report again;
+/// a nightly one missed is not left unsaid until the next night, and a daemon
+/// restarted every day still notices a job that stopped.
+pub(crate) const GRACE_MAX_SECS: u64 = 3600;
+
 /// A push monitor's heartbeat expectations, resolved once per task.
 pub(crate) struct HeartbeatWatch {
     pub(crate) cadence: Cadence,
     /// When a heartbeat was first expected (persisted, see
     /// [`heartbeat_expected_since`]).
     pub(crate) expected_since: i64,
+    /// No heartbeat is called late before this second: the jobs could not
+    /// reach Hora while it was stopped, and get one more interval (or a
+    /// schedule's grace), at most [`GRACE_MAX_SECS`], from its start. `None`
+    /// for a monitor already down: a restart must not make it look settled.
+    pub(crate) grace_until: Option<i64>,
 }
 
 impl HeartbeatWatch {
     /// The watch for a push monitor: every `interval_secs`, or per cron run
-    /// when it has a schedule (parsed at config load).
-    pub(crate) async fn for_monitor(store: &Store, monitor: &Monitor, push: &PushSpec) -> Self {
+    /// when it has a schedule (parsed at config load). `already_down`: its
+    /// outage is confirmed, no grace.
+    pub(crate) async fn for_monitor(
+        store: &Store,
+        monitor: &Monitor,
+        push: &PushSpec,
+        already_down: bool,
+    ) -> Self {
         let cadence = match &push.schedule {
             None => Cadence::Every(monitor.interval_secs),
             Some(schedule) => Cadence::Cron {
@@ -88,9 +105,15 @@ impl HeartbeatWatch {
             },
         };
         let now = jiff::Timestamp::now().as_second();
+        let tolerance = match &cadence {
+            Cadence::Every(secs) => *secs,
+            Cadence::Cron { grace_secs, .. } => *grace_secs,
+        };
+        let grace = i64::try_from(tolerance.min(GRACE_MAX_SECS)).unwrap_or(0);
         Self {
             cadence,
             expected_since: heartbeat_expected_since(store, &monitor.id, now).await,
+            grace_until: (!already_down).then(|| now.saturating_add(grace)),
         }
     }
 }
@@ -239,7 +262,7 @@ pub(crate) async fn heartbeat_outcome_for(
     record_every: i64,
     now: i64,
 ) -> Option<Outcome> {
-    heartbeat_evaluation_for(store, id, cadence, expected_since, record_every, now)
+    heartbeat_evaluation_for(store, id, cadence, expected_since, None, record_every, now)
         .await?
         .outcome
 }
@@ -255,13 +278,15 @@ pub(crate) struct HeartbeatEvaluation {
 }
 
 /// [`heartbeat_outcome_for`], with the deadline it judged against: a push
-/// monitor's task sleeps until then instead of looking again and again.
-/// `None` on a read error (logged).
+/// monitor's task sleeps until then instead of looking again and again. A
+/// heartbeat overdue before `grace_until` has no outcome yet (see
+/// [`HeartbeatWatch::grace_until`]). `None` on a read error (logged).
 pub(crate) async fn heartbeat_evaluation_for(
     store: &Store,
     id: &str,
     cadence: &Cadence,
     expected_since: i64,
+    grace_until: Option<i64>,
     record_every: i64,
     now: i64,
 ) -> Option<HeartbeatEvaluation> {
@@ -272,12 +297,16 @@ pub(crate) async fn heartbeat_evaluation_for(
             return None;
         }
     };
-    let late_at = cadence.late_at(
-        last.as_ref().map_or(expected_since, |beat| beat.time),
-        last.is_some(),
-    );
+    // Late is strictly after the deadline, the grace's as the cadence's.
+    let late_at = cadence
+        .late_at(
+            last.as_ref().map_or(expected_since, |beat| beat.time),
+            last.is_some(),
+        )
+        .map(|at| grace_until.map_or(at, |until| at.max(until.saturating_add(1))));
     let outcome = match judge_heartbeat(cadence, last.as_ref(), expected_since, now) {
         HeartbeatVerdict::Unknown => None,
+        HeartbeatVerdict::Overdue(..) if grace_until.is_some_and(|until| now <= until) => None,
         HeartbeatVerdict::OnTime(outcome) => Some(outcome),
         HeartbeatVerdict::Overdue(kind, reason) => {
             // Recorded so the page and history show it; marked as a miss so it
@@ -619,5 +648,70 @@ mod tests {
             .unwrap();
         heartbeat_outcome_for(&store, "nightly", &cadence, now - 2 * day, 0, now).await;
         assert_eq!(rows().await, 3);
+    }
+
+    /// Hora was stopped while the jobs reported: at its start a heartbeat
+    /// that looks late gets one more interval, an hour at most. A monitor
+    /// already down gets none.
+    #[tokio::test]
+    async fn a_start_gives_late_heartbeats_a_grace() {
+        let config = crate::config::parse(
+            r#"
+            [page]
+            [server]
+            [[monitors]]
+            id = "often"
+            name = "Often"
+            kind = "push"
+            allow_unauthenticated = true
+            interval_secs = 300
+            [[monitors]]
+            id = "nightly"
+            name = "Nightly"
+            kind = "push"
+            allow_unauthenticated = true
+            interval_secs = 90000
+            "#,
+        )
+        .expect("config");
+        let store = Store::in_memory().await;
+        let start = jiff::Timestamp::now().as_second();
+        for (index, grace) in [(0, 300), (1, 3600)] {
+            let monitor = &config.monitors[index];
+            let crate::config::MonitorKind::Push(push) = &monitor.spec else {
+                unreachable!("a push monitor")
+            };
+            let late = start - 2 * 90_000;
+            sqlx::query(
+                "INSERT INTO checks (time, monitor_id, status, source) VALUES (?, ?, 1, 'push')",
+            )
+            .bind(late)
+            .bind(&monitor.id)
+            .execute(store.sqlx())
+            .await
+            .unwrap();
+            let look = async |already_down: bool, now: i64| {
+                let watch = HeartbeatWatch::for_monitor(&store, monitor, push, already_down).await;
+                heartbeat_evaluation_for(
+                    &store,
+                    &monitor.id,
+                    &watch.cadence,
+                    watch.expected_since,
+                    watch.grace_until,
+                    0,
+                    now,
+                )
+                .await
+                .expect("readable")
+            };
+            let waiting = look(false, start + grace - 1).await;
+            assert!(waiting.outcome.is_none(), "{} is not late yet", monitor.id);
+            let late_at = waiting.late_at.expect("a deadline");
+            assert!((start + grace + 1..=start + grace + 5).contains(&late_at));
+            let late = look(false, start + grace + 5).await.outcome.expect("late");
+            assert!(!late.is_up());
+            let down = look(true, start).await.outcome.expect("still down");
+            assert!(!down.is_up());
+        }
     }
 }

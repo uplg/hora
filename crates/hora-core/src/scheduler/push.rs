@@ -46,19 +46,21 @@ pub(super) struct PushDriver {
 
 impl PushDriver {
     /// The driver of a push monitor's task, first look `offset` from now (the
-    /// task's phase, see `stagger_offset`).
+    /// task's phase, see `stagger_offset`). `already_down`: see
+    /// [`HeartbeatWatch::for_monitor`].
     pub(super) async fn new(
         store: &Store,
         monitor: &Monitor,
         push: &PushSpec,
         every: Duration,
         offset: Duration,
+        already_down: bool,
     ) -> Self {
         // Subscribed before the first read: a heartbeat stored meanwhile
         // still wakes the task.
         let changes = store.subscribe_push(&monitor.id);
         Self {
-            watch: HeartbeatWatch::for_monitor(store, monitor, push).await,
+            watch: HeartbeatWatch::for_monitor(store, monitor, push, already_down).await,
             changes,
             every,
             poll_at: Some(Instant::now() + offset),
@@ -130,6 +132,7 @@ impl PushDriver {
             &monitor.id,
             &self.watch.cadence,
             self.watch.expected_since,
+            self.watch.grace_until,
             i64::try_from(monitor.interval_secs).unwrap_or(i64::MAX),
             jiff::Timestamp::now().as_second(),
         )

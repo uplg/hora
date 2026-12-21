@@ -71,16 +71,27 @@ impl<T> Default for Fleet<T> {
 
 impl<T: PartialEq> Fleet<T> {
     /// Stop the tasks whose id left `desired` or whose spec changed, and drop
-    /// the alert state of the ids that left.
-    fn retire(&mut self, desired: &HashMap<&str, &T>) {
-        self.running
-            .retain(|id, run| match desired.get(id.as_str()) {
-                Some(spec) if **spec == run.spec => true,
-                _ => {
-                    run.task.abort();
-                    false
-                }
-            });
+    /// the alert state of the ids that left. Waits for them to be gone: an
+    /// abort takes effect at the task's next `.await`, and one confirming a
+    /// down meanwhile would alert beside the task that replaces it.
+    async fn retire(&mut self, desired: &HashMap<&str, &T>) {
+        let retired: Vec<JoinHandle<()>> = self
+            .running
+            .extract_if(|id, run| {
+                desired
+                    .get(id.as_str())
+                    .is_none_or(|spec| **spec != run.spec)
+            })
+            .map(|(_, run)| run.task)
+            .collect();
+        for task in &retired {
+            task.abort();
+        }
+        // Bounded: a task busy without an `.await` must not hold the reload.
+        let gone = futures_util::future::join_all(retired);
+        if tokio::time::timeout(RETIRE_WAIT, gone).await.is_err() {
+            warn!("some replaced tasks are still finishing their last step");
+        }
         self.alert_states
             .retain(|id, _| desired.contains_key(id.as_str()));
     }
@@ -126,6 +137,9 @@ impl<T: PartialEq> Fleet<T> {
         }
     }
 }
+
+/// How long a reload waits for the tasks it replaces to be gone.
+const RETIRE_WAIT: Duration = Duration::from_secs(5);
 
 /// How often the supervisor checks for tasks that stopped on their own, which
 /// nothing else would notice: a monitor would silently stop being checked.
@@ -220,8 +234,8 @@ async fn supervise(
 ) {
     let mut monitors: Fleet<Monitor> = Fleet::default();
     let mut peers: Fleet<Peer> = Fleet::default();
-    reconcile(&mut monitors, &rx, &deps, &shutdown);
-    reconcile_peers(&mut peers, &rx, &deps, &shutdown);
+    reconcile(&mut monitors, &rx, &deps, &shutdown).await;
+    reconcile_peers(&mut peers, &rx, &deps, &shutdown).await;
 
     // Everything that can ask for a reload, debounced and reduced to "the file
     // now holds a text that was not seen before"; dropped (and so stopped) when
@@ -239,10 +253,10 @@ async fn supervise(
                     break;
                 }
                 if monitors.reap_dead("monitor", &deps.self_health).await {
-                    reconcile(&mut monitors, &rx, &deps, &shutdown);
+                    reconcile(&mut monitors, &rx, &deps, &shutdown).await;
                 }
                 if peers.reap_dead("peer watch", &deps.self_health).await {
-                    reconcile_peers(&mut peers, &rx, &deps, &shutdown);
+                    reconcile_peers(&mut peers, &rx, &deps, &shutdown).await;
                 }
                 if coalescer.is_finished() && !coalescer_dead_logged {
                     coalescer_dead_logged = true;
@@ -262,8 +276,8 @@ async fn supervise(
             continue;
         };
         log_issues(&config);
-        reconcile(&mut monitors, &rx, &deps, &shutdown);
-        reconcile_peers(&mut peers, &rx, &deps, &shutdown);
+        reconcile(&mut monitors, &rx, &deps, &shutdown).await;
+        reconcile_peers(&mut peers, &rx, &deps, &shutdown).await;
         info!(
             "configuration reloaded ({} monitors, {} peers, {} channels)",
             config.monitors.len(),
@@ -354,7 +368,7 @@ pub fn log_issues(config: &Config) {
 /// Diff running tasks against the latest config: stop removed or changed
 /// monitors, start new or changed ones, leave unchanged ones untouched. A
 /// restarted monitor resumes its alert state (see [`AlertCell`]).
-fn reconcile(
+async fn reconcile(
     fleet: &mut Fleet<Monitor>,
     rx: &watch::Receiver<Arc<Config>>,
     deps: &Deps,
@@ -364,7 +378,7 @@ fn reconcile(
 
     let desired: HashMap<&str, &Monitor> =
         config.monitors.iter().map(|m| (m.id.as_str(), m)).collect();
-    fleet.retire(&desired);
+    fleet.retire(&desired).await;
 
     let mut probe_clients = deps
         .probe_clients
@@ -389,7 +403,6 @@ fn reconcile(
                     mqtt: Arc::clone(&deps.mqtt),
                     client,
                     confirm_client: deps.client.clone(),
-                    notifier: Arc::clone(&deps.notifier),
                     alerts: deps.alerts.clone(),
                     last_tick: Arc::clone(&deps.last_tick),
                     alert_state: fleet.alert_state(&monitor.id),
@@ -450,7 +463,7 @@ impl ProbeClients {
 /// Diff running peer-watch tasks against the latest config: stop removed or
 /// changed peers, start new or changed ones, leave unchanged ones running. Only
 /// watched peers (those with `expect_every_secs`) get a task.
-fn reconcile_peers(
+async fn reconcile_peers(
     fleet: &mut Fleet<Peer>,
     rx: &watch::Receiver<Arc<Config>>,
     deps: &Deps,
@@ -464,7 +477,7 @@ fn reconcile_peers(
         .filter(|peer| peer.is_watched())
         .map(|peer| (peer.id.as_str(), peer))
         .collect();
-    fleet.retire(&desired);
+    fleet.retire(&desired).await;
 
     for peer in config.peers.iter().filter(|peer| peer.is_watched()) {
         if !fleet.running.contains_key(&peer.id) {
@@ -508,6 +521,33 @@ mod tests {
         assert!(fleet.running.is_empty());
         assert!(!fleet.reap_dead("monitor", &health).await);
         assert!(!health.cannot_deliver(), "a task is not the coalescer");
+    }
+
+    /// A replaced task is gone before the one that replaces it starts.
+    #[tokio::test]
+    async fn a_retired_task_is_gone_when_its_replacement_starts() {
+        struct Gone(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut fleet: Fleet<u8> = Fleet::default();
+        for (id, flag) in [("api", Some(Gone(Arc::clone(&gone)))), ("web", None)] {
+            let task = tokio::spawn(async move {
+                let _held = flag;
+                std::future::pending::<()>().await;
+            });
+            fleet
+                .running
+                .insert(id.to_owned(), Running { spec: 1, task });
+        }
+        fleet
+            .retire(&HashMap::from([("api", &2), ("web", &1)]))
+            .await;
+        assert!(gone.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(fleet.running.keys().collect::<Vec<_>>(), ["web"]);
     }
 
     /// The docs of this module, of `AlertCell` and of the status refresher say

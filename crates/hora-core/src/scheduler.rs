@@ -6,19 +6,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::db::Store;
-use hora_notify::Event;
 use reqwest::Client;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
-use crate::coalesce::{AlertMsg, DownAlert};
+use crate::alert_once::{self, Watch};
+use crate::coalesce::{AlertMsg, BurnAlert, DegradedAlert, DownAlert, RecoveredAlert, ResumedDown};
 use crate::config::{Config, Monitor, MonitorKind, NetworkProbe};
-use crate::notifications::Notifiers;
 use crate::probe::Outcome;
 use crate::status::MonitorState;
 use crate::topology;
-use crate::{db, probe, slo};
+use crate::{db, heartbeat, probe, self_check, slo};
 
 /// The level a monitor (or watched peer) was most recently alerted at, so we
 /// never re-alert the same state and can detect transitions (escalation,
@@ -44,6 +43,9 @@ pub(crate) enum AlertLevel {
 struct BurnAlerts {
     fast: bool,
     slow: bool,
+    /// When the last one was sent, or last looked up as delivered (unix
+    /// seconds): one no channel took is sent again (see [`REANNOUNCE_SECS`]).
+    checked: Option<i64>,
 }
 
 impl BurnAlerts {
@@ -73,16 +75,40 @@ pub(crate) struct AlertState {
     /// new outage and is announced, instead of passing for the old one.
     rearmed: bool,
     /// The current down was handed to the channels at this time (unix
-    /// seconds) and has not been seen delivered since: its incident is
-    /// looked at again every [`REANNOUNCE_SECS`], and the down sent again
-    /// while no channel has taken it.
+    /// seconds), or its incident last looked at: that is done again every
+    /// [`REANNOUNCE_SECS`] while the outage lasts, and the down sent again if
+    /// no channel has taken it. Never given up: a down folded into its cause
+    /// is announced later, and a database that could not be read once may be
+    /// the next time.
     announce_checked: Option<i64>,
     /// The current down was last sent - confirmed, sent again, or reminded
     /// of - at this time (unix seconds): the clock of the reminders
     /// (`repeat_alert_secs`). Kept in the database too, so a restart
     /// neither repeats a reminder nor forgets one is due.
     reminded: Option<i64>,
+    /// The announced outage that ended without its recovery being sent yet
+    /// (muted, or degraded since): its incident, which knows who is owed it.
+    ended: Option<i64>,
+    /// The last recovery sent, until every channel owed it has taken it.
+    recovery: Option<OwedRecovery>,
+    /// A degraded alert was sent since the monitor was last healthy: its
+    /// recovery is due whatever became of a down in between.
+    degraded_said: bool,
+    /// Like [`Self::announce_checked`], for the degraded alert.
+    degraded_checked: Option<i64>,
 }
+
+/// A recovery some channel may still not have taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OwedRecovery {
+    incident: i64,
+    /// When it was first sent, and last looked at (unix seconds).
+    since: i64,
+    checked: i64,
+}
+
+/// How long a recovery is sent again to the channels that refused it.
+const RECOVERY_RETRY_SECS: i64 = crate::SECONDS_PER_DAY;
 
 /// How often the peers are asked again about a local-only down.
 const LOCAL_ONLY_REASK_SECS: i64 = 300;
@@ -114,6 +140,9 @@ impl AlertState {
             self.consecutive_down >= threshold && (self.level != AlertLevel::Down || self.rearmed);
         if confirmed {
             self.rearmed = false;
+            // The recovery of the outage before is old news.
+            self.ended = None;
+            self.recovery = None;
         }
         confirmed
     }
@@ -122,13 +151,29 @@ impl AlertState {
     /// below do with it (they are skipped while muted). The failure streak is
     /// over, and a down still standing as announced is re-armed: the next
     /// confirmed down opens a new incident and alerts. The recovery itself
-    /// stays owed, through [`Self::observe_up`].
-    fn outage_ended(&mut self) {
+    /// stays owed on `incident`, through [`Self::observe_up`].
+    fn outage_ended(&mut self, incident: Option<i64>) {
         self.consecutive_down = 0;
         self.local_only_asked = None;
         self.announce_checked = None;
         self.reminded = None;
         self.rearmed = self.level == AlertLevel::Down;
+        if self.rearmed {
+            self.ended = incident;
+        }
+    }
+
+    /// A tick under a silence or in a maintenance window: it counts for
+    /// nothing, and breaks the streaks. Two failures before a deploy and one
+    /// after it are not three in a row.
+    fn muted(&mut self) {
+        self.consecutive_down = 0;
+        self.consecutive_degraded = 0;
+    }
+
+    /// Whether the outage is announced (or settled) and still going on.
+    fn is_down(&self) -> bool {
+        self.level == AlertLevel::Down && !self.rearmed
     }
 
     /// Count an up-but-slow tick (only when degraded alerts are on). `true`
@@ -149,6 +194,7 @@ impl AlertState {
         self.rearmed = false;
         self.announce_checked = None;
         self.reminded = None;
+        self.degraded_checked = None;
         self.level != AlertLevel::Healthy
     }
 
@@ -177,7 +223,7 @@ impl AlertState {
         self.level == AlertLevel::Down
             && self
                 .announce_checked
-                .is_some_and(|checked| now - checked >= every)
+                .is_some_and(|checked| look_due(now, checked, every))
     }
 
     /// Whether a local-only down is due for another round of peer questions.
@@ -185,8 +231,15 @@ impl AlertState {
         self.level == AlertLevel::Down
             && self
                 .local_only_asked
-                .is_some_and(|asked| now - asked >= LOCAL_ONLY_REASK_SECS)
+                .is_some_and(|asked| look_due(now, asked, LOCAL_ONLY_REASK_SECS))
     }
+}
+
+/// Whether something last looked at `at` is due another look at `now`. A
+/// clock set back makes it due at once rather than hours from now: a look
+/// too many changes nothing.
+fn look_due(now: i64, at: i64, every: i64) -> bool {
+    !(0..every).contains(&(now - at))
 }
 
 /// One monitor's (or peer's) alert state, owned by the supervisor and handed to
@@ -217,8 +270,8 @@ impl AlertCell {
 }
 
 /// Everything a monitor loop borrows from the application: storage, its HTTP
-/// client, the notifier set (degraded/burn alerts), the coalescer inbox
-/// (down/recovered alerts), the liveness beacon, and its alert state.
+/// client, the coalescer inbox (every alert), the liveness beacon, and its
+/// alert state.
 pub struct MonitorDeps {
     pub store: Store,
     /// The shared MQTT connections, read by MQTT monitors.
@@ -228,7 +281,6 @@ pub struct MonitorDeps {
     /// peers. Distinct from `client` on purpose: that one may be bound to the
     /// monitor's proxy, and a peer request must never ride a monitor's proxy.
     pub confirm_client: Client,
-    pub notifier: Notifiers,
     pub alerts: mpsc::UnboundedSender<AlertMsg>,
     pub last_tick: Arc<AtomicU64>,
     /// Survives this task: see [`AlertCell`].
@@ -251,10 +303,6 @@ pub fn spawn_monitor(
     tokio::spawn(run(monitor, config, deps, shutdown))
 }
 
-/// The phase shift for a monitor's first tick: a stable hash of its id spread
-/// over the interval, capped at one minute. FNV-1a rather than std's
-/// `DefaultHasher`, whose algorithm is unspecified and may change with the
-/// toolchain: a monitor keeps its phase across restarts, reloads and upgrades.
 /// How often a monitor's loop runs. A probe runs at its interval. A push
 /// monitor's interval is something else - the longest silence it tolerates -
 /// so short of healthy it is looked at at least every minute: ticking once
@@ -271,12 +319,19 @@ fn evaluation_interval(monitor: &Monitor) -> std::time::Duration {
 
 /// The database key holding when a monitor's current down was last sent.
 fn reminded_key(monitor_id: &str) -> String {
-    format!("reminded:{monitor_id}")
+    format!("{REMINDED_META_PREFIX}{monitor_id}")
 }
+
+/// `meta` key prefix of [`reminded_key`], swept with the monitor's rows.
+pub(crate) const REMINDED_META_PREFIX: &str = "reminded:";
 
 /// The longest a push monitor goes between two looks at its heartbeats.
 const PUSH_EVALUATION_MAX: std::time::Duration = std::time::Duration::from_mins(1);
 
+/// The phase shift for a monitor's first tick: a stable hash of its id spread
+/// over the interval, capped at one minute. FNV-1a rather than std's
+/// `DefaultHasher`, whose algorithm is unspecified and may change with the
+/// toolchain: a monitor keeps its phase across restarts, reloads and upgrades.
 fn stagger_offset(id: &str, interval: std::time::Duration) -> std::time::Duration {
     let span = interval.min(std::time::Duration::from_mins(1));
     span.mul_f64(f64::from(u32::try_from(fnv1a(id.as_bytes()) % 1000).unwrap_or(0)) / 1000.0)
@@ -296,7 +351,10 @@ struct Cadence {
 impl Cadence {
     fn new(start: tokio::time::Instant, every: std::time::Duration) -> Self {
         let mut ticker = tokio::time::interval_at(start, every);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Back on the phase after a late tick: a host that was frozen wakes
+        // up with every monitor due at once, and counting on from there kept
+        // the whole fleet in lockstep.
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         Self {
             ticker,
             start,
@@ -360,7 +418,6 @@ async fn run(
         mqtt,
         client,
         confirm_client,
-        notifier,
         alerts,
         last_tick,
         alert_state,
@@ -391,34 +448,10 @@ async fn run(
             None
         });
     // The alert state of the previous task for this id, if the supervisor
-    // restarted it; otherwise (daemon start) an open incident says the down
-    // was already announced - unless its record says it never was: the daemon
-    // stopped between recording the incident and delivering the alert. That
-    // down is confirmed again from scratch and announced on the same incident.
+    // restarted it; otherwise (daemon start) what the database says of it.
     let mut state = match alert_state.get() {
         Some(state) => state,
-        None => match open_incident {
-            Some(incident_id) if !announced(&store, &monitor.id, incident_id).await => {
-                warn!(monitor = %monitor.id, "open incident was never announced: confirming it again");
-                AlertState::default()
-            }
-            Some(incident_id) => {
-                let mut state = AlertState::resumed_down(alert_settings(&config, &monitor.id).0);
-                resume_local_only(&store, &alerts, &monitor.id, incident_id, &mut state).await;
-                // Its reminders go on from the last one sent; one unknown
-                // (none recorded, a read error) counts from now.
-                state.reminded = Some(
-                    db::meta_get(&store, &reminded_key(&monitor.id))
-                        .await
-                        .ok()
-                        .flatten()
-                        .and_then(|at| at.parse().ok())
-                        .unwrap_or_else(|| jiff::Timestamp::now().as_second()),
-                );
-                state
-            }
-            None => AlertState::default(),
-        },
+        None => resume(&store, &alerts, &config, &monitor, open_incident).await,
     };
     alert_state.set(state);
     // Push monitors are judged from stored heartbeats against their cadence,
@@ -427,7 +460,8 @@ async fn run(
     // late, or every `every` while it is not healthy.
     let mut heartbeat = match &monitor.spec {
         MonitorKind::Push(push) => {
-            Some(push::PushDriver::new(&store, &monitor, push, every, offset).await)
+            let already_down = open_incident.is_some() || state.is_down();
+            Some(push::PushDriver::new(&store, &monitor, push, every, offset, already_down).await)
         }
         _ => None,
     };
@@ -526,14 +560,26 @@ async fn run(
         // including an incident inherited from a previous run, and even during
         // maintenance (the record should reflect the real outage span).
         if outcome.is_up() {
-            if open_incident.is_some() {
-                state.outage_ended();
+            if open_incident.is_some() || state.is_down() {
+                state.outage_ended(open_incident);
                 alert_state.set(state);
+                // Muted or only degraded, no recovery is announced yet; the
+                // coalescer still has to know what no longer explains, or
+                // needs, an alert.
+                send_alert(
+                    &alerts,
+                    &monitor.id,
+                    AlertMsg::Ended {
+                        id: monitor.id.clone(),
+                    },
+                );
             }
             close_open_incident(&store, &monitor.id, &mut open_incident).await;
         }
 
         if muted {
+            state.muted();
+            alert_state.set(state);
             if let Some(push) = heartbeat.as_mut() {
                 push.plan(&outcome, state == AlertState::default());
             }
@@ -552,7 +598,15 @@ async fn run(
         if let Some(slo_bp) = monitor.slo_uptime
             && (!outcome.is_up() || state.burn.any())
         {
-            evaluate_burn(&store, &notifier, &monitor, slo_bp, &mut state.burn).await;
+            evaluate_burn(
+                &store,
+                &alerts,
+                &monitor,
+                slo_bp,
+                &mut state.burn,
+                reannounce_secs,
+            )
+            .await;
             alert_state.set(state);
         }
 
@@ -570,6 +624,7 @@ async fn run(
                     &monitor,
                     &outcome,
                     &mut open_incident,
+                    false,
                 )
                 .await;
                 state.level = AlertLevel::Down;
@@ -578,30 +633,31 @@ async fn run(
                 state.announce_checked = Some(now);
                 state.reminded = Some(now);
             } else if state.reannounce_due(jiff::Timestamp::now().as_second(), reannounce_secs) {
-                // Delivered since: nothing more to watch. Still not: every
-                // channel failed, or dropped it - said again, on the same
-                // incident, for as long as the outage lasts.
-                state.announce_checked = match open_incident {
-                    Some(incident) if !announced(&store, &monitor.id, incident).await => {
-                        warn!(monitor = %monitor.id, "down still unannounced: sending it again");
-                        let snapshot = config.borrow().clone();
-                        let local_only = confirm_down(
-                            &snapshot,
-                            &store,
-                            &confirm_client,
-                            &alerts,
-                            &monitor,
-                            &outcome,
-                            &mut open_incident,
-                        )
-                        .await;
-                        let now = jiff::Timestamp::now().as_second();
-                        state.local_only_asked = local_only.then_some(now);
-                        state.reminded = Some(now);
-                        Some(now)
-                    }
-                    _ => None,
-                };
+                // Not delivered: every channel failed, or dropped it - said
+                // again, on the same incident, for as long as the outage
+                // lasts.
+                state.announce_checked = Some(jiff::Timestamp::now().as_second());
+                if let Some(incident) = open_incident
+                    && unannounced(&store, &monitor.id, incident).await
+                {
+                    warn!(monitor = %monitor.id, "down still unannounced: sending it again");
+                    let snapshot = config.borrow().clone();
+                    let local_only = confirm_down(
+                        &snapshot,
+                        &store,
+                        &confirm_client,
+                        &alerts,
+                        &monitor,
+                        &outcome,
+                        &mut open_incident,
+                        true,
+                    )
+                    .await;
+                    let now = jiff::Timestamp::now().as_second();
+                    state.local_only_asked = local_only.then_some(now);
+                    state.announce_checked = Some(now);
+                    state.reminded = Some(now);
+                }
             } else if state.reask_due(jiff::Timestamp::now().as_second()) {
                 let snapshot = config.borrow().clone();
                 let still_local = reconfirm_local_down(
@@ -617,8 +673,10 @@ async fn run(
                 let now = jiff::Timestamp::now().as_second();
                 state.local_only_asked = still_local.then_some(now);
                 if !still_local {
-                    // The usual down just went out: reminders count from it.
+                    // The usual down just went out: reminders count from it,
+                    // and it is sent again if no channel takes it.
                     state.reminded = Some(now);
+                    state.announce_checked = Some(now);
                 }
             } else if let Some(every) = remind_every
                 && state.remind_due(jiff::Timestamp::now().as_second(), every)
@@ -637,9 +695,22 @@ async fn run(
             }
         } else if outcome.is_degraded() && alert_on_degraded {
             // Up but slow: same anti-flap threshold as down, separate state.
-            if state.observe_degraded(threshold) {
-                alert_degraded(&notifier, &monitor, &outcome).await;
+            let now = jiff::Timestamp::now().as_second();
+            let confirmed = state.observe_degraded(threshold);
+            let unsent = !confirmed
+                && state
+                    .degraded_checked
+                    .is_some_and(|checked| look_due(now, checked, reannounce_secs))
+                && {
+                    state.degraded_checked = Some(now);
+                    let warning = alert_once::STAGE_WARNING;
+                    alert_once::should_alert(&store, Watch::Degraded, &monitor.id, warning).await
+                };
+            if confirmed || unsent {
+                alert_degraded(&alerts, &monitor, &outcome);
                 state.level = AlertLevel::Degraded;
+                state.degraded_said = true;
+                state.degraded_checked = Some(now);
             }
         } else if state.observe_up() {
             // Fully healthy (or degraded with the option off, treated as up)
@@ -647,16 +718,37 @@ async fn run(
             info!(monitor = %monitor.id, "recovered");
             // Through the coalescer too: the recovery of a folded down
             // alert stays silent (nothing was announced going down).
-            send_alert(
-                &alerts,
-                &monitor.id,
-                AlertMsg::Recovered {
-                    id: monitor.id.clone(),
-                    name: monitor.name.clone(),
-                    notify: monitor.notify.clone(),
-                },
-            );
+            let incident = state.ended.take();
+            let degraded = std::mem::take(&mut state.degraded_said);
+            send_recovery(&alerts, &monitor, incident, degraded);
+            let now = jiff::Timestamp::now().as_second();
+            state.recovery = incident.map(|incident| OwedRecovery {
+                incident,
+                since: now,
+                checked: now,
+            });
             state.level = AlertLevel::Healthy;
+        } else if let Some(owed) = &mut state.recovery
+            && let now = jiff::Timestamp::now().as_second()
+            && look_due(now, owed.checked, reannounce_secs)
+        {
+            owed.checked = now;
+            let incident = owed.incident;
+            match db::recovery_owed(&store, incident).await {
+                Ok(Some(channels)) if !channels.is_empty() => {
+                    if now - owed.since < RECOVERY_RETRY_SECS {
+                        warn!(monitor = %monitor.id, "recovery not taken by {}: sending it again", channels.join(", "));
+                        send_recovery(&alerts, &monitor, Some(incident), false);
+                    } else {
+                        state.recovery = None;
+                    }
+                }
+                Ok(_) => state.recovery = None,
+                // Looked up again next time.
+                Err(err) => {
+                    warn!(monitor = %monitor.id, "cannot tell whether the recovery was sent: {err:#}");
+                }
+            }
         }
         // Written back right after the side effect, with no `.await` in
         // between: see [`AlertCell`].
@@ -668,6 +760,98 @@ async fn run(
             push.plan(&outcome, state == AlertState::default());
         }
     }
+}
+
+/// Announce that the monitor is healthy again, to whoever was told it was not.
+fn send_recovery(
+    alerts: &mpsc::UnboundedSender<AlertMsg>,
+    monitor: &Monitor,
+    incident: Option<i64>,
+    degraded: bool,
+) {
+    send_alert(
+        alerts,
+        &monitor.id,
+        AlertMsg::Recovered(RecoveredAlert {
+            id: monitor.id.clone(),
+            name: monitor.name.clone(),
+            notify: monitor.notify.clone(),
+            incident,
+            degraded,
+        }),
+    );
+}
+
+/// The alert state of a monitor at a daemon start, from the database:
+///
+/// - an open incident was already announced (or folded, which the coalescer
+///   is told): a down still standing is not announced twice - unless its
+///   record says it never was, the daemon having stopped between recording
+///   the incident and delivering the alert. That down is confirmed again from
+///   scratch and announced on the same incident;
+/// - a closed one whose recovery some channel is still owed (it was muted, or
+///   failed) is announced by the first healthy tick that is not muted;
+/// - the degraded and burn-rate alerts that stand are not sent again.
+async fn resume(
+    store: &Store,
+    alerts: &mpsc::UnboundedSender<AlertMsg>,
+    config: &watch::Receiver<Arc<Config>>,
+    monitor: &Monitor,
+    open_incident: Option<i64>,
+) -> AlertState {
+    let id = &monitor.id;
+    let now = jiff::Timestamp::now().as_second();
+    let threshold = alert_settings(config, id).0;
+    let mut state = AlertState::default();
+    if let Some(incident) = open_incident {
+        if unannounced(store, id, incident).await {
+            warn!(monitor = %id, "open incident was never announced: confirming it again");
+            // But a local-only down that went out before the peers confirmed
+            // it was: whoever got that one is owed a recovery.
+            let owed = db::recovery_owed(store, incident).await.ok().flatten();
+            if owed.is_some_and(|channels| !channels.is_empty()) {
+                state.level = AlertLevel::Down;
+                state.rearmed = true;
+            }
+        } else {
+            state = AlertState::resumed_down(threshold);
+            resume_down(store, alerts, config, monitor, incident, &mut state).await;
+            state.announce_checked = Some(now);
+            // Its reminders go on from the last one sent; one unknown (none
+            // recorded, a read error) counts from now.
+            state.reminded = Some(
+                db::meta_get(store, &reminded_key(id))
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|at| at.parse().ok())
+                    .unwrap_or(now),
+            );
+        }
+    } else {
+        match db::incident_owing_recovery(store, id).await {
+            Ok(Some(incident)) => {
+                state = AlertState::resumed_down(threshold);
+                state.outage_ended(Some(incident));
+            }
+            Ok(None) => {}
+            Err(err) => error!(monitor = %id, "cannot tell whether a recovery is owed: {err:#}"),
+        }
+    }
+    if alert_once::stands(store, Watch::Degraded, id).await {
+        state.degraded_said = true;
+        if open_incident.is_none() {
+            state.level = AlertLevel::Degraded;
+            state.degraded_checked = Some(now);
+        }
+    }
+    if monitor.slo_uptime.is_some() {
+        state.burn.fast = alert_once::stands(store, Watch::BurnFast, id).await;
+        // A fast alert covers the slow one.
+        state.burn.slow = state.burn.fast || alert_once::stands(store, Watch::BurnSlow, id).await;
+        state.burn.checked = state.burn.any().then_some(now);
+    }
+    state
 }
 
 /// Keep when the current down was last sent (or forget it once the outage
@@ -724,24 +908,44 @@ async fn remind_down(
         alerts,
         &monitor.id,
         AlertMsg::Reminder(DownAlert {
-            id: monitor.id.clone(),
-            name: monitor.name.clone(),
-            error: outcome.error.clone(),
-            upstreams: topology::transitive_upstreams(&config.monitors, &monitor.id)
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-            cause_name: None,
             impacted,
-            notify: monitor.notify.clone(),
-            vantage: None,
-            event: None,
-            local_only: false,
-            // The incident's announcement is the first down's business.
-            incident: None,
+            // One a channel takes counts as told, even if it missed the down.
+            incident: open_incident,
             down_for_secs: Some(down_for_secs),
+            ..down_alert(config, monitor, outcome.error.clone())
         }),
     );
+}
+
+/// A down alert for `monitor` with nothing but its place in the topology and
+/// the error filled in.
+fn down_alert(config: &Config, monitor: &Monitor, error: Option<String>) -> DownAlert {
+    let recheck_secs = match monitor.spec {
+        // Its interval is a tolerance, for one night's backup a day long.
+        MonitorKind::Push(_) => monitor.interval_secs.min(heartbeat::GRACE_MAX_SECS),
+        _ => monitor
+            .interval_secs
+            .saturating_add(self_check::longest_check_secs(monitor)),
+    };
+    DownAlert {
+        id: monitor.id.clone(),
+        name: monitor.name.clone(),
+        error,
+        upstreams: topology::transitive_upstreams(&config.monitors, &monitor.id)
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        cause_name: None,
+        impacted: Vec::new(),
+        notify: monitor.notify.clone(),
+        vantage: None,
+        event: None,
+        local_only: false,
+        incident: None,
+        down_for_secs: None,
+        again: false,
+        recheck_secs,
+    }
 }
 
 /// A monitor just confirmed down: resolve the topology context, open (or
@@ -750,6 +954,11 @@ async fn remind_down(
 /// cause's single notification. Returns whether the down is local-only (the
 /// peers that answered all see the target up): the coalescer then sends it
 /// to the quiet channels only, and the caller asks the peers again later.
+/// `again`: no channel had taken it yet.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the monitor loop's own context, passed on"
+)]
 async fn confirm_down(
     config: &Config,
     store: &Store,
@@ -758,6 +967,7 @@ async fn confirm_down(
     monitor: &Monitor,
     outcome: &Outcome,
     open_incident: &mut Option<i64>,
+    again: bool,
 ) -> bool {
     let (cause, impacted_names) = down_context(config, store, monitor).await;
 
@@ -797,68 +1007,79 @@ async fn confirm_down(
         alerts,
         &monitor.id,
         AlertMsg::Down(DownAlert {
-            id: monitor.id.clone(),
-            name: monitor.name.clone(),
-            error: outcome.error.clone(),
-            upstreams: topology::transitive_upstreams(&config.monitors, &monitor.id)
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
             cause_name: cause.map(|(_, name)| name),
             impacted: impacted_names,
-            notify: monitor.notify.clone(),
             vantage: verdict.map(|verdict| verdict.text),
             event,
             local_only,
             incident: *open_incident,
-            down_for_secs: None,
+            again,
+            ..down_alert(config, monitor, outcome.error.clone())
         }),
     );
     local_only
 }
 
-/// Whether an open incident's down alert went out before the restart. A read
-/// error keeps the previous behaviour (announced): alerting twice on a
-/// database hiccup is the lesser promise to break only when we know.
-async fn announced(store: &Store, monitor_id: &str, incident_id: i64) -> bool {
-    db::incident_notified(store, incident_id)
-        .await
-        .unwrap_or_else(|err| {
+/// Whether an open incident's down alert is still to be announced. A read
+/// error says no: alerting twice on a database hiccup is the lesser promise
+/// to break only when we know, and the question is asked again later.
+async fn unannounced(store: &Store, monitor_id: &str, incident_id: i64) -> bool {
+    match db::incident_notified(store, incident_id).await {
+        Ok(notified) => !notified,
+        Err(err) => {
             warn!(monitor = %monitor_id, "cannot tell whether the open incident was announced: {err:#}");
-            true
-        })
+            false
+        }
+    }
 }
 
-/// A daemon start that finds an open incident whose down was local-only
-/// (recorded in its `local_only` column): tell the coalescer, whose routing
-/// memory the restart wiped, so the recovery goes only to whoever received
-/// the down; and, while the peers have not confirmed it, keep asking them.
-async fn resume_local_only(
+/// A daemon start that finds an outage already announced or folded: tell the
+/// coalescer, whose memory the restart wiped. It covers its dependents again;
+/// folded, it is announced if its cause is back and it is not; local-only
+/// (recorded in its `local_only` column), its recovery goes only to whoever
+/// received the down, and while the peers have not confirmed it they keep
+/// being asked.
+async fn resume_down(
     store: &Store,
     alerts: &mpsc::UnboundedSender<AlertMsg>,
-    monitor_id: &str,
+    config: &watch::Receiver<Arc<Config>>,
+    monitor: &Monitor,
     incident_id: i64,
     state: &mut AlertState,
 ) {
-    let local_only = match db::incident_local_only(store, incident_id).await {
-        Ok(local_only) => local_only,
-        Err(err) => {
-            error!(monitor = %monitor_id, "failed to read the incident's routing: {err:#}");
-            None
-        }
+    let unread = |err: &db::Error| {
+        error!(monitor = %monitor.id, "failed to read how the incident was announced: {err:#}");
     };
-    let Some(still_local) = local_only else {
-        return;
-    };
+    let local_only = db::incident_local_only(store, incident_id)
+        .await
+        .inspect_err(unread)
+        .unwrap_or_default();
+    let folded = db::incident_folded(store, incident_id)
+        .await
+        .inspect_err(unread)
+        .unwrap_or_default();
+    let recorded = db::incident_by_id(store, incident_id)
+        .await
+        .inspect_err(unread)
+        .unwrap_or_default();
+    let (error, vantage, event) =
+        recorded.map_or_default(|incident| (incident.error, incident.vantage, incident.event));
+    let snapshot = config.borrow().clone();
     send_alert(
         alerts,
-        monitor_id,
-        AlertMsg::ResumedLocalOnly {
-            id: monitor_id.to_owned(),
-            confirmed: !still_local,
-        },
+        &monitor.id,
+        AlertMsg::Resumed(ResumedDown {
+            alert: DownAlert {
+                vantage,
+                event,
+                incident: Some(incident_id),
+                ..down_alert(&snapshot, monitor, error)
+            },
+            folded,
+            local_only,
+        }),
     );
-    if still_local {
+    if local_only == Some(true) {
         state.local_only_asked = Some(jiff::Timestamp::now().as_second());
     }
 }
@@ -923,26 +1144,24 @@ async fn reconfirm_local_down(
     }
     warn!(monitor = %monitor.id, "local-only down now confirmed: alerting");
     record_routing(store, monitor, open_incident, false).await;
+    // The local-only down marked the incident announced; the real one is not
+    // yet, and has to be sent again if every channel fails.
+    if let Some(incident_id) = open_incident
+        && let Err(err) = db::mark_incident_unannounced(store, incident_id).await
+    {
+        error!(monitor = %monitor.id, "failed to record the down as unannounced: {err:#}");
+    }
     let (cause, impacted_names) = down_context(config, store, monitor).await;
     send_alert(
         alerts,
         &monitor.id,
         AlertMsg::Down(DownAlert {
-            id: monitor.id.clone(),
-            name: monitor.name.clone(),
-            error: outcome.error.clone(),
-            upstreams: topology::transitive_upstreams(&config.monitors, &monitor.id)
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
             cause_name: cause.map(|(_, name)| name),
             impacted: impacted_names,
-            notify: monitor.notify.clone(),
             vantage: verdict.map(|verdict| verdict.text),
             event: correlated_event(store, jiff::Timestamp::now().as_second()).await,
-            local_only: false,
             incident: open_incident,
-            down_for_secs: None,
+            ..down_alert(config, monitor, outcome.error.clone())
         }),
     );
     false
@@ -1000,21 +1219,21 @@ pub(crate) async fn muted_under(store: &Store, config: &Config, id: &str) -> boo
 }
 
 /// Announce a confirmed-degraded monitor (up, but over its latency budget).
-async fn alert_degraded(notifier: &Notifiers, monitor: &Monitor, outcome: &Outcome) {
+fn alert_degraded(alerts: &mpsc::UnboundedSender<AlertMsg>, monitor: &Monitor, outcome: &Outcome) {
     let latency_ms = outcome.latency_ms;
     warn!(monitor = %monitor.id, ?latency_ms, "degraded");
-    notifier
-        .load_full()
-        .dispatch(
-            Event::Degraded {
-                monitor: &monitor.name,
-                latency_ms,
-                // Only a push carries one: the job's own `msg`.
-                detail: outcome.error.as_deref(),
-            },
-            monitor.notify.as_deref(),
-        )
-        .await;
+    send_alert(
+        alerts,
+        &monitor.id,
+        AlertMsg::Degraded(DegradedAlert {
+            id: monitor.id.clone(),
+            name: monitor.name.clone(),
+            latency_ms,
+            // Only a push carries one: the job's own `msg`.
+            detail: outcome.error.clone(),
+            notify: monitor.notify.clone(),
+        }),
+    );
 }
 
 /// Whether an ad-hoc silence covers this monitor right now. A read error fails
@@ -1122,23 +1341,27 @@ async fn open_incident_record(
 /// minutes). A fast alert subsumes the slow one for the same episode.
 async fn evaluate_burn(
     store: &Store,
-    notifier: &Notifiers,
+    alerts: &mpsc::UnboundedSender<AlertMsg>,
     monitor: &Monitor,
     slo_bp: u32,
     state: &mut BurnAlerts,
+    reannounce_secs: i64,
 ) {
     let window_days = monitor.slo_window_days();
     let now = jiff::Timestamp::now().as_second();
+    let before = *state;
 
     let burn_1h = burn_window(store, &monitor.id, now - 3600, slo_bp).await;
     let fast_threshold = slo::fast_burn_threshold_x10(window_days);
     let fast_now = burn_1h >= fast_threshold
         && burn_window(store, &monitor.id, now - 300, slo_bp).await >= fast_threshold;
     if fast_now {
-        if !state.fast {
+        if !state.fast || burn_unsent(store, monitor, Watch::BurnFast, state, reannounce_secs).await
+        {
             state.fast = true;
             state.slow = true;
-            fire_burn_alert(store, notifier, monitor, slo_bp, burn_1h, "1h").await;
+            state.checked = Some(now);
+            fire_burn_alert(store, alerts, monitor, slo_bp, burn_1h, "1h").await;
         }
         return;
     }
@@ -1152,10 +1375,52 @@ async fn evaluate_burn(
         && burn_window(store, &monitor.id, now - 1800, slo_bp).await >= slow_threshold;
     if slow_now && !state.slow {
         state.slow = true;
-        fire_burn_alert(store, notifier, monitor, slo_bp, burn_6h, "6h").await;
+        state.checked = Some(now);
+        fire_burn_alert(store, alerts, monitor, slo_bp, burn_6h, "6h").await;
     } else if burn_6h < slow_threshold {
         state.slow = false;
+    } else if slow_now
+        && !before.fast
+        && burn_unsent(store, monitor, Watch::BurnSlow, state, reannounce_secs).await
+    {
+        fire_burn_alert(store, alerts, monitor, slo_bp, burn_6h, "6h").await;
     }
+    // Cooled: the next one alerts again, after a restart too.
+    if before.fast && !state.fast {
+        let said = alert_once::stands(store, Watch::BurnFast, &monitor.id).await;
+        alert_once::rearm(store, Watch::BurnFast, &monitor.id).await;
+        if state.slow && said {
+            // Subsumed by the fast alert that went out: said already.
+            let warning = alert_once::STAGE_WARNING;
+            alert_once::mark_delivered(store, Watch::BurnSlow, &monitor.id, warning).await;
+        }
+    }
+    if before.slow && !state.slow {
+        alert_once::rearm(store, Watch::BurnSlow, &monitor.id).await;
+    }
+    if !state.any() {
+        state.checked = None;
+    }
+}
+
+/// Whether the burn-rate alert sent a while ago reached no channel, and is
+/// to be sent again.
+async fn burn_unsent(
+    store: &Store,
+    monitor: &Monitor,
+    watch: Watch,
+    state: &mut BurnAlerts,
+    every: i64,
+) -> bool {
+    let now = jiff::Timestamp::now().as_second();
+    if state
+        .checked
+        .is_some_and(|checked| !look_due(now, checked, every))
+    {
+        return false;
+    }
+    state.checked = Some(now);
+    alert_once::should_alert(store, watch, &monitor.id, alert_once::STAGE_WARNING).await
 }
 
 /// The burn rate over one lookback window, in tenths. A read error counts as
@@ -1170,13 +1435,11 @@ async fn burn_window(store: &Store, id: &str, since: i64, slo_bp: u32) -> i64 {
     }
 }
 
-/// Dispatch a [`Event::BudgetBurn`], with the exhaustion estimate computed
-/// from the full SLO window. The window is assumed fully covered: for a
-/// monitor younger than the window this overstates consumption, which only
-/// makes the estimate conservative.
+/// Send a [`BurnAlert`], with the exhaustion estimate computed from the full
+/// SLO window, on the daily counts the status page and the digest go by.
 async fn fire_burn_alert(
     store: &Store,
-    notifier: &Notifiers,
+    alerts: &mpsc::UnboundedSender<AlertMsg>,
     monitor: &Monitor,
     slo_bp: u32,
     burn_x10: i64,
@@ -1184,31 +1447,33 @@ async fn fire_burn_alert(
 ) {
     let window_days = monitor.slo_window_days();
     let now = jiff::Timestamp::now().as_second();
-    let since = now - i64::from(window_days) * crate::SECONDS_PER_DAY;
     // No estimate beats a wrong one: unreadable history drops the ETA only.
-    let exhausted_in_secs = match db::availability(store, &monitor.id, since).await {
-        Ok((available, total)) => {
-            let remaining = slo::remaining_minutes(window_days, slo_bp, available, total);
-            slo::exhausted_in_secs(remaining, burn_x10, slo_bp)
-        }
-        Err(_) => None,
-    };
+    let exhausted_in_secs =
+        match db::daily_all(store, slo::window_start(window_days, now), now).await {
+            Ok(daily) => {
+                let days = daily.get(&monitor.id).map_or_default(Vec::as_slice);
+                let remaining = slo::remaining_from_days(days, window_days, slo_bp, now);
+                slo::exhausted_in_secs(remaining, burn_x10, slo_bp)
+            }
+            Err(_) => None,
+        };
     warn!(
         monitor = %monitor.id,
         burn_x10, window, "error budget burning"
     );
-    notifier
-        .load_full()
-        .dispatch(
-            Event::BudgetBurn {
-                monitor: &monitor.name,
-                burn_rate_x10: burn_x10,
-                window,
-                exhausted_in_secs,
-            },
-            monitor.notify.as_deref(),
-        )
-        .await;
+    send_alert(
+        alerts,
+        &monitor.id,
+        AlertMsg::Burn(BurnAlert {
+            id: monitor.id.clone(),
+            name: monitor.name.clone(),
+            burn_rate_x10: burn_x10,
+            window,
+            exhausted_in_secs,
+            fast: window == "1h",
+            notify: monitor.notify.clone(),
+        }),
+    );
 }
 
 /// Compute topology annotation for a down alert: the nearest down upstream
@@ -1232,7 +1497,15 @@ async fn down_context(
         let Ok(recent) = db::recent_checks(store, up_id, threshold_i64).await else {
             continue;
         };
-        if db::derive_status(&recent, threshold_i64) == MonitorState::Down
+        // As the page has it: an open incident is a confirmed outage. Asked
+        // only when the checks alone do not settle it.
+        let mut state = db::derive_status(&recent, threshold_i64);
+        if state == MonitorState::Degraded {
+            let open = db::find_open_incident(store, up_id).await;
+            let open = open.is_ok_and(|incident| incident.is_some());
+            state = db::derive_confirmed_status(&recent, threshold_i64, open);
+        }
+        if state == MonitorState::Down
             && let Some(name) = topology::monitor_name(&config.monitors, up_id)
         {
             return (Some(((*up_id).to_owned(), name.to_owned())), Vec::new());
@@ -1339,7 +1612,11 @@ mod tests {
 
     #[test]
     fn either_burn_alert_keeps_the_evaluation_going() {
-        let alerts = |fast, slow| BurnAlerts { fast, slow };
+        let alerts = |fast, slow| BurnAlerts {
+            fast,
+            slow,
+            checked: None,
+        };
         assert!(!alerts(false, false).any());
         assert!(alerts(true, false).any());
         assert!(alerts(false, true).any());
@@ -1350,7 +1627,9 @@ mod tests {
     /// a way to write its checks at chosen minutes before now.
     struct Burning {
         store: Store,
-        notifier: Notifiers,
+        alerts: mpsc::UnboundedSender<AlertMsg>,
+        _config: watch::Sender<Arc<Config>>,
+        _shutdown: watch::Sender<bool>,
         monitor: Monitor,
         posts: crate::testing::Posts,
         now: i64,
@@ -1379,9 +1658,17 @@ mod tests {
                 .expect("config"),
             );
             let client = crate::http::client(None).expect("client");
+            let store = Store::in_memory().await;
+            let (config_tx, config_rx) = watch::channel(Arc::clone(&config));
+            let (alerts, inbox) = mpsc::unbounded_channel();
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let notifier = crate::notifications::shared(&config, &client);
+            crate::coalesce::spawn(config_rx, notifier, store.clone(), inbox, shutdown_rx);
             Self {
-                store: Store::in_memory().await,
-                notifier: crate::notifications::shared(&config, &client),
+                store,
+                alerts,
+                _config: config_tx,
+                _shutdown: shutdown_tx,
                 monitor: config.monitors[0].clone(),
                 posts,
                 now: jiff::Timestamp::now().as_second(),
@@ -1408,7 +1695,10 @@ mod tests {
         }
 
         async fn evaluate(&self, state: &mut BurnAlerts) {
-            evaluate_burn(&self.store, &self.notifier, &self.monitor, 9990, state).await;
+            let every = REANNOUNCE_SECS;
+            evaluate_burn(&self.store, &self.alerts, &self.monitor, 9990, state, every).await;
+            // Through the coalescer's queues and to the webhook.
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
 
         /// The `(event, window)` of every alert sent so far.
@@ -1525,7 +1815,7 @@ mod tests {
         assert!(!state.reannounce_due(i64::MAX, REANNOUNCE_SECS));
         // The outage over, whatever was owed is dropped with it.
         state.announce_checked = Some(1_000);
-        state.outage_ended();
+        state.outage_ended(Some(1));
         assert_eq!(state.announce_checked, None);
         state.announce_checked = Some(1_000);
         state.observe_up();
@@ -1613,30 +1903,30 @@ mod tests {
         let (_config_tx, config_rx) = watch::channel(Arc::clone(&config));
         let (tx, rx) = mpsc::unbounded_channel();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let coalescer = crate::coalesce::spawn(config_rx, notifier, store.clone(), rx, shutdown_rx);
-        // An ordinary incident seeds nothing (and does not ask the peers).
+        let coalescer =
+            crate::coalesce::spawn(config_rx.clone(), notifier, store.clone(), rx, shutdown_rx);
+        db::mark_incident_taken(&store, incident, "quiet")
+            .await
+            .unwrap();
+        // An ordinary incident does not ask the peers.
+        let monitor = &config.monitors[0];
         let ordinary = db::insert_incident_start(&store, "web", None, None, None, &[], None, None)
             .await
             .unwrap();
+        let web = Monitor {
+            id: "web".to_owned(),
+            ..monitor.clone()
+        };
         let mut state = AlertState::resumed_down(3);
-        resume_local_only(&store, &tx, "web", ordinary, &mut state).await;
+        resume_down(&store, &tx, &config_rx, &web, ordinary, &mut state).await;
         assert_eq!(state.local_only_asked, None);
 
-        let mut state = AlertState::resumed_down(3);
-        resume_local_only(&store, &tx, "api", incident, &mut state).await;
+        let mut state = resume(&store, &tx, &config_rx, monitor, Some(incident)).await;
         // Still local-only: the peers keep being asked.
         assert!(state.local_only_asked.is_some());
 
         assert!(state.observe_up());
-        send_alert(
-            &tx,
-            "api",
-            AlertMsg::Recovered {
-                id: "api".to_owned(),
-                name: "API".to_owned(),
-                notify: Some(vec!["main".to_owned()]),
-            },
-        );
+        send_recovery(&tx, monitor, Some(incident), false);
         // Closing the inbox lets the coalescer finish what it received.
         drop(tx);
         coalescer.await.unwrap();
@@ -1684,7 +1974,7 @@ mod tests {
         // A threshold of one confirms on the first failure.
         assert!(!AlertState::default().confirming(1));
         // An outage that ended while muted: a new one is confirmed again.
-        state.outage_ended();
+        state.outage_ended(Some(1));
         assert!(state.confirming(3));
     }
 
@@ -1741,7 +2031,7 @@ mod tests {
         // Announced down, then silenced: an up tick closes the incident but
         // the muted loop skips `observe_up`, so the level still reads Down.
         let mut state = AlertState::resumed_down(2);
-        state.outage_ended();
+        state.outage_ended(Some(1));
         // The service fails again once the silence is over: the streak
         // restarts from zero and confirms a new outage at the threshold.
         assert!(!state.observe_down(2), "anti-flap threshold still applies");
@@ -1753,7 +2043,7 @@ mod tests {
         // Without a second failure, the muted recovery is still announced
         // by the first unmuted healthy tick, and nothing stays armed.
         let mut state = AlertState::resumed_down(2);
-        state.outage_ended();
+        state.outage_ended(Some(1));
         assert!(state.observe_up());
         state.level = AlertLevel::Healthy;
         assert!(!state.observe_down(2));
@@ -1812,7 +2102,6 @@ mod tests {
                 mqtt: Arc::default(),
                 client: client.clone(),
                 confirm_client: client.clone(),
-                notifier: crate::notifications::shared(&config.borrow(), &client),
                 alerts: alerts.clone(),
                 last_tick: Arc::new(AtomicU64::new(0)),
                 alert_state: cell.clone(),
@@ -1827,12 +2116,20 @@ mod tests {
         rx: &mut mpsc::UnboundedReceiver<AlertMsg>,
         wait: Duration,
     ) -> Option<(&'static str, String)> {
-        match tokio::time::timeout(wait, rx.recv()).await {
-            Ok(Some(AlertMsg::Down(alert))) => Some(("down", alert.id)),
-            Ok(Some(AlertMsg::Recovered { id, .. })) => Some(("recovered", id)),
-            Ok(Some(AlertMsg::Reminder(alert))) => Some(("reminder", alert.id)),
-            _ => None,
-        }
+        let next = async {
+            loop {
+                match rx.recv().await? {
+                    AlertMsg::Down(alert) => return Some(("down", alert.id)),
+                    AlertMsg::Recovered(alert) => return Some(("recovered", alert.id)),
+                    AlertMsg::Reminder(alert) => return Some(("reminder", alert.id)),
+                    AlertMsg::Degraded(alert) => return Some(("degraded", alert.id)),
+                    AlertMsg::Burn(alert) => return Some(("burn", alert.id)),
+                    // Said to the coalescer only.
+                    AlertMsg::Ended { .. } | AlertMsg::Resumed(_) => {}
+                }
+            }
+        };
+        tokio::time::timeout(wait, next).await.ok().flatten()
     }
 
     /// A down that no channel took - every one failed, or its queue was
@@ -2083,37 +2380,30 @@ mod tests {
         task.abort();
     }
 
-    /// A push job checked every second, confirmed on its first report, and
-    /// a recording webhook for what the task sends without the coalescer.
-    async fn reporting_job() -> (Config, crate::testing::Posts) {
-        let (url, posts) = crate::testing::webhook_sink().await;
-        let config = crate::config::parse(&format!(
+    /// A push job checked every second, confirmed on its first report.
+    fn reporting_job() -> Config {
+        crate::config::parse(
             r#"
             [page]
             [server]
             [alerts]
             fail_threshold = 1
             alert_on_degraded = true
-            [[channels]]
-            name = "hook"
-            type = "webhook"
-            url = "{url}"
             [[monitors]]
             id = "job"
             name = "Job"
             kind = "push"
             allow_unauthenticated = true
             interval_secs = 1
-            "#
-        ))
-        .expect("config");
-        (config, posts)
+            "#,
+        )
+        .expect("config")
     }
 
     /// An ad-hoc silence keeps a confirmed down from being sent at all.
     #[tokio::test]
     async fn a_silenced_down_is_not_sent() {
-        let (config, _posts) = reporting_job().await;
+        let config = reporting_job();
         let store = Store::in_memory().await;
         let now = jiff::Timestamp::now().as_second();
         db::insert_silence(&store, "job", now + 3600, Some("migrating"))
@@ -2143,7 +2433,7 @@ mod tests {
     /// degraded is announced as such when `alert_on_degraded` asks for it.
     #[tokio::test]
     async fn a_recovery_closes_its_incident_and_a_degraded_job_is_announced() {
-        let (config, posts) = reporting_job().await;
+        let config = reporting_job();
         let store = Store::in_memory().await;
         db::insert_push(&store, "job", CheckStatus::Down, None, Some("failed"))
             .await
@@ -2181,14 +2471,10 @@ mod tests {
         db::insert_push(&store, "job", CheckStatus::Degraded, None, Some("slow run"))
             .await
             .unwrap();
-        let started = std::time::Instant::now();
-        while !crate::testing::events(&posts).contains(&"degraded".to_owned()) {
-            assert!(
-                started.elapsed() < Duration::from_secs(5),
-                "the degraded job was not announced"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        assert_eq!(
+            next_alert(&mut alerts_rx, Duration::from_secs(5)).await,
+            Some(("degraded", "job".to_owned()))
+        );
         task.abort();
     }
 
@@ -2570,7 +2856,8 @@ mod tests {
             .await
             .unwrap();
         let every = Duration::from_millis(20);
-        let mut driver = push::PushDriver::new(&store, &monitor, spec, every, Duration::ZERO).await;
+        let mut driver =
+            push::PushDriver::new(&store, &monitor, spec, every, Duration::ZERO, false).await;
         let last_tick = AtomicU64::new(0);
         let looks = async {
             loop {
@@ -2777,5 +3064,443 @@ mod tests {
             alerts_rx.try_recv(),
             Ok(AlertMsg::Reminder(alert)) if alert.id == "api" && alert.cause_name.is_none()
         ));
+    }
+
+    /// Two failures, a silence, one failure: not three in a row.
+    #[test]
+    fn a_silence_breaks_the_failure_streak() {
+        let mut state = AlertState::default();
+        assert!(!state.observe_down(3));
+        assert!(!state.observe_down(3));
+        state.muted();
+        assert!(!state.observe_down(3), "confirmed by failures of before");
+        assert!(!state.observe_down(3));
+        assert!(state.observe_down(3));
+
+        let mut state = AlertState::default();
+        assert!(!state.observe_degraded(2));
+        state.muted();
+        assert!(!state.observe_degraded(2));
+        // An outage announced before the silence stays announced.
+        let mut state = AlertState::resumed_down(3);
+        state.muted();
+        assert!(!state.observe_down(3));
+        assert!(state.observe_up());
+    }
+
+    /// A clock set back does not postpone the looks by as much.
+    #[test]
+    fn a_look_is_due_when_the_clock_went_back() {
+        assert!(!look_due(1_000, 1_000, 600));
+        assert!(!look_due(1_599, 1_000, 600));
+        assert!(look_due(1_600, 1_000, 600));
+        assert!(look_due(999, 1_000, 600));
+    }
+
+    /// The host freezes for a while: the check that was due runs at once, the
+    /// next one on the monitor's own phase again.
+    #[tokio::test(start_paused = true)]
+    async fn a_monitor_keeps_its_phase_through_a_freeze() {
+        let start = tokio::time::Instant::now() + Duration::from_secs(7);
+        let mut cadence = Cadence::new(start, Duration::from_mins(1));
+        cadence.tick().await;
+        tokio::time::advance(Duration::from_secs(605)).await;
+        cadence.tick().await;
+        assert_eq!(start.elapsed(), Duration::from_secs(605));
+        cadence.tick().await;
+        assert_eq!(start.elapsed(), Duration::from_mins(11));
+    }
+
+    /// A local-only down the peers no longer contradict is unannounced until
+    /// a usual channel takes it, so it is sent again if they all fail.
+    #[tokio::test]
+    async fn a_local_down_confirmed_later_is_unannounced_again() {
+        let config = tcp_config(1);
+        let store = Store::in_memory().await;
+        let incident = db::insert_incident_start(&store, "svc", None, None, None, &[], None, None)
+            .await
+            .unwrap();
+        db::set_incident_local_only(&store, incident, true)
+            .await
+            .unwrap();
+        db::mark_incident_taken(&store, incident, "quiet")
+            .await
+            .unwrap();
+        let (alerts, mut inbox) = mpsc::unbounded_channel();
+        let still_local = reconfirm_local_down(
+            &config,
+            &store,
+            &crate::http::client(None).unwrap(),
+            &alerts,
+            &config.monitors[0],
+            &Outcome::down(probe::FailureKind::ConnectionFailed, "refused".to_owned()),
+            Some(incident),
+        )
+        .await;
+        assert!(!still_local, "no peer sees it up");
+        assert!(unannounced(&store, "svc", incident).await);
+        assert_eq!(
+            next_alert(&mut inbox, Duration::from_secs(1)).await,
+            Some(("down", "svc".to_owned()))
+        );
+        // The quiet channel is still owed its recovery.
+        let owed = db::recovery_owed(&store, incident).await.unwrap();
+        assert_eq!(owed, Some(vec!["quiet".to_owned()]));
+    }
+
+    /// The upstream pushed `status=down` once and alerted: it is the cause,
+    /// though the history holds a single failure.
+    #[tokio::test]
+    async fn an_upstream_with_an_open_incident_is_the_cause() {
+        let config = cascade("http://127.0.0.1:1/", 1);
+        let store = Store::in_memory().await;
+        db::insert_push(&store, "node", CheckStatus::Down, None, Some("failed"))
+            .await
+            .unwrap();
+        let config = Config {
+            alerts: crate::config::Alerts {
+                fail_threshold: 3,
+                ..config.alerts.clone()
+            },
+            ..config
+        };
+        let mut api = config.find_monitor("api").unwrap().clone();
+        api.depends_on = Some(vec!["node".to_owned()]);
+        let mut config = config;
+        *config.monitors.iter_mut().find(|m| m.id == "api").unwrap() = api.clone();
+        assert_eq!(down_context(&config, &store, &api).await.0, None);
+        db::insert_incident_start(&store, "node", None, None, None, &[], None, None)
+            .await
+            .unwrap();
+        let (cause, _) = down_context(&config, &store, &api).await;
+        assert_eq!(cause, Some(("node".to_owned(), "Node".to_owned())));
+    }
+
+    /// `nginx`, and what depends on it: `api` (tcp, on `api_port`) and `node` (a
+    /// push monitor). Checked every second, confirmed on the first failure.
+    fn cascade(url: &str, api_port: u16) -> Config {
+        crate::config::parse(&format!(
+            r#"
+            [page]
+            [server]
+            [alerts]
+            fail_threshold = 1
+            group_window_secs = 1
+            alert_on_degraded = true
+            [[channels]]
+            name = "hook"
+            type = "webhook"
+            url = "{url}"
+            [[monitors]]
+            id = "nginx"
+            name = "Nginx"
+            kind = "push"
+            allow_unauthenticated = true
+            interval_secs = 3
+            [[monitors]]
+            id = "api"
+            name = "Api"
+            kind = "tcp"
+            target = "127.0.0.1:{api_port}"
+            interval_secs = 1
+            timeout_secs = 1
+            probe_retries = 0
+            depends_on = ["nginx"]
+            [[monitors]]
+            id = "node"
+            name = "Node"
+            kind = "push"
+            allow_unauthenticated = true
+            interval_secs = 3
+            depends_on = ["nginx"]
+            "#
+        ))
+        .expect("config")
+    }
+
+    /// The monitors' tasks and the coalescer over one database, as a daemon
+    /// runs them.
+    struct Daemon {
+        shutdown: watch::Sender<bool>,
+        tasks: Vec<JoinHandle<()>>,
+        coalescer: JoinHandle<()>,
+        _config: watch::Sender<Arc<Config>>,
+    }
+
+    impl Daemon {
+        /// Start the monitors named in `ids`, looked at every second. A down
+        /// or a recovery nobody took is sent again after two seconds.
+        fn start(config: &Config, store: &Store, ids: &[&str]) -> Self {
+            let config = Arc::new(config.clone());
+            let client = crate::http::client(None).unwrap();
+            let notifier = crate::notifications::shared(&config, &client);
+            let (config_tx, config_rx) = watch::channel(Arc::clone(&config));
+            let (shutdown, shutdown_rx) = watch::channel(false);
+            let (alerts, inbox) = mpsc::unbounded_channel();
+            let coalescer = crate::coalesce::spawn(
+                config_rx.clone(),
+                notifier,
+                store.clone(),
+                inbox,
+                shutdown_rx.clone(),
+            );
+            let tasks = (0..config.monitors.len())
+                .filter(|&index| ids.contains(&config.monitors[index].id.as_str()))
+                .map(|index| {
+                    let cell = AlertCell::default();
+                    task_reannouncing(index, store, &config_rx, &alerts, &cell, &shutdown_rx, 2)
+                })
+                .collect();
+            Self {
+                shutdown,
+                tasks,
+                coalescer,
+                _config: config_tx,
+            }
+        }
+
+        async fn stop(self) {
+            self.shutdown.send(true).unwrap();
+            for task in self.tasks {
+                task.await.unwrap();
+            }
+            self.coalescer.await.unwrap();
+        }
+    }
+
+    /// The jobs behind the push monitors, each repeating the last status it
+    /// was told to report.
+    struct Jobs {
+        store: Store,
+        said: Arc<std::sync::Mutex<std::collections::HashMap<&'static str, CheckStatus>>>,
+        task: JoinHandle<()>,
+    }
+
+    impl Jobs {
+        fn new(store: &Store) -> Self {
+            let said: Arc<std::sync::Mutex<std::collections::HashMap<&'static str, CheckStatus>>> =
+                Arc::default();
+            let (saying, to) = (Arc::clone(&said), store.clone());
+            let task = tokio::spawn(async move {
+                loop {
+                    let all = saying.lock().unwrap().clone();
+                    for (id, status) in all {
+                        report(&to, id, status).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            });
+            Self {
+                store: store.clone(),
+                said,
+                task,
+            }
+        }
+
+        async fn say(&self, id: &'static str, status: CheckStatus) {
+            self.said.lock().unwrap().insert(id, status);
+            report(&self.store, id, status).await;
+        }
+    }
+
+    impl Drop for Jobs {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn report(store: &Store, id: &str, status: CheckStatus) {
+        db::insert_push(store, id, status, None, Some("said so"))
+            .await
+            .unwrap();
+    }
+
+    /// Wait until exactly `expected` was sent, then a little longer to see
+    /// that nothing follows.
+    async fn sent(posts: &crate::testing::Posts, expected: &[(&str, &str)], quiet_secs: u64) {
+        let expected: Vec<(String, String)> = expected
+            .iter()
+            .map(|&(event, monitor)| (event.to_owned(), monitor.to_owned()))
+            .collect();
+        let started = std::time::Instant::now();
+        while crate::testing::told(posts).len() < expected.len()
+            && started.elapsed() < Duration::from_secs(30)
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(quiet_secs)).await;
+        assert_eq!(crate::testing::told(posts), expected);
+    }
+
+    /// Until the monitor's open incident is recorded as folded.
+    async fn folded(store: &Store, id: &str) {
+        let started = std::time::Instant::now();
+        loop {
+            if let Some(incident) = db::find_open_incident(store, id).await.unwrap()
+                && db::incident_folded(store, incident).await.unwrap()
+            {
+                return;
+            }
+            assert!(started.elapsed() < Duration::from_secs(30), "never folded");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// `nginx` takes `api` down with it and comes back; `api` does not. It is
+    /// announced then, and so is its recovery.
+    #[tokio::test]
+    async fn a_dependent_still_down_after_its_cause_alerts() {
+        let (url, posts) = crate::testing::webhook_sink().await;
+        let port = closed_port().await;
+        let config = cascade(&url, port);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .expect("the port is free");
+        let store = Store::in_memory().await;
+        let jobs = Jobs::new(&store);
+        jobs.say("nginx", CheckStatus::Down).await;
+        let daemon = Daemon::start(&config, &store, &["nginx", "api"]);
+        sent(&posts, &[("down", "Nginx")], 0).await;
+        // Its cause first: a dependent on a phase much ahead is sent alone.
+        drop(listener);
+        folded(&store, "api").await;
+        sent(&posts, &[("down", "Nginx")], 2).await;
+
+        jobs.say("nginx", CheckStatus::Up).await;
+        let mut expected = vec![("down", "Nginx"), ("recovered", "Nginx"), ("down", "Api")];
+        sent(&posts, &expected, 3).await;
+
+        let _listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .expect("the port is free again");
+        expected.push(("recovered", "Api"));
+        sent(&posts, &expected, 1).await;
+        daemon.stop().await;
+    }
+
+    /// Restarted during a cascade: the folded down stays folded and recovers
+    /// in silence. Restarted once more with the cause gone meanwhile, the
+    /// dependent that outlived it is announced.
+    #[tokio::test]
+    async fn a_restart_remembers_what_was_folded() {
+        let (url, posts) = crate::testing::webhook_sink().await;
+        let port = closed_port().await;
+        let config = cascade(&url, port);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .expect("the port is free");
+        let store = Store::in_memory().await;
+        let jobs = Jobs::new(&store);
+        jobs.say("nginx", CheckStatus::Down).await;
+        let daemon = Daemon::start(&config, &store, &["nginx", "api"]);
+        sent(&posts, &[("down", "Nginx")], 0).await;
+        // Its cause first: a dependent on a phase much ahead is sent alone.
+        drop(listener);
+        folded(&store, "api").await;
+        sent(&posts, &[("down", "Nginx")], 0).await;
+        daemon.stop().await;
+
+        let daemon = Daemon::start(&config, &store, &["nginx", "api"]);
+        sent(&posts, &[("down", "Nginx")], 4).await;
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .expect("the port is free again");
+        sent(&posts, &[("down", "Nginx")], 3).await;
+        drop(listener);
+        folded(&store, "api").await;
+        daemon.stop().await;
+
+        jobs.say("nginx", CheckStatus::Up).await;
+        let daemon = Daemon::start(&config, &store, &["nginx", "api"]);
+        let expected = [("down", "Nginx"), ("recovered", "Nginx"), ("down", "Api")];
+        let started = std::time::Instant::now();
+        while posts.lock().unwrap().len() < 3 && started.elapsed() < Duration::from_secs(30) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // Either may come first: the two are apart by a phase.
+        let mut told = crate::testing::told(&posts);
+        told.sort();
+        let mut wanted: Vec<_> = expected
+            .iter()
+            .map(|&(event, name)| (event.to_owned(), name.to_owned()))
+            .collect();
+        wanted.sort();
+        assert_eq!(told, wanted);
+        daemon.stop().await;
+    }
+
+    /// The service recovers under a silence and the daemon restarts before it
+    /// ends: the recovery is still sent, once. One every channel refuses is
+    /// sent again until it is taken.
+    #[tokio::test]
+    async fn a_recovery_survives_a_restart_and_a_failing_channel() {
+        let (url, posts, accepting) = crate::testing::webhook_switch().await;
+        let config = cascade(&url, 1);
+        let store = Store::in_memory().await;
+        let jobs = Jobs::new(&store);
+        jobs.say("nginx", CheckStatus::Down).await;
+        let daemon = Daemon::start(&config, &store, &["nginx"]);
+        sent(&posts, &[("down", "Nginx")], 0).await;
+        let now = jiff::Timestamp::now().as_second();
+        db::insert_silence(&store, "nginx", now + 3600, None)
+            .await
+            .unwrap();
+        jobs.say("nginx", CheckStatus::Up).await;
+        let started = std::time::Instant::now();
+        while db::find_open_incident(&store, "nginx")
+            .await
+            .unwrap()
+            .is_some()
+        {
+            assert!(started.elapsed() < Duration::from_secs(30), "never closed");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        daemon.stop().await;
+        sent(&posts, &[("down", "Nginx")], 0).await;
+
+        db::clear_silences(&store, now).await.unwrap();
+        accepting.store(false, Ordering::SeqCst);
+        let daemon = Daemon::start(&config, &store, &["nginx"]);
+        sent(&posts, &[("down", "Nginx")], 6).await;
+        accepting.store(true, Ordering::SeqCst);
+        let expected = [("down", "Nginx"), ("recovered", "Nginx")];
+        sent(&posts, &expected, 7).await;
+        daemon.stop().await;
+        let daemon = Daemon::start(&config, &store, &["nginx"]);
+        jobs.say("nginx", CheckStatus::Up).await;
+        sent(&posts, &[("down", "Nginx"), ("recovered", "Nginx")], 1).await;
+        daemon.stop().await;
+    }
+
+    /// Folded down, then degraded, then up, with a restart in between: the
+    /// degraded alert was sent, so its recovery is too.
+    #[tokio::test]
+    async fn a_folded_down_that_ends_degraded_announces_its_recovery() {
+        let (url, posts) = crate::testing::webhook_sink().await;
+        let config = cascade(&url, 1);
+        let store = Store::in_memory().await;
+        let jobs = Jobs::new(&store);
+        jobs.say("nginx", CheckStatus::Down).await;
+        jobs.say("node", CheckStatus::Down).await;
+        let daemon = Daemon::start(&config, &store, &["nginx", "node"]);
+        folded(&store, "node").await;
+        sent(&posts, &[("down", "Nginx")], 0).await;
+        jobs.say("node", CheckStatus::Degraded).await;
+        sent(&posts, &[("down", "Nginx"), ("degraded", "Node")], 0).await;
+        daemon.stop().await;
+
+        // Not said again after a restart, and not forgotten.
+        jobs.say("node", CheckStatus::Degraded).await;
+        jobs.say("nginx", CheckStatus::Down).await;
+        let daemon = Daemon::start(&config, &store, &["nginx", "node"]);
+        sent(&posts, &[("down", "Nginx"), ("degraded", "Node")], 5).await;
+        jobs.say("node", CheckStatus::Up).await;
+        let started = std::time::Instant::now();
+        let recovered = ("recovered".to_owned(), "Node".to_owned());
+        while !crate::testing::told(&posts).contains(&recovered) {
+            assert!(started.elapsed() < Duration::from_secs(30), "no recovery");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        daemon.stop().await;
     }
 }

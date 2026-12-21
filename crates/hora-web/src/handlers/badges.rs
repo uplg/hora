@@ -79,14 +79,15 @@ pub(crate) async fn status_badge(
     Query(params): Query<BadgeParams>,
 ) -> Result<impl IntoResponse, AppError> {
     // Badges are embeddable and unauthenticated: a private monitor's badge is
-    // a 404, not a leak. They answer from two indexed single-monitor reads
+    // a 404, not a leak. They answer from a few indexed single-monitor reads
     // (milliseconds) rather than the page summary - a badge on a README must
     // not pay for, or wait on, a full status-page rebuild.
     let config = state.config.borrow().clone();
     badge_monitor(&config, &id)?;
     let threshold = i64::from(config.fail_threshold(&id));
     let recent = db::recent_checks(&state.store, &id, threshold).await?;
-    let status = db::derive_status(&recent, threshold).as_str();
+    let incident_open = db::find_open_incident(&state.store, &id).await?.is_some();
+    let status = db::derive_confirmed_status(&recent, threshold, incident_open).as_str();
     Ok(svg_response(badge(
         "status",
         status,

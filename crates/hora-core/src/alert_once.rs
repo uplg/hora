@@ -1,5 +1,6 @@
 //! The shared edge trigger of the "alert once" watchers: certificate expiry,
-//! unreadable certificates and domain expiry (the release watch keeps its own
+//! unreadable certificates and domain expiry, and the scheduler's degraded and
+//! burn-rate alerts (the release watch keeps its own
 //! `release_watch.notified` column and shares [`delivered`]).
 //!
 //! Each watcher used to remember what it had warned about in a map of its own,
@@ -37,6 +38,12 @@ pub(crate) enum Watch {
     CertUnreadable,
     /// The domain is inside the `alerts.domain_expiry_days` window.
     DomainExpiry,
+    /// A monitor is confirmed degraded (`alerts.alert_on_degraded`).
+    Degraded,
+    /// The error budget burns fast (the hour's figure).
+    BurnFast,
+    /// The error budget burns slowly (the six hours' figure).
+    BurnSlow,
 }
 
 impl Watch {
@@ -46,6 +53,9 @@ impl Watch {
             Self::CertExpiry => "alerted:cert_expiry:",
             Self::CertUnreadable => "alerted:cert_unreadable:",
             Self::DomainExpiry => "alerted:domain_expiry:",
+            Self::Degraded => "alerted:degraded:",
+            Self::BurnFast => "alerted:burn_fast:",
+            Self::BurnSlow => "alerted:burn_slow:",
         }
     }
 
@@ -55,10 +65,13 @@ impl Watch {
 }
 
 /// Every prefix [`Watch`] writes under, for the orphan sweep.
-pub(crate) const META_PREFIXES: [&str; 3] = [
+pub(crate) const META_PREFIXES: [&str; 6] = [
     Watch::CertExpiry.prefix(),
     Watch::CertUnreadable.prefix(),
     Watch::DomainExpiry.prefix(),
+    Watch::Degraded.prefix(),
+    Watch::BurnFast.prefix(),
+    Watch::BurnSlow.prefix(),
 ];
 
 /// The only stage of the watchers that have a single threshold.
@@ -76,6 +89,19 @@ pub(crate) async fn should_alert(
 ) -> bool {
     match db::meta_get(store, &watch.key(monitor_id)).await {
         Ok(recorded) => recorded.as_deref() != Some(stage),
+        Err(err) => {
+            warn!(monitor = %monitor_id, "failed to read the {watch:?} alert mark: {err:#}");
+            false
+        }
+    }
+}
+
+/// Whether `watch`'s alert stands for `monitor_id`: delivered, and not
+/// re-armed since. What a daemon start takes up again; a mark that cannot be
+/// read counts as none.
+pub(crate) async fn stands(store: &Store, watch: Watch, monitor_id: &str) -> bool {
+    match db::meta_get(store, &watch.key(monitor_id)).await {
+        Ok(recorded) => recorded.is_some(),
         Err(err) => {
             warn!(monitor = %monitor_id, "failed to read the {watch:?} alert mark: {err:#}");
             false
