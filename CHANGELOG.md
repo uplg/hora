@@ -75,6 +75,10 @@ the [upgrade notes](UPGRADES.md).
 - **Commands never migrate the database.** Only the daemon and `hora compact`
   do.
 - **`witness_url` is only derived from `ping_url` with a `ping_token`.**
+- **Dependencies at their latest.** tokio 1.55, notify 9.0.1, croner 5.1 (a
+  cron day such as `15W5`, read as `15W`, is now refused) and both lock files
+  refreshed. Docs site: Astro 7.5.3, Starlight 0.43.4. Actions: install-action
+  2.91.6, upload-pages-artifact 5.0.1, Bun 1.5.0.
 
 ### Fixed
 
