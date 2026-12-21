@@ -110,7 +110,9 @@ pub(crate) async fn peer_probe(
     {
         Ok(outcome) => outcome,
         Err(_elapsed) => {
-            if offline(Some(hora_core::probe::FailureKind::Timeout)).await {
+            if usually_slower(&state.store, monitor).await
+                || offline(Some(hora_core::probe::FailureKind::Timeout)).await
+            {
                 return Err(unavailable());
             }
             return Ok(Json(hora_core::mesh::wire::ProbeResponse {
@@ -133,6 +135,27 @@ pub(crate) async fn peer_probe(
         // Bounded: the reason crosses the wire into another node's logs.
         error: outcome.error.map(|error| error.chars().take(200).collect()),
     }))
+}
+
+/// Whether this node's own recent checks of `monitor` got answers slower than a
+/// peer can be made to wait for: its silence until then says nothing.
+pub(crate) async fn usually_slower(
+    store: &hora_core::db::Store,
+    monitor: &hora_core::config::Monitor,
+) -> bool {
+    let limit = hora_core::mesh::confirm::ANSWER_DEADLINE;
+    if monitor.timeout() <= limit {
+        return false;
+    }
+    let limit = i64::try_from(limit.as_millis()).unwrap_or(i64::MAX);
+    hora_core::db::recent_checks(store, &monitor.id, 10)
+        .await
+        .is_ok_and(|checks| {
+            checks.iter().any(|check| {
+                check.status != hora_core::status::CheckStatus::Down
+                    && check.latency_ms.is_some_and(|latency| latency >= limit)
+            })
+        })
 }
 
 #[derive(Debug, Deserialize)]

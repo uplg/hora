@@ -479,6 +479,15 @@ async fn prune_removes_orphans_and_expired_rows() {
         assert_eq!(meta_get(&store, key).await.unwrap(), None, "{key}");
     }
 
+    // A mark older than its last check (the clock was behind) does not count.
+    meta_set(&store, "orphan_since:gone", "5").await.unwrap();
+    let soon = now + 60;
+    let pace = super::retention::Pace::offline();
+    delete_orphans(&store, &config, soon, false, &pace)
+        .await
+        .unwrap();
+    assert_eq!(recent_checks(&store, "gone", 10).await.unwrap().len(), 1);
+
     // A week later the sweep deletes it entirely, mark included.
     delete_orphans(
         &store,
@@ -2450,7 +2459,7 @@ async fn nothing_is_swept_while_the_config_has_issues() {
 async fn an_interrupted_purge_goes_on_at_the_next_tick() {
     let store = Store::in_memory().await;
     let now = jiff::Timestamp::now().as_second();
-    insert(&store, "gone", now - 60, 1, Some(5)).await;
+    insert(&store, "gone", now - ORPHAN_GRACE_SECS - 120, 1, Some(5)).await;
     upsert_cert(&store, "gone", now + 1000, now).await.unwrap();
     let since = (now - ORPHAN_GRACE_SECS - 60).to_string();
     meta_set(&store, "orphan_since:gone", &since).await.unwrap();
@@ -2583,4 +2592,71 @@ async fn the_newest_pushed_alerts_are_read_from_an_index() {
         plan[0].contains("idx_pushed_alerts_created") && plan.len() == 1,
         "{plan:?}"
     );
+}
+
+/// Checks a clock that ran ahead left in the future count for nothing until
+/// their time, and give way to the real one then.
+#[tokio::test]
+async fn checks_from_the_future_are_neither_counted_nor_in_the_way() {
+    let store = Store::in_memory().await;
+    let now = jiff::Timestamp::now().as_second();
+    insert(&store, "m", now - 10, 1, Some(5)).await;
+    insert(&store, "m", now + 86_400, 0, Some(9_000)).await;
+    assert_eq!(availability(&store, "m", 0).await.unwrap(), (1, 1));
+    assert_eq!(availability_all(&store, 0).await.unwrap()["m"], (1, 1));
+    assert_eq!(latency_series(&store, "m", 0, 1).await.unwrap().len(), 1);
+    assert_eq!(last_check_time(&store, "m").await.unwrap(), Some(now - 10));
+
+    // The very second a real check is recorded in.
+    for time in now..now + 3 {
+        insert(&store, "busy", time, 0, None).await;
+    }
+    let up = crate::probe::Outcome {
+        status: CheckStatus::Up,
+        latency_ms: Some(5),
+        status_code: None,
+        error: None,
+        reason: None,
+        snapshot: None,
+    };
+    insert_check(&store, "busy", &up).await.unwrap();
+    let kept: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM checks WHERE monitor_id = 'busy' AND status = 1")
+            .fetch_one(store.sqlx())
+            .await
+            .unwrap();
+    assert_eq!(kept, 1);
+}
+
+/// A day some monitor's bucket cannot be made again for stays, and so do all
+/// below it: the roll-up goes on above the newest day, whoever's it is.
+#[tokio::test]
+async fn a_day_written_too_early_goes_for_every_monitor_or_none() {
+    let store = Store::in_memory().await;
+    let day = 1_000 * SECONDS_PER_DAY;
+    let hourly = async |id: &str, at: i64| {
+        sqlx::query("INSERT INTO checks_hourly (monitor_id, hour, up_count) VALUES (?, ?, 5)")
+            .bind(id)
+            .bind(at)
+            .execute(store.sqlx())
+            .await
+            .unwrap();
+    };
+    for id in ["a", "b"] {
+        for at in [day, day + SECONDS_PER_DAY] {
+            hourly(id, at).await;
+        }
+    }
+    downsample_daily(&store, day + 2 * SECONDS_PER_DAY)
+        .await
+        .unwrap();
+    assert_eq!(count(&store, "checks_daily").await, 4);
+    // The second day can be made again for `a` only.
+    sqlx::query("DELETE FROM checks_hourly WHERE monitor_id = 'b' AND hour > ?")
+        .bind(day)
+        .execute(store.sqlx())
+        .await
+        .unwrap();
+    downsample_daily(&store, day).await.unwrap();
+    assert_eq!(count(&store, "checks_daily").await, 4);
 }

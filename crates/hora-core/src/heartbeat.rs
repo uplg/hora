@@ -336,7 +336,14 @@ pub(crate) async fn heartbeat_evaluation_for(
         HeartbeatVerdict::OnTime(outcome) => Some(outcome),
         HeartbeatVerdict::Overdue(kind, reason) => {
             if let Some((connectivity, grace)) = excuse
-                && let Some(until) = connectivity.hold(late_at.unwrap_or(now), grace, now).await
+                && let Some(until) = connectivity
+                    .hold(
+                        last.as_ref().map(|beat| beat.time),
+                        late_at.unwrap_or(now),
+                        grace,
+                        now,
+                    )
+                    .await
             {
                 return Some(HeartbeatEvaluation {
                     outcome: None,

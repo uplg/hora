@@ -7,7 +7,7 @@ use std::sync::Arc;
 use hora_core::config::Monitor;
 use hora_core::db::{self, DayRow, Latest, Point};
 use hora_core::status::MonitorState;
-use hora_core::{SECONDS_PER_DAY, slo, topology};
+use hora_core::{slo, topology};
 
 use super::status::{
     BudgetState, build_bar, cert_days_left, cert_label, cert_state_for, iso, slo_state,
@@ -304,46 +304,17 @@ struct BudgetView {
     state: BudgetState,
 }
 
-/// Compute the error budget over the monitor's SLO window from the merged
-/// daily rows (which extend beyond raw retention thanks to the aggregates):
-/// each day spends its share of failed checks over the time it was watched.
-/// That is the whole day, except today (the part gone by) and the monitor's
-/// first day with data (what its checks amount to): counted whole, a first
-/// failed check on a new monitor spent hours of budget nobody was down.
+/// The error budget over the monitor's SLO window, from the merged daily rows
+/// (which extend beyond raw retention thanks to the aggregates): see
+/// [`slo::spent_secs`].
 fn budget_view(monitor: &Monitor, ctx: &SummaryCtx, daily: &[DayRow]) -> Option<BudgetView> {
     let slo_bp = monitor.slo_uptime?;
     let window = monitor.slo_window_days();
-    // The window is `window` calendar days ending today, so its first day is
-    // `window - 1` days back: counting from `window` days back summed one day
-    // more than the budget and the coverage are sized for.
-    let cutoff = hora_core::clock::shift_days(ctx.now, -i64::from(window).saturating_sub(1))
-        .strftime("%Y-%m-%d")
-        .to_string();
-    let today = hora_core::clock::date(ctx.now).to_string();
-    let first = daily.iter().map(|row| row.day.as_str()).min();
-    let interval = i64::try_from(monitor.interval_secs).unwrap_or(i64::MAX);
-    let mut spent = 0_i64;
-    // ISO dates compare lexicographically, so a string cutoff suffices.
-    for row in daily.iter().filter(|row| row.day >= cutoff) {
-        let total = row.up + row.down + row.degraded;
-        if total <= 0 {
-            continue;
-        }
-        let mut watched = if row.day == today {
-            ctx.timestamp.rem_euclid(SECONDS_PER_DAY)
-        } else {
-            SECONDS_PER_DAY
-        };
-        if first == Some(row.day.as_str()) {
-            watched = watched.min(total.saturating_mul(interval));
-        }
-        spent += row.down.saturating_mul(watched) / total;
-    }
+    let spent = slo::spent_secs(daily, window, monitor.interval_secs, ctx.timestamp);
     let budget_total = slo::budget_minutes(window, slo_bp);
     // The state goes by the second: a tight target over a short window allows
     // less than a minute, which is not a budget already spent.
-    let allowed =
-        i64::from(window) * SECONDS_PER_DAY * i64::from(10_000 - slo_bp.min(9_999)) / 10_000;
+    let allowed = slo::allowed_secs(window, slo_bp);
     let left_secs = allowed - spent;
     let left = left_secs.max(0) / 60;
     let state = if left_secs < 0 {

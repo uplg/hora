@@ -391,7 +391,9 @@ const TASKS_STOP: Duration = Duration::from_secs(5);
 /// coalescer, which may hold its inbox open 15 s and gives its delivery lanes
 /// 30 s to empty (`hora_core::coalesce`). Nothing waits that long when no
 /// alert is on its way out; cutting it shorter (it was 5 s, with everything
-/// else) lost the alerts of a stop during an outage.
+/// else) lost the alerts of a stop during an outage. Docker kills after 10 s
+/// unless told otherwise (`stop_grace_period`, in the deployment docs): the
+/// alert then goes out at the next start.
 const SUPERVISOR_STOP: Duration = Duration::from_mins(1);
 
 /// Bind the listening socket, and settle how many connections it serves at
@@ -508,39 +510,49 @@ fn colours_logs(stdout_is_terminal: bool, no_color: Option<&std::ffi::OsStr>) ->
     stdout_is_terminal && no_color.is_none_or(std::ffi::OsStr::is_empty)
 }
 
-/// Resolve when the process receives a shutdown signal. Listens for Ctrl-C on
-/// every platform and, on Unix, also `SIGTERM` - the signal `docker stop` and
-/// most init systems send - so the server drains in-flight requests cleanly
-/// instead of being killed after the grace period.
-pub(crate) async fn shutdown_signal() {
-    let ctrl_c = async {
+/// Resolves when the process receives a shutdown signal: Ctrl-C on every
+/// platform and, on Unix, also `SIGTERM` - the signal `docker stop` and most
+/// init systems send - so the server drains in-flight requests cleanly instead
+/// of being killed after the grace period.
+///
+/// Listens from the call on, not from the first `await`: a signal that comes
+/// before anybody waits (while the database is migrated) is kept, where it
+/// would have ended the process on the spot.
+pub(crate) fn shutdown_signal() -> impl Future<Output = ()> {
+    #[cfg(unix)]
+    let (interrupt, terminate) = {
+        use tokio::signal::unix::{SignalKind, signal};
+        let listen = |kind, name| {
+            signal(kind)
+                .inspect_err(|err| tracing::error!("failed to listen for {name}: {err}"))
+                .ok()
+        };
+        (
+            listen(SignalKind::interrupt(), "Ctrl-C"),
+            listen(SignalKind::terminate(), "SIGTERM"),
+        )
+    };
+    async move {
+        #[cfg(unix)]
+        {
+            let received = async |listener: Option<tokio::signal::unix::Signal>| match listener {
+                Some(mut listener) => {
+                    listener.recv().await;
+                }
+                None => std::future::pending().await,
+            };
+            tokio::select! {
+                () = received(interrupt) => {}
+                () = received(terminate) => {}
+            }
+        }
+        #[cfg(not(unix))]
         if let Err(err) = tokio::signal::ctrl_c().await {
             tracing::error!("failed to listen for Ctrl-C: {err}");
             std::future::pending::<()>().await;
         }
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut sigterm) => {
-                sigterm.recv().await;
-            }
-            Err(err) => {
-                tracing::error!("failed to listen for SIGTERM: {err}");
-                std::future::pending::<()>().await;
-            }
-        }
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        () = ctrl_c => {}
-        () = terminate => {}
+        tracing::info!("shutting down");
     }
-    tracing::info!("shutting down");
 }
 
 #[cfg(test)]

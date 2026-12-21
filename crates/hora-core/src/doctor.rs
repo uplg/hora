@@ -145,6 +145,29 @@ fn exec_dir(config: &Config) -> Finding {
             format!("missing in {}: {}", dir.display(), missing.join(", ")),
         );
     }
+    // The probe's own rule (see `exec`): a link may not lead out of the
+    // directory.
+    let escaping: Vec<&str> = plugins
+        .iter()
+        .filter(|name| {
+            let canonical = |path: &Path| path.canonicalize().ok();
+            canonical(&dir.join(name))
+                .zip(canonical(dir))
+                .is_none_or(|(plugin, dir)| !plugin.starts_with(dir))
+        })
+        .copied()
+        .collect();
+    if !escaping.is_empty() {
+        return Finding::new(
+            "exec",
+            Status::Fail,
+            format!(
+                "links out of {}, which the probe refuses: {}",
+                dir.display(),
+                escaping.join(", ")
+            ),
+        );
+    }
     let not_executable: Vec<&str> = plugins
         .iter()
         .filter(|name| !is_executable(&dir.join(name)))
@@ -321,14 +344,15 @@ fn notification_channels(config: &Config) -> Finding {
     let active: Vec<&str> = config
         .channels
         .iter()
-        .filter(|ch| ch.is_configured())
+        .filter(|ch| ch.disabled_reason().is_none())
         .map(super::config::Channel::name)
         .collect();
-    let disabled: Vec<&str> = config
+    // The daemon's own test: a channel whose secret is there may still have a
+    // relay that cannot be built.
+    let disabled: Vec<String> = config
         .channels
         .iter()
-        .filter(|ch| !ch.is_configured())
-        .map(super::config::Channel::name)
+        .filter_map(|ch| Some(format!("{}: {}", ch.name(), ch.disabled_reason()?)))
         .collect();
     if active.is_empty() && disabled.is_empty() {
         return Finding::new(
@@ -342,10 +366,10 @@ fn notification_channels(config: &Config) -> Finding {
             "channels",
             Status::Fail,
             format!(
-                "all {} channel{} disabled by empty secret ({}) — alerts go nowhere",
+                "all {} channel{} disabled ({}) — alerts go nowhere",
                 disabled.len(),
                 if disabled.len() == 1 { "" } else { "s" },
-                disabled.join(", "),
+                disabled.join("; "),
             ),
         );
     }
@@ -358,13 +382,13 @@ fn notification_channels(config: &Config) -> Finding {
         )
     } else {
         format!(
-            "{} active channel{} ({}); {} disabled by empty secret ({}) — \
+            "{} active channel{} ({}); {} disabled ({}) — \
              alerts reach the active ones only",
             active.len(),
             if active.len() == 1 { "" } else { "s" },
             active.join(", "),
             disabled.len(),
-            disabled.join(", "),
+            disabled.join("; "),
         )
     };
     Finding::new("channels", Status::Ok, detail)
@@ -431,9 +455,7 @@ mod tests {
         assert_eq!(finding.status, Status::Ok);
         assert!(
             finding.detail.contains("1 active channel (ops)")
-                && finding
-                    .detail
-                    .contains("1 disabled by empty secret (phone)"),
+                && finding.detail.contains("1 disabled (phone: token is empty"),
             "{}",
             finding.detail
         );
@@ -441,10 +463,17 @@ mod tests {
         let finding = notification_channels(&config(&format!("[page]\n[server]\n{PHONE}")));
         assert_eq!(finding.status, Status::Fail);
         assert!(
-            finding.detail.contains("disabled by empty secret (phone)"),
+            finding.detail.contains("disabled (phone: token is empty"),
             "{}",
             finding.detail
         );
+
+        // Everything is filled in, but no relay can be built from it: the
+        // daemon does not send through it either.
+        let mail = "[page]\n[server]\n[[channels]]\nname = \"mail\"\ntype = \"email\"\n\
+                    host = \"smtp.example\"\nfrom = \"nobody\"\nto = \"ops@example.com\"\n";
+        let finding = notification_channels(&config(mail));
+        assert_eq!(finding.status, Status::Fail, "{}", finding.detail);
 
         let finding = notification_channels(&config(OPS));
         assert_eq!(finding.status, Status::Ok);

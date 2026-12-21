@@ -23,6 +23,43 @@ const ROLLUP_INTERVAL: Duration = Duration::from_mins(5);
 /// comes back for the rest. The roll-ups get their turn in between.
 const PRUNE_CATCH_UP_DELAY: Duration = Duration::from_mins(5);
 
+/// How far the wall clock may move away from the time that passed before it
+/// counts as set forward, and how long nothing is pruned then: a clock that
+/// leaps months ahead, if only for minutes, would erase the raw checks.
+const CLOCK_LEAP_SECS: i64 = 3600;
+const PRUNE_AFTER_LEAP: Duration = Duration::from_hours(1);
+
+/// Tells a clock set forward while Hora runs.
+struct ClockWatch {
+    wall: i64,
+    at: tokio::time::Instant,
+    leapt: Option<tokio::time::Instant>,
+}
+
+impl ClockWatch {
+    fn new(wall: i64) -> Self {
+        Self {
+            wall,
+            at: tokio::time::Instant::now(),
+            leapt: None,
+        }
+    }
+
+    /// Whether the clock reads as it should at `wall`, and has for a while.
+    fn steady(&mut self, wall: i64) -> bool {
+        let passed = i64::try_from(self.at.elapsed().as_secs()).unwrap_or(i64::MAX);
+        let ahead = wall.saturating_sub(self.wall).saturating_sub(passed);
+        if ahead >= CLOCK_LEAP_SECS {
+            self.leapt = Some(tokio::time::Instant::now());
+        } else if ahead <= -CLOCK_LEAP_SECS {
+            // Set back, to the right time in all likelihood.
+            self.leapt = None;
+        }
+        (self.wall, self.at) = (wall, tokio::time::Instant::now());
+        self.leapt.is_none_or(|at| at.elapsed() >= PRUNE_AFTER_LEAP)
+    }
+}
+
 /// Background task: periodically prune each monitor's history to its retention,
 /// and drop any data left behind by monitors removed from the config (after a
 /// grace period, see `db::retention::delete_orphans`); in between, roll the
@@ -43,9 +80,15 @@ pub fn spawn_pruner(
         );
         let mut rollup = tokio::time::interval(ROLLUP_INTERVAL);
         rollup.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut clock = ClockWatch::new(jiff::Timestamp::now().as_second());
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
+                    if !clock.steady(jiff::Timestamp::now().as_second()) {
+                        tracing::warn!("the clock leapt forward: nothing is pruned for an hour");
+                        ticker.reset_after(PRUNE_AFTER_LEAP);
+                        continue;
+                    }
                     let config = config.borrow().clone();
                     // Each sliced DELETE is its own statement, so dropping the
                     // prune between two of them on shutdown loses nothing.
@@ -67,6 +110,7 @@ pub fn spawn_pruner(
                 }
                 _ = rollup.tick() => {
                     let now = jiff::Timestamp::now().as_second();
+                    clock.steady(now);
                     if let Err(err) = roll_up_recent(&store, now).await {
                         tracing::warn!("hourly roll-up failed: {err}");
                     }
@@ -75,4 +119,24 @@ pub fn spawn_pruner(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_clock_that_leaps_ahead_holds_the_prune_back() {
+        let mut clock = ClockWatch::new(1_000);
+        tokio::time::advance(Duration::from_mins(5)).await;
+        assert!(clock.steady(1_300));
+        // Months ahead, then right again.
+        assert!(!clock.steady(10_000_000));
+        assert!(!clock.steady(10_000_001));
+        assert!(clock.steady(1_301), "set back");
+        // Ahead for good: a board that booted without its clock.
+        assert!(!clock.steady(10_000_000));
+        tokio::time::advance(PRUNE_AFTER_LEAP).await;
+        assert!(clock.steady(10_003_600));
+    }
 }

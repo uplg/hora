@@ -1034,7 +1034,13 @@ mod tests {
         };
         tokio::time::sleep(Duration::from_secs(6)).await;
         assert_eq!(crate::testing::events(&posts), Vec::<String>::new());
+        // The watch was awake all along: silent again, the peer is announced.
         beating.abort();
+        let started = std::time::Instant::now();
+        while crate::testing::events(&posts).is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(20), "never told");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         task.abort();
     }
 

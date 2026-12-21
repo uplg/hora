@@ -83,7 +83,16 @@ async fn tick(
 
     // First run ever: baseline now, so enabling the digest mid-week waits for
     // the next scheduled slot instead of firing immediately.
-    let last_sent = if let Some(last_sent) = read_last_sent(store).await.max(*sent) {
+    let stored = match db::meta_get(store, META_KEY).await {
+        Ok(value) => value.and_then(|value| value.parse().ok()),
+        // Taken for "never sent", it would skip the digest that is due.
+        Err(err) if sent.is_none() => {
+            warn!("failed to read digest state, trying again: {err:#}");
+            return 60;
+        }
+        Err(_) => None,
+    };
+    let last_sent = if let Some(last_sent) = stored.max(*sent) {
         last_sent
     } else {
         *sent = Some(now);
@@ -137,16 +146,6 @@ async fn tick(
 fn next_occurrence(cron: &croner::Cron, last_sent: i64) -> Option<i64> {
     let from = crate::clock::CronTime(last_sent);
     Some(cron.find_next_occurrence(&from, false).ok()?.0)
-}
-
-async fn read_last_sent(store: &Store) -> Option<i64> {
-    match db::meta_get(store, META_KEY).await {
-        Ok(value) => value.and_then(|value| value.parse().ok()),
-        Err(err) => {
-            warn!("failed to read digest state: {err:#}");
-            None
-        }
-    }
 }
 
 async fn store_last_sent(store: &Store, now: i64) {
@@ -258,7 +257,7 @@ fn budget_phrase(
 ) -> String {
     let window_days = monitor.slo_window_days();
     let budget = slo::budget_minutes(window_days, slo_bp);
-    let remaining = slo::remaining_from_days(days, window_days, slo_bp, now);
+    let remaining = slo::remaining_from_days(days, window_days, slo_bp, monitor.interval_secs, now);
     if remaining >= 0 {
         format!(
             ", budget {} of {} left ({window_days} d)",
@@ -333,7 +332,12 @@ mod tests {
             tick(&store, &config, digest, &notifier, &mut sent).await;
         }
         assert_eq!(crate::testing::events(&posts), ["digest"]);
-        assert_eq!(read_last_sent(&store).await, Some(long_ago));
+        assert_eq!(last_sent(&store).await, Some(long_ago));
+    }
+
+    async fn last_sent(store: &Store) -> Option<i64> {
+        let value = db::meta_get(store, META_KEY).await.expect("readable");
+        value.and_then(|value| value.parse().ok())
     }
 
     /// A digest no channel took stays due, hour after hour, for a day.
@@ -351,7 +355,7 @@ mod tests {
             3600
         );
         assert_eq!(sent, None);
-        assert_eq!(read_last_sent(&store).await, Some(now - 7200));
+        assert_eq!(last_sent(&store).await, Some(now - 7200));
 
         store_last_sent(&store, now - 2 * SECONDS_PER_DAY).await;
         tick(&store, &config, digest, &notifier, &mut sent).await;

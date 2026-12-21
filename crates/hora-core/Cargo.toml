@@ -43,6 +43,9 @@ x509-parser.workspace = true
 # Exec probes kill a timed-out plugin's whole process group (`killpg`), which
 # std does not expose and `unsafe` (libc) is forbidden. Already in the tree.
 # `fs` adds `statvfs`, for the free-disk check of `hora compact`.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
+
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.32", default-features = false, features = ["signal", "process", "fs"] }
 

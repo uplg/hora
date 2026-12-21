@@ -33,7 +33,7 @@ pub async fn availability(store: &Store, monitor_id: &str, since: i64) -> sqlx::
     sqlx::query_as::<_, (i64, i64)>(concat!(
         "SELECT ",
         available_total!(),
-        " FROM checks WHERE monitor_id = ? AND time >= ?"
+        " FROM checks WHERE monitor_id = ? AND time >= ? AND time <= unixepoch() + 60"
     ))
     .bind(monitor_id)
     .bind(since)
@@ -62,7 +62,8 @@ pub async fn latency_series(
 ) -> sqlx::Result<Vec<Point>> {
     sqlx::query_as::<_, Point>(
         "SELECT MIN(time) AS t, CAST(AVG(latency_ms) AS INTEGER) AS latency_ms FROM checks \
-         WHERE monitor_id = ?1 AND time >= ?2 AND latency_ms IS NOT NULL \
+         WHERE monitor_id = ?1 AND time >= ?2 AND time <= unixepoch() + 60 \
+           AND latency_ms IS NOT NULL \
          GROUP BY time / ?3 ORDER BY time / ?3",
     )
     .bind(monitor_id)
@@ -71,6 +72,9 @@ pub async fn latency_series(
     .fetch_all(store.sqlx())
     .await
 }
+
+// A clock that ran ahead leaves checks in the future. They stay out of every
+// read here (a minute of margin, as in `recent_checks`) until their time comes.
 
 // --- Batch reads: one query for every monitor, used to build the summary ----
 // The status page batches the 24h/90d aggregates here (keyed by `monitor_id`)
@@ -90,7 +94,7 @@ pub async fn availability_all(
     let rows = sqlx::query_as::<_, (String, i64, i64)>(concat!(
         "SELECT monitor_id, ",
         available_total!(),
-        " FROM checks WHERE time >= ? GROUP BY monitor_id"
+        " FROM checks WHERE time >= ? AND time <= unixepoch() + 60 GROUP BY monitor_id"
     ))
     .bind(since)
     .fetch_all(store.sqlx())
@@ -301,7 +305,7 @@ pub async fn latency_percentiles_all(
                     ROW_NUMBER() OVER (PARTITION BY monitor_id ORDER BY latency_ms) AS rn, \
                     COUNT(*)     OVER (PARTITION BY monitor_id)                     AS n \
              FROM checks \
-             WHERE time >= ?1 AND latency_ms IS NOT NULL \
+             WHERE time >= ?1 AND time <= unixepoch() + 60 AND latency_ms IS NOT NULL \
          ) \
          SELECT monitor_id, \
                 MAX(CASE WHEN rn = MAX(MIN((50 * n + 99) / 100, n), 1) THEN latency_ms END), \
@@ -338,7 +342,7 @@ pub async fn latency_sparkline_all(
     let rows = sqlx::query_as::<_, (String, i64, i64)>(
         "SELECT monitor_id, MIN(time) AS t, CAST(AVG(latency_ms) AS INTEGER) AS latency_ms \
          FROM checks \
-         WHERE time >= ?1 AND latency_ms IS NOT NULL \
+         WHERE time >= ?1 AND time <= unixepoch() + 60 AND latency_ms IS NOT NULL \
          GROUP BY monitor_id, time / ?2 \
          ORDER BY monitor_id, t ASC",
     )
@@ -384,7 +388,8 @@ pub async fn latency_hourly(
     .await?;
     let raw = sqlx::query_as::<_, (i64, i64)>(
         "SELECT (time / 3600) * 3600 AS hour, CAST(AVG(latency_ms) AS INTEGER) FROM checks \
-         WHERE monitor_id = ?1 AND time >= ?2 AND latency_ms IS NOT NULL GROUP BY hour",
+         WHERE monitor_id = ?1 AND time >= ?2 AND time <= unixepoch() + 60 \
+           AND latency_ms IS NOT NULL GROUP BY hour",
     )
     .bind(monitor_id)
     .bind(frontier)

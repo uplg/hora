@@ -123,6 +123,34 @@ async fn a_hanging_target_is_answered_within_the_requesters_deadline() {
     assert!(margin.is_some_and(|left| left.as_secs() >= 1), "{margin:?}");
 }
 
+/// The same silence from a target this node knows to be slow: "down" would
+/// be a guess, so it says it cannot tell.
+#[tokio::test]
+async fn a_target_known_to_be_slow_is_not_called_down() {
+    let hanging = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = hanging.local_addr().unwrap().port();
+    let config = vantage_config(port)
+        .replace("kind = \"tcp\"", "kind = \"http\"")
+        .replace("\"127.0.0.1:", "\"http://127.0.0.1:")
+        .replace("timeout_secs = 2", "timeout_secs = 20");
+    let config = hora_core::config::parse(&config).expect("config");
+    let monitor = &config.monitors[0];
+    let store = hora_core::db::Store::in_memory().await;
+    assert!(!crate::handlers::peer::usually_slower(&store, monitor).await);
+    let slow = hora_core::probe::Outcome {
+        status: hora_core::status::CheckStatus::Up,
+        latency_ms: Some(8_500),
+        status_code: Some(200),
+        error: None,
+        reason: None,
+        snapshot: None,
+    };
+    hora_core::db::insert_check(&store, &monitor.id, &slow)
+        .await
+        .unwrap();
+    assert!(crate::handlers::peer::usually_slower(&store, monitor).await);
+}
+
 /// A local HTTP server answering every request `200 ok`. Returns its port.
 async fn http_ok_server() -> u16 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

@@ -299,6 +299,48 @@ pub async fn recent_pushed_alerts(store: &Store, limit: i64) -> sqlx::Result<Vec
     .await
 }
 
+/// This database's own random name, made on the first call: what tells one
+/// Hora from another where an identity has to be unique (the history feed).
+///
+/// # Errors
+///
+/// Returns an error if a query fails.
+pub async fn instance_id(store: &Store) -> sqlx::Result<String> {
+    if let Some(id) = meta_get(store, INSTANCE_META_KEY).await? {
+        return Ok(id);
+    }
+    sqlx::query("INSERT OR IGNORE INTO meta (key, value) VALUES (?, lower(hex(randomblob(8))))")
+        .bind(INSTANCE_META_KEY)
+        .execute(store.sqlx())
+        .await?;
+    sqlx::query_scalar("SELECT value FROM meta WHERE key = ?")
+        .bind(INSTANCE_META_KEY)
+        .fetch_one(store.sqlx())
+        .await
+}
+
+const INSTANCE_META_KEY: &str = "instance_id";
+
+/// The alerts pushed since `since`, newest first.
+///
+/// # Errors
+///
+/// Returns an error if the query fails.
+pub async fn pushed_alerts_since(
+    store: &Store,
+    since: i64,
+    limit: i64,
+) -> sqlx::Result<Vec<PushedAlert>> {
+    sqlx::query_as::<_, PushedAlert>(
+        "SELECT id, monitor_id, severity, title, message, dedup_key, created_at \
+         FROM pushed_alerts WHERE created_at >= ? ORDER BY created_at DESC, id DESC LIMIT ?",
+    )
+    .bind(since)
+    .bind(limit)
+    .fetch_all(store.sqlx())
+    .await
+}
+
 /// An ad-hoc alert silence, created via `hora silence` or `POST /api/silence`.
 #[derive(Debug, sqlx::FromRow)]
 pub struct Silence {

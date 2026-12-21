@@ -406,6 +406,24 @@ pub async fn recent_incidents(store: &Store, limit: i64) -> sqlx::Result<Vec<Inc
     .await
 }
 
+/// Every incident that began or ended since `since`, newest first.
+///
+/// # Errors
+///
+/// Returns an error if the query fails.
+pub async fn incidents_since(store: &Store, since: i64, limit: i64) -> sqlx::Result<Vec<Incident>> {
+    sqlx::query_as::<_, Incident>(concat!(
+        "SELECT ",
+        incident_columns!(),
+        " FROM incidents WHERE started_at >= ?1 OR ended_at >= ?1 \
+         ORDER BY started_at DESC, id DESC LIMIT ?2"
+    ))
+    .bind(since)
+    .bind(limit)
+    .fetch_all(store.sqlx())
+    .await
+}
+
 /// One monitor's incidents still open or ended after `since` - one that began
 /// long before is part of the period too - newest first, at most `limit` (its
 /// own page: an indexed read of its rows only).

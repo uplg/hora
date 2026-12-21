@@ -128,12 +128,10 @@ pub(crate) async fn run(exec_dir: &Path, monitor: &Monitor, spec: &ExecSpec) -> 
         if matches!(waited, Ok(Ok(_))) {
             // Pipes still open after the grace: a descendant the plugin left
             // behind holds them (`sleep 30 &`), and would outlive every probe
-            // - one more per interval. Kill the group. Its id is still the
-            // group's: a pid stays reserved while it names a process group
-            // with members, and one of them holds our pipes. A descendant
-            // that closed them (a proper daemon) is left alone.
+            // - one more per interval. Kill the group. A descendant that
+            // closed them (a proper daemon) is left alone.
             if !drained && tokio::time::timeout(OUTPUT_GRACE, readers).await.is_err() {
-                group.kill_group();
+                group.kill_leftovers();
             }
             group.disarm();
         }
@@ -179,8 +177,10 @@ fn run_id() -> String {
 /// not finish. Disarmed once the plugin is reaped.
 ///
 /// Its process group (whose id is the plugin's pid) goes at once. A process
-/// that left it (`setsid`) is found by [`RUN_ENV`], on Linux, where another
-/// process's environment can be read. A plugin that finished may leave a daemon
+/// that left it (`setsid`) is found on Linux, where the other processes can be
+/// read: by its parents, up to the plugin, and by [`RUN_ENV`] in its
+/// environment. One that has lost both (`env -i` in a session of its own, its
+/// parent gone) escapes. A plugin that finished may leave a daemon
 /// behind on purpose (`check_by_ssh` and its shared connection): only the group
 /// is ever killed then.
 struct Descendants {
@@ -194,7 +194,15 @@ impl Descendants {
         if self.group.is_none() {
             return;
         }
+        // Before their parents die: orphans are init's.
+        #[cfg(target_os = "linux")]
+        let below = self
+            .group
+            .and_then(|id| i32::try_from(id).ok())
+            .map_or_default(linux::below);
         self.kill_group();
+        #[cfg(target_os = "linux")]
+        below.into_iter().for_each(linux::Target::kill);
         #[cfg(target_os = "linux")]
         {
             // On a thread of its own, not waited for: reading the environment
@@ -202,8 +210,24 @@ impl Descendants {
             let marker = format!("{RUN_ENV}={}", self.run);
             let _ = std::thread::Builder::new()
                 .name("exec-sweep".to_owned())
-                .spawn(move || kill_marked(marker.as_bytes()));
+                .spawn(move || linux::kill_marked(marker.as_bytes()));
         }
+    }
+
+    /// [`Self::kill_group`] once the plugin is reaped. The id is still the
+    /// group's while the group has members, and only then: with none left (the
+    /// one holding the pipes made its own session) it may name a new process,
+    /// which is not ours to kill.
+    fn kill_leftovers(&mut self) {
+        #[cfg(unix)]
+        if let Some(id) = self.group.and_then(|id| i32::try_from(id).ok())
+            && nix::sys::signal::kill(nix::unistd::Pid::from_raw(id), None)
+                != Err(nix::errno::Errno::ESRCH)
+        {
+            self.group = None;
+            return;
+        }
+        self.kill_group();
     }
 
     fn kill_group(&mut self) {
@@ -233,37 +257,123 @@ impl Drop for Descendants {
     }
 }
 
-/// Kill every process with `marker` in its environment. Looked for again
-/// until none is found, as one may start another meanwhile; a few times at
-/// most, since one stuck in the kernel stays listed after its `SIGKILL`.
+/// Finding a plugin's processes through `/proc`.
 #[cfg(target_os = "linux")]
-fn kill_marked(marker: &[u8]) {
-    for _ in 0..5 {
-        let mut found = false;
-        for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
-            let name = entry.file_name();
-            let Some(pid) = name.to_str().and_then(|name| name.parse::<i32>().ok()) else {
-                continue;
+mod linux {
+    use std::collections::HashSet;
+    use std::os::fd::OwnedFd;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
+
+    /// A process about to be killed, held by a descriptor where the kernel has
+    /// them (5.3): its id cannot pass to another one meanwhile.
+    pub(super) struct Target {
+        pid: Pid,
+        held: Option<OwnedFd>,
+    }
+
+    impl Target {
+        /// `None`: gone, or no longer what `still` looks for.
+        fn hold(pid: i32, still: impl Fn(i32) -> bool) -> Option<Self> {
+            let pid = Pid::from_raw(pid)?;
+            let held = match pidfd_open(pid, PidfdFlags::empty()) {
+                Ok(held) => Some(held),
+                Err(rustix::io::Errno::SRCH) => return None,
+                Err(_) => None,
             };
-            // Unreadable: another user's, or gone. A zombie's reads empty.
-            let Ok(environment) = std::fs::read(entry.path().join("environ")) else {
-                continue;
+            // Looked at once held, so it is this process that is judged.
+            still(pid.as_raw_nonzero().get()).then_some(Self { pid, held })
+        }
+
+        pub(super) fn kill(self) {
+            let _ = match self.held {
+                Some(held) => pidfd_send_signal(held, Signal::KILL),
+                None => rustix::process::kill_process(self.pid, Signal::KILL),
             };
-            if environment
-                .split(|byte| *byte == 0)
-                .any(|var| var == marker)
-            {
-                found = true;
-                let _ = nix::sys::signal::kill(
-                    nix::unistd::Pid::from_raw(pid),
-                    nix::sys::signal::Signal::SIGKILL,
-                );
+        }
+    }
+
+    fn pids() -> impl Iterator<Item = i32> {
+        std::fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+    }
+
+    fn proc_file(pid: i32, name: &str) -> PathBuf {
+        PathBuf::from(format!("/proc/{pid}/{name}"))
+    }
+
+    fn parent(pid: i32) -> Option<i32> {
+        let stat = std::fs::read(proc_file(pid, "stat")).ok()?;
+        // `pid (name) state parent ...`, and the name may hold anything.
+        let name_ends = stat.iter().rposition(|&byte| byte == b')')?;
+        let rest = std::str::from_utf8(&stat[name_ends + 1..]).ok()?;
+        rest.split_ascii_whitespace().nth(1)?.parse().ok()
+    }
+
+    /// Everything started by `root`, or by what it started.
+    pub(super) fn below(root: i32) -> Vec<Target> {
+        let parents: Vec<(i32, i32)> = pids().filter_map(|pid| Some((pid, parent(pid)?))).collect();
+        let mut family = HashSet::from([root]);
+        loop {
+            let known = family.len();
+            family.extend(
+                parents
+                    .iter()
+                    .filter(|(_, parent)| family.contains(parent))
+                    .map(|(pid, _)| *pid)
+                    .collect::<Vec<_>>(),
+            );
+            if family.len() == known {
+                break;
             }
         }
-        if !found {
-            return;
+        family
+            .iter()
+            .filter(|&&pid| pid != root)
+            .filter_map(|&pid| {
+                Target::hold(pid, |pid| {
+                    parent(pid).is_some_and(|up| family.contains(&up))
+                })
+            })
+            .collect()
+    }
+
+    /// Kill every process with `marker` in its environment, and what each
+    /// started. Looked for again until none is found, as one may start another
+    /// meanwhile; a few times at most, since one stuck in the kernel stays
+    /// listed after its `SIGKILL`.
+    pub(super) fn kill_marked(marker: &[u8]) {
+        // Unreadable: another user's, or gone. A zombie's reads empty.
+        let carries_it = |pid: i32| {
+            std::fs::read(proc_file(pid, "environ")).is_ok_and(|environment| {
+                environment
+                    .split(|byte| *byte == 0)
+                    .any(|var| var == marker)
+            })
+        };
+        for _ in 0..5 {
+            let mut found = false;
+            for pid in pids() {
+                if !carries_it(pid) {
+                    continue;
+                }
+                let below = below(pid);
+                if let Some(target) = Target::hold(pid, carries_it) {
+                    found = true;
+                    target.kill();
+                    below.into_iter().for_each(Target::kill);
+                }
+            }
+            if !found {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
-        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -596,7 +706,12 @@ mod tests {
                 fixture.dir.join(name).display()
             )
         };
-        fixture.script("stuck", &format!("{}sleep 60", daemon("stuck.pid")));
+        // A child in a session of its own, without the mark in its environment.
+        let bare = format!(
+            "env -i setsid sh -c 'echo $$ > {}; exec sleep 60' >/dev/null 2>&1 &\nsleep 0.3\n",
+            fixture.dir.join("bare.pid").display()
+        );
+        fixture.script("stuck", &format!("{}{bare}sleep 60", daemon("stuck.pid")));
         fixture.script("done", &format!("{}echo ok", daemon("done.pid")));
 
         let (stuck, done) = (exec_monitor(&["stuck"], 1), exec_monitor(&["done"], 5));
@@ -606,7 +721,7 @@ mod tests {
         );
         assert!(!stuck.is_up() && done.is_up(), "{:?}", done.error);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while alive("stuck.pid") {
+        while alive("stuck.pid") || alive("bare.pid") {
             assert!(
                 std::time::Instant::now() < deadline,
                 "it outlived the probe"

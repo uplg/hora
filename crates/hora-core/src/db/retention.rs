@@ -57,6 +57,8 @@ const PER_ID_META_PREFIXES: &[&str] = &[
     crate::alert_once::META_PREFIXES[4],
     crate::alert_once::META_PREFIXES[5],
     crate::scheduler::REMINDED_META_PREFIX,
+    crate::scheduler::RECOVERY_SENT_META_PREFIX,
+    crate::scheduler::MQTT_WAITED_META_PREFIX,
 ];
 
 /// Drop announcements whose expiry passed before `cutoff`.
@@ -300,14 +302,17 @@ pub async fn roll_up_recent(store: &Store, now: i64) -> sqlx::Result<()> {
 pub async fn downsample_daily(store: &Store, cutoff: i64) -> sqlx::Result<()> {
     // Days at or after the cutoff are a clock's that ran months ahead (see
     // `drop_future_hours`): not a floor, and rolled up again from the hourly
-    // buckets where those still hold as many checks.
+    // buckets where those still hold as many checks: whole days, down to the
+    // first one that cannot be made again for some monitor. The floor below is
+    // every monitor's, so a day dropped for one only would stay missing.
     let end = cutoff.div_euclid(86400) * 86400;
     let dropped = sqlx::query(
-        "DELETE FROM checks_daily WHERE day >= ? \
-         AND up_count + down_count + degraded_count <= ( \
-            SELECT COALESCE(SUM(h.up_count + h.down_count + h.degraded_count), 0) \
-            FROM checks_hourly AS h WHERE h.monitor_id = checks_daily.monitor_id \
-            AND h.hour >= checks_daily.day AND h.hour < checks_daily.day + 86400)",
+        "DELETE FROM checks_daily WHERE day >= ?1 AND day > COALESCE(( \
+            SELECT MAX(d.day) FROM checks_daily AS d WHERE d.day >= ?1 \
+            AND d.up_count + d.down_count + d.degraded_count > ( \
+                SELECT COALESCE(SUM(h.up_count + h.down_count + h.degraded_count), 0) \
+                FROM checks_hourly AS h WHERE h.monitor_id = d.monitor_id \
+                AND h.hour >= d.day AND h.hour < d.day + 86400)), -1)",
     )
     .bind(end)
     .execute(store.sqlx())
@@ -857,7 +862,11 @@ pub(super) async fn delete_orphans(
     for (id, tables) in &orphans {
         let key = format!("{ORPHAN_META_PREFIX}{id}");
         let since = missing_since.get(id).copied();
-        let expired = since.is_some_and(|since| now - since >= ORPHAN_GRACE_SECS);
+        // Counted from its last check if that is later: a board that starts
+        // with an old date marks it as missing since then, and would delete it
+        // as soon as the clock is set.
+        let last = super::last_check_time(store, id).await?.unwrap_or(0);
+        let expired = since.is_some_and(|since| now - since.max(last) >= ORPHAN_GRACE_SECS);
         if purge || expired {
             if tables.contains(&CHECKS.table) {
                 let ids = serde_json::to_string(&[id])?;

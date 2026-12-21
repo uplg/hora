@@ -246,9 +246,14 @@ async fn print_probe_report(
         // plaintext first, proxied ones go through their proxy.
         match hora_core::cert::inspect_monitor(monitor).await {
             Ok(cert) => println!(
-                "  cert      {} (expires {})",
+                "  cert      {} (expires {}){}",
                 cert_left_phrase(cert.not_after - jiff::Timestamp::now().as_second()),
-                format_date(cert.not_after)
+                format_date(cert.not_after),
+                if cert.proven {
+                    ""
+                } else {
+                    " - too old for the server to prove it holds its key"
+                }
             ),
             Err(err) => println!("  cert      could not read certificate: {err}"),
         }

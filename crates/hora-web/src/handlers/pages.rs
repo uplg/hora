@@ -660,6 +660,11 @@ pub(crate) async fn history_atom(
         &monitor_names(config),
         &base_url,
         &config.page.title,
+        &hora_core::db::instance_id(&state.store).await?,
+        match &audience {
+            Audience::Group(group) => Some(group),
+            _ => None,
+        },
     );
     Ok((
         [(header::CONTENT_TYPE, "application/atom+xml; charset=utf-8")],

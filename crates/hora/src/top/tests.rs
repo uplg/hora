@@ -476,8 +476,9 @@ async fn top_reads_what_the_real_api_serves() {
         web.p95.expect("p95"),
         web.p99.expect("p99"),
     );
-    assert!((40..=80).contains(&p50), "{p50}");
-    assert!(p50 <= p95 && p95 <= p99 && p99 <= 80, "{p50} {p95} {p99}");
+    // As the histogram's buckets round them.
+    assert!((40..=85).contains(&p50), "{p50}");
+    assert!(p50 <= p95 && p95 <= p99 && p99 <= 85, "{p50} {p95} {p99}");
     // The trouble panel: why a monitor is not up.
     let api = summary
         .monitors

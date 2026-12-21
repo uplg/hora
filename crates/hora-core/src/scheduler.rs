@@ -105,6 +105,13 @@ struct OwedRecovery {
     checked: i64,
 }
 
+impl OwedRecovery {
+    /// What a restart has to know of it: the incident, and since when.
+    fn first_sent(self) -> (i64, i64) {
+        (self.incident, self.since)
+    }
+}
+
 /// How long a recovery is sent again to the channels that refused it.
 const RECOVERY_RETRY_SECS: i64 = crate::SECONDS_PER_DAY;
 
@@ -325,6 +332,16 @@ fn reminded_key(monitor_id: &str) -> String {
 /// `meta` key prefix of [`reminded_key`], swept with the monitor's rows.
 pub(crate) const REMINDED_META_PREFIX: &str = "reminded:";
 
+/// `meta` key prefix of when a monitor's last recovery was first sent, as
+/// `<incident> <unix seconds>`, while some channel has not taken it. Swept with
+/// the monitor's rows.
+pub(crate) const RECOVERY_SENT_META_PREFIX: &str = "recovery_sent:";
+
+/// `meta` key prefix of how long an MQTT monitor has been listening without a
+/// message, as `<seconds> <topic>` (see [`crate::mqtt::Check::waited`]).
+/// Swept with the monitor's rows.
+pub(crate) const MQTT_WAITED_META_PREFIX: &str = "mqtt_waited:";
+
 /// The longest a push monitor goes between two looks at its heartbeats.
 const PUSH_EVALUATION_MAX: std::time::Duration = std::time::Duration::from_mins(1);
 
@@ -471,10 +488,14 @@ async fn run(
     let mut mqtt_check = match &monitor.spec {
         MonitorKind::Mqtt(spec) => Some(
             mqtt.check(spec)
-                .with_grace(crate::mqtt::grace(monitor.interval_secs, spec)),
+                .with_grace(crate::mqtt::grace(monitor.interval_secs, spec))
+                .with_waited(load_mqtt_waited(&store, &monitor.id, &spec.topic).await),
         ),
         _ => None,
     };
+    let mut waited_saved = mqtt_check
+        .as_ref()
+        .map_or_default(crate::mqtt::Check::waited);
 
     loop {
         if let Some(push) = heartbeat.as_mut() {
@@ -500,7 +521,7 @@ async fn run(
         // No outcome means a push monitor still inside its first expected
         // window (or a read error), or an MQTT monitor whose connection is
         // still settling: status stays unknown, nothing to react to.
-        let Some(outcome) = tick_outcome(
+        let outcome = tick_outcome(
             &client,
             &store,
             &monitor,
@@ -509,8 +530,14 @@ async fn run(
             mqtt_check.as_mut(),
             &connectivity,
         )
-        .await
-        else {
+        .await;
+        if let Some(check) = &mqtt_check
+            && worth_saving(waited_saved, check.waited())
+        {
+            waited_saved = check.waited();
+            save_mqtt_waited(&store, &monitor.id, check.topic(), waited_saved).await;
+        }
+        let Some(outcome) = outcome else {
             continue;
         };
 
@@ -528,6 +555,7 @@ async fn run(
 
         let (threshold, alert_on_degraded) = alert_settings(&config, &monitor.id);
         let reminded = state.reminded;
+        let recovery = state.recovery.map(OwedRecovery::first_sent);
         let remind_every = monitor.repeat_alert_secs(&config.borrow().alerts);
         // A maintenance window (the config's, one planned through the API,
         // one a peer announced) or an ad-hoc silence (`hora silence`, POST
@@ -634,32 +662,37 @@ async fn run(
                 state.local_only_asked = local_only.then_some(now);
                 state.announce_checked = Some(now);
                 state.reminded = Some(now);
-            } else if state.reannounce_due(jiff::Timestamp::now().as_second(), reannounce_secs) {
+            } else if let Some(incident) = open_incident
+                && let now = jiff::Timestamp::now().as_second()
+                && state.reannounce_due(now, reannounce_secs)
+                && {
+                    // Part of the condition: a down that was delivered leaves
+                    // the tick to the two branches below. At an interval as
+                    // long as `reannounce_secs`, this look is due every time.
+                    state.announce_checked = Some(now);
+                    unannounced(&store, &monitor.id, incident).await
+                }
+            {
                 // Not delivered: every channel failed, or dropped it - said
                 // again, on the same incident, for as long as the outage
                 // lasts.
-                state.announce_checked = Some(jiff::Timestamp::now().as_second());
-                if let Some(incident) = open_incident
-                    && unannounced(&store, &monitor.id, incident).await
-                {
-                    warn!(monitor = %monitor.id, "down still unannounced: sending it again");
-                    let snapshot = config.borrow().clone();
-                    let local_only = confirm_down(
-                        &snapshot,
-                        &store,
-                        &confirm_client,
-                        &alerts,
-                        &monitor,
-                        &outcome,
-                        &mut open_incident,
-                        true,
-                    )
-                    .await;
-                    let now = jiff::Timestamp::now().as_second();
-                    state.local_only_asked = local_only.then_some(now);
-                    state.announce_checked = Some(now);
-                    state.reminded = Some(now);
-                }
+                warn!(monitor = %monitor.id, "down still unannounced: sending it again");
+                let snapshot = config.borrow().clone();
+                let local_only = confirm_down(
+                    &snapshot,
+                    &store,
+                    &confirm_client,
+                    &alerts,
+                    &monitor,
+                    &outcome,
+                    &mut open_incident,
+                    true,
+                )
+                .await;
+                let now = jiff::Timestamp::now().as_second();
+                state.local_only_asked = local_only.then_some(now);
+                state.announce_checked = Some(now);
+                state.reminded = Some(now);
             } else if state.reask_due(jiff::Timestamp::now().as_second()) {
                 let snapshot = config.borrow().clone();
                 let still_local = reconfirm_local_down(
@@ -722,11 +755,16 @@ async fn run(
             // alert stays silent (nothing was announced going down).
             let incident = state.ended.take();
             let degraded = std::mem::take(&mut state.degraded_said);
-            send_recovery(&alerts, &monitor, incident, degraded);
             let now = jiff::Timestamp::now().as_second();
+            // Sent before a restart already: it is given up a day after that.
+            let since = match incident {
+                Some(incident) => recovery_sent(&store, &monitor.id, incident).await,
+                None => None,
+            };
+            send_recovery(&alerts, &monitor, incident, degraded);
             state.recovery = incident.map(|incident| OwedRecovery {
                 incident,
-                since: now,
+                since: since.unwrap_or(now),
                 checked: now,
             });
             state.level = AlertLevel::Healthy;
@@ -738,9 +776,18 @@ async fn run(
             let incident = owed.incident;
             match db::recovery_owed(&store, incident).await {
                 Ok(Some(channels)) if !channels.is_empty() => {
+                    let loaded = config
+                        .borrow()
+                        .channels
+                        .iter()
+                        .any(|channel| channels.iter().any(|owed| owed == channel.name()));
                     if now - owed.since < RECOVERY_RETRY_SECS {
-                        warn!(monitor = %monitor.id, "recovery not taken by {}: sending it again", channels.join(", "));
-                        send_recovery(&alerts, &monitor, Some(incident), false);
+                        // Removed, renamed or faulty: nothing to send to for
+                        // now, and it may be back within the day.
+                        if loaded {
+                            warn!(monitor = %monitor.id, "recovery not taken by {}: sending it again", channels.join(", "));
+                            send_recovery(&alerts, &monitor, Some(incident), false);
+                        }
                     } else {
                         // Written down: a restart must not announce it weeks
                         // later to a channel that works again.
@@ -762,6 +809,10 @@ async fn run(
         alert_state.set(state);
         if state.reminded != reminded {
             save_reminded(&store, &monitor.id, state.reminded).await;
+        }
+        let owed = state.recovery.map(OwedRecovery::first_sent);
+        if owed != recovery {
+            save_recovery_sent(&store, &monitor.id, owed).await;
         }
         if let Some(push) = heartbeat.as_mut() {
             push.plan(&outcome, state == AlertState::default());
@@ -838,8 +889,16 @@ async fn resume(
     } else {
         match db::incident_owing_recovery(store, id).await {
             Ok(Some(incident)) => {
-                state = AlertState::resumed_down(threshold);
-                state.outage_ended(Some(incident));
+                let sent = recovery_sent(store, id, incident).await;
+                if sent.is_some_and(|sent| now - sent >= RECOVERY_RETRY_SECS) {
+                    // Tried for a day, or stopped for weeks since: no news.
+                    if let Err(err) = db::forget_recovery(store, incident).await {
+                        warn!(monitor = %id, "cannot record that the recovery is given up: {err:#}");
+                    }
+                } else {
+                    state = AlertState::resumed_down(threshold);
+                    state.outage_ended(Some(incident));
+                }
             }
             Ok(None) => {}
             Err(err) => error!(monitor = %id, "cannot tell whether a recovery is owed: {err:#}"),
@@ -872,6 +931,66 @@ async fn save_reminded(store: &Store, monitor_id: &str, reminded: Option<i64>) {
     };
     if let Err(err) = saved {
         warn!(monitor = %monitor_id, "cannot keep the reminder time: {err:#}");
+    }
+}
+
+/// When the recovery of `incident` was first sent, if it was.
+async fn recovery_sent(store: &Store, monitor_id: &str, incident: i64) -> Option<i64> {
+    let key = format!("{RECOVERY_SENT_META_PREFIX}{monitor_id}");
+    let recorded = db::meta_get(store, &key).await.ok().flatten()?;
+    let (of, at) = recorded.split_once(' ')?;
+    (of.parse() == Ok(incident)).then(|| at.parse().ok())?
+}
+
+/// Keep (or forget) what [`recovery_sent`] reads. A write error costs at most
+/// a recovery tried for longer.
+async fn save_recovery_sent(store: &Store, monitor_id: &str, sent: Option<(i64, i64)>) {
+    let key = format!("{RECOVERY_SENT_META_PREFIX}{monitor_id}");
+    let saved = match sent {
+        Some((incident, at)) => db::meta_set(store, &key, &format!("{incident} {at}")).await,
+        None => db::meta_delete(store, &key).await,
+    };
+    if let Err(err) = saved {
+        warn!(monitor = %monitor_id, "cannot keep when the recovery was sent: {err:#}");
+    }
+}
+
+/// How long the topic had been listened to in vain when Hora stopped. Another
+/// topic's wait says nothing of this one.
+async fn load_mqtt_waited(store: &Store, monitor_id: &str, topic: &str) -> std::time::Duration {
+    let key = format!("{MQTT_WAITED_META_PREFIX}{monitor_id}");
+    db::meta_get(store, &key)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|recorded| {
+            let (secs, of) = recorded.split_once(' ')?;
+            (of == topic).then(|| secs.parse().ok())?
+        })
+        .map_or_default(std::time::Duration::from_secs)
+}
+
+/// Whether the wait moved enough to be written down: by a minute, or back to
+/// nothing.
+fn worth_saving(saved: std::time::Duration, waited: std::time::Duration) -> bool {
+    saved != waited
+        && (waited.is_zero() || saved.abs_diff(waited) >= std::time::Duration::from_mins(1))
+}
+
+async fn save_mqtt_waited(
+    store: &Store,
+    monitor_id: &str,
+    topic: &str,
+    waited: std::time::Duration,
+) {
+    let key = format!("{MQTT_WAITED_META_PREFIX}{monitor_id}");
+    let saved = if waited.is_zero() {
+        db::meta_delete(store, &key).await
+    } else {
+        db::meta_set(store, &key, &format!("{} {topic}", waited.as_secs())).await
+    };
+    if let Err(err) = saved {
+        warn!(monitor = %monitor_id, "cannot keep how long the topic was waited for: {err:#}");
     }
 }
 
@@ -1003,8 +1122,11 @@ async fn confirm_down(
     // as it would without the feature.
     let verdict = ask_peers(store, confirm_client, config, monitor, *open_incident).await;
     let local_only = verdict.as_ref().is_some_and(|verdict| verdict.local_only);
-    if local_only {
-        record_routing(store, monitor, *open_incident, true).await;
+    // Written too when an earlier try on this incident was local-only and this
+    // one is not: a restart would take it for local-only still, ask the peers
+    // again and send a second down.
+    if local_only || recorded_local_only(store, *open_incident).await {
+        record_routing(store, monitor, *open_incident, local_only).await;
     }
 
     // The coalescer groups on the *configured* upstreams: in a cascade this
@@ -1113,6 +1235,16 @@ async fn ask_peers(
         }
     }
     verdict
+}
+
+/// Whether the incident is on record as local-only. A read error says no.
+async fn recorded_local_only(store: &Store, open_incident: Option<i64>) -> bool {
+    match open_incident {
+        Some(incident) => db::incident_local_only(store, incident)
+            .await
+            .is_ok_and(|recorded| recorded == Some(true)),
+        None => false,
+    }
 }
 
 /// Persist how the incident's down was routed (see
@@ -1468,7 +1600,8 @@ async fn fire_burn_alert(
         match db::daily_all(store, slo::window_start(window_days, now), now).await {
             Ok(daily) => {
                 let days = daily.get(&monitor.id).map_or_default(Vec::as_slice);
-                let remaining = slo::remaining_from_days(days, window_days, slo_bp, now);
+                let remaining =
+                    slo::remaining_from_days(days, window_days, slo_bp, monitor.interval_secs, now);
                 slo::exhausted_in_secs(remaining, burn_x10, slo_bp)
             }
             Err(_) => None,
@@ -2303,6 +2436,37 @@ mod tests {
         task.abort();
     }
 
+    /// Checked every ten minutes or more, a monitor has a look at its down's
+    /// delivery due at every check: it must not take the reminder's place.
+    #[tokio::test]
+    async fn a_look_due_at_every_check_does_not_hold_reminders_back() {
+        let port = closed_port().await;
+        let mut config = tcp_config(port);
+        config.alerts.repeat_alert_secs = 2;
+        let store = Store::in_memory().await;
+        let (_config_tx, config_rx) = watch::channel(Arc::new(config));
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (alerts_tx, mut alerts_rx) = mpsc::unbounded_channel();
+        let cell = AlertCell::default();
+        let task = task_reannouncing(0, &store, &config_rx, &alerts_tx, &cell, &shutdown_rx, 0);
+        assert_eq!(
+            next_alert(&mut alerts_rx, Duration::from_secs(5)).await,
+            Some(("down", "svc".to_owned()))
+        );
+        // Taken by a channel: nothing to send again.
+        let incident = db::find_open_incident(&store, "svc").await.unwrap();
+        db::mark_incident_taken(&store, incident.unwrap(), "hook")
+            .await
+            .unwrap();
+        let mut next = next_alert(&mut alerts_rx, Duration::from_secs(5)).await;
+        while next == Some(("down", "svc".to_owned())) {
+            // Looked at before it was marked.
+            next = next_alert(&mut alerts_rx, Duration::from_secs(5)).await;
+        }
+        assert_eq!(next, Some(("reminder", "svc".to_owned())));
+        task.abort();
+    }
+
     #[tokio::test]
     async fn restarted_monitor_task_keeps_its_alert_state() {
         let store = Store::in_memory().await;
@@ -2996,10 +3160,13 @@ mod tests {
             &AlertCell::default(),
             &shutdown_rx,
         );
-        // Healthy and looked at once (the first look is phase-shifted by
-        // under a second for this id), before its deadline.
-        tokio::time::sleep(Duration::from_millis(1200)).await;
-        assert_eq!(reads(&store), 1);
+        // Healthy and looked at once, on its phase, before its deadline. What
+        // follows proves nothing looked again meanwhile.
+        let waiting = std::time::Instant::now();
+        while reads(&store) == 0 {
+            assert!(waiting.elapsed() < Duration::from_secs(5), "never looked");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let began = std::time::Instant::now();
         let alert = loop {
             db::insert_push(&store, "job", CheckStatus::Down, None, Some("failed"))
@@ -3165,6 +3332,81 @@ mod tests {
         // The quiet channel is still owed its recovery.
         let owed = db::recovery_owed(&store, incident).await.unwrap();
         assert_eq!(owed, Some(vec!["quiet".to_owned()]));
+    }
+
+    /// Local-only at first and taken by nobody, then sent again as a real down:
+    /// a restart must not take it for local-only, and send it a third time.
+    #[tokio::test]
+    async fn a_down_sent_again_as_a_real_one_is_recorded_so() {
+        let config = tcp_config(1);
+        let store = Store::in_memory().await;
+        let incident = db::insert_incident_start(&store, "svc", None, None, None, &[], None, None)
+            .await
+            .unwrap();
+        db::set_incident_local_only(&store, incident, true)
+            .await
+            .unwrap();
+        let (alerts, _inbox) = mpsc::unbounded_channel();
+        let local_only = confirm_down(
+            &config,
+            &store,
+            &crate::http::client(None).unwrap(),
+            &alerts,
+            &config.monitors[0],
+            &Outcome::down(probe::FailureKind::ConnectionFailed, "refused".to_owned()),
+            &mut Some(incident),
+            true,
+        )
+        .await;
+        assert!(!local_only, "no peer sees it up");
+        let recorded = db::incident_local_only(&store, incident).await.unwrap();
+        assert_eq!(recorded, Some(false));
+    }
+
+    /// A recovery is tried for a day in all, restarts included; one never sent
+    /// (held back by a silence) still is, however old.
+    #[tokio::test]
+    async fn a_recovery_is_given_up_across_restarts() {
+        let config = Arc::new(tcp_config(1));
+        let monitor = &config.monitors[0];
+        let (_config_tx, config_rx) = watch::channel(Arc::clone(&config));
+        let store = Store::in_memory().await;
+        let incident = db::insert_incident_start(&store, "svc", None, None, None, &[], None, None)
+            .await
+            .unwrap();
+        db::mark_incident_taken(&store, incident, "hook")
+            .await
+            .unwrap();
+        db::update_incident_end(&store, incident).await.unwrap();
+        let (alerts, _inbox) = mpsc::unbounded_channel();
+        let resumed = async || resume(&store, &alerts, &config_rx, monitor, None).await;
+        assert_eq!(resumed().await.ended, Some(incident), "never sent");
+
+        let now = jiff::Timestamp::now().as_second();
+        save_recovery_sent(&store, "svc", Some((incident, now - 3600))).await;
+        assert_eq!(resumed().await.ended, Some(incident), "an hour old");
+        // Another incident's says nothing of this one.
+        let long_ago = now - RECOVERY_RETRY_SECS;
+        save_recovery_sent(&store, "svc", Some((incident + 1, long_ago))).await;
+        assert_eq!(resumed().await.ended, Some(incident));
+        save_recovery_sent(&store, "svc", Some((incident, long_ago))).await;
+        assert_eq!(resumed().await, AlertState::default(), "given up");
+        let owed = db::recovery_owed(&store, incident).await.unwrap();
+        assert_eq!(owed, Some(Vec::new()));
+    }
+
+    /// How long a topic was waited for outlives a restart, for that topic.
+    #[tokio::test]
+    async fn the_wait_for_a_topic_outlives_a_restart() {
+        let store = Store::in_memory().await;
+        let waited = Duration::from_secs(5_000);
+        save_mqtt_waited(&store, "m", "site a/temp", waited).await;
+        assert_eq!(load_mqtt_waited(&store, "m", "site a/temp").await, waited);
+        assert!(load_mqtt_waited(&store, "m", "other").await.is_zero());
+        save_mqtt_waited(&store, "m", "site a/temp", Duration::ZERO).await;
+        assert!(load_mqtt_waited(&store, "m", "site a/temp").await.is_zero());
+        assert!(!worth_saving(waited, waited + Duration::from_secs(5)));
+        assert!(worth_saving(waited, Duration::ZERO));
     }
 
     /// The upstream pushed `status=down` once and alerted: it is the cause,

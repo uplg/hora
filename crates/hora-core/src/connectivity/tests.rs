@@ -69,6 +69,7 @@ async fn an_offline_host_blames_no_target_on_the_internet() {
     let store = Store::in_memory().await;
     let (node, references, _tx) = node(config(""), &store);
     references.answer.store(true, Ordering::SeqCst);
+    assert!(!node.is_offline().await);
     // Online: a dead target is a dead target.
     assert!(!excused(&node, "web", TIMEOUT).await);
 
@@ -114,7 +115,7 @@ async fn switched_off_it_asks_nobody() {
     let (node, references, _tx) = node(config("[connectivity]\ncheck = false"), &store);
     assert!(!excused(&node, "web", TIMEOUT).await);
     assert!(!node.is_offline().await);
-    assert_eq!(node.hold(0, 60, 0).await, None);
+    assert_eq!(node.hold(None, 0, 60, 0).await, None);
     let monitor = node.config.borrow().find_monitor("web").unwrap().clone();
     node.reached(&monitor, Instant::now()).await;
     assert_eq!(references.asked.load(Ordering::SeqCst), 0);
@@ -190,20 +191,23 @@ async fn a_heartbeat_due_while_offline_is_waited_for() {
     let (node, references, _tx) = node(config(""), &store);
     let now = jiff::Timestamp::now().as_second();
     references.answer.store(true, Ordering::SeqCst);
-    assert_eq!(node.hold(now, 600, now).await, None);
+    assert_eq!(node.hold(None, now, 600, now).await, None);
 
     references.answer.store(false, Ordering::SeqCst);
     later(&node);
     // Offline is only found out by this look, after the deadline.
-    assert!(node.hold(now - 60, 600, now).await.is_some());
-    assert_eq!(node.hold(now - 3600, 600, now).await, None);
+    assert!(node.hold(None, now - 60, 600, now).await.is_some());
+    assert_eq!(node.hold(None, now - 3600, 600, now).await, None);
 
     references.answer.store(true, Ordering::SeqCst);
     later(&node);
     node.is_offline().await;
-    let until = node.hold(now, 600, now).await.expect("one more interval");
+    let until = node
+        .hold(None, now, 600, now)
+        .await
+        .expect("one more interval");
     assert!((now + 600..=now + 605).contains(&until));
-    assert_eq!(node.hold(now, 600, until + 1).await, None);
+    assert_eq!(node.hold(None, now, 600, until + 1).await, None);
 }
 
 /// Through the monitor's own judgement: no miss recorded, no outcome.
@@ -298,4 +302,57 @@ fn the_references_are_validated() {
     ] {
         assert!(load(bad).is_err(), "{bad}");
     }
+}
+
+/// Asking references that never answered cannot change the verdict: the failed
+/// check, and the peer that waits for it, are not made to wait.
+#[tokio::test]
+async fn references_that_never_answered_are_not_waited_for() {
+    let store = Store::in_memory().await;
+    let (node, references, _tx) = node(config(""), &store);
+    assert!(!excused(&node, "web", TIMEOUT).await);
+    assert_eq!(references.asked.load(Ordering::SeqCst), 0);
+}
+
+/// Another list of references during a spell does not end it: only an answer
+/// does, from the new ones or from those it began on.
+#[tokio::test]
+async fn a_changed_list_does_not_end_a_spell() {
+    let store = Store::in_memory().await;
+    let (node, references, tx) = node(config(""), &store);
+    references.answer.store(true, Ordering::SeqCst);
+    assert!(!node.is_offline().await);
+    references.answer.store(false, Ordering::SeqCst);
+    later(&node);
+    assert!(node.is_offline().await);
+    let since = node.offline_since();
+
+    tx.send_replace(config("[connectivity]\ntargets = [\"192.0.2.1:443\"]"));
+    later(&node);
+    assert!(excused(&node, "web", TIMEOUT).await);
+    assert_eq!(node.offline_since(), since);
+    references.answer.store(true, Ordering::SeqCst);
+    later(&node);
+    assert!(!node.is_offline().await);
+    assert!(
+        node.state().last.is_some(),
+        "a spell that ended, told as such"
+    );
+}
+
+/// A job that got through during the spell does not need the internet to: when
+/// it stops, it is missed.
+#[tokio::test]
+async fn a_heartbeat_that_comes_in_while_offline_is_not_excused_later() {
+    let store = Store::in_memory().await;
+    let (node, references, _tx) = node(config(""), &store);
+    references.answer.store(true, Ordering::SeqCst);
+    assert!(!node.is_offline().await);
+    references.answer.store(false, Ordering::SeqCst);
+    later(&node);
+    assert!(node.is_offline().await);
+    let since = node.offline_since().expect("offline");
+    let late = since + 100;
+    assert!(node.hold(Some(since - 5), late, 60, late).await.is_some());
+    assert_eq!(node.hold(Some(since + 30), late, 60, late).await, None);
 }

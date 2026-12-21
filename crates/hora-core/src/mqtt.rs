@@ -294,7 +294,8 @@ pub struct Grace {
 /// one interval, or `max_age_secs` when that is shorter: a broker that does
 /// not answer must not hide behind a topic published once a day. The first
 /// message gets `max_age_secs` when set - how rarely the topic may be
-/// published, whatever the interval it is read at - and one interval without.
+/// published, whatever the interval it is read at - and one interval without:
+/// once per message, not per connection (see [`Check::waited`]).
 #[must_use]
 pub fn grace(interval_secs: u64, spec: &MqttSpec) -> Grace {
     let message = spec.max_age_secs.unwrap_or(interval_secs);
@@ -421,7 +422,57 @@ pub struct Check<'a> {
     /// or a reload is replacing it.
     missing_since: Option<Instant>,
     cache: Option<ContentCache>,
+    /// How long the topic has been listened to in vain since its last message,
+    /// over every connection: a grace that began anew with each of them would
+    /// never end for a dead publisher behind a broker restarted every night.
+    wait: Wait,
 }
+
+/// How long a topic has been listened to in vain.
+#[derive(Clone, Copy, Debug, Default)]
+struct Wait {
+    waited: Duration,
+    /// The last look that found nothing to judge.
+    at: Option<Instant>,
+}
+
+impl Wait {
+    fn until(self, now: Instant) -> Duration {
+        self.at.map_or(self.waited, |at| {
+            self.waited + now.saturating_duration_since(at)
+        })
+    }
+
+    /// `grace`, less what was waited for already.
+    fn left(self, grace: Grace, now: Instant) -> Grace {
+        if self.until(now) < grace.message {
+            return grace;
+        }
+        Grace {
+            message: grace.connection.min(RETAINED_WITHIN),
+            ..grace
+        }
+    }
+
+    /// Go on from the verdict of a look at `now`, `None` when there was nothing
+    /// to judge.
+    fn looked(&mut self, now: Instant, grace: Grace, verdict: Option<&Outcome>) {
+        self.waited = match verdict.map(|outcome| outcome.reason) {
+            None => self.until(now),
+            // Too long already: the next connection does not start over.
+            Some(Some(FailureKind::NoMessage)) => self.until(now).max(grace.message),
+            // Says nothing of the topic.
+            Some(Some(FailureKind::ConnectionFailed)) => self.waited,
+            // A message was read.
+            Some(_) => Duration::ZERO,
+        };
+        self.at = verdict.is_none().then_some(now);
+    }
+}
+
+/// How long a retained message takes to come after a (re)connect: all that is
+/// waited for once the topic has used up its grace.
+const RETAINED_WITHIN: Duration = Duration::from_secs(10);
 
 impl MqttHub {
     /// An evaluator kept for the lifetime of one monitor task.
@@ -433,6 +484,7 @@ impl MqttHub {
             grace: Grace::default(),
             missing_since: None,
             cache: None,
+            wait: Wait::default(),
         }
     }
 
@@ -450,6 +502,24 @@ impl Check<'_> {
     pub fn with_grace(mut self, grace: Grace) -> Self {
         self.grace = grace;
         self
+    }
+
+    /// Go on from what an earlier run had [waited](Self::waited).
+    #[must_use]
+    pub fn with_waited(mut self, waited: Duration) -> Self {
+        self.wait.waited = waited;
+        self
+    }
+
+    /// How long the topic has been listened to without a message.
+    #[must_use]
+    pub fn waited(&self) -> Duration {
+        self.wait.waited
+    }
+
+    #[must_use]
+    pub fn topic(&self) -> &str {
+        &self.spec.topic
     }
 
     /// Evaluate the latest message; only unchanged JSON content is memoized.
@@ -483,7 +553,10 @@ impl Check<'_> {
         let now = Instant::now();
         if let Some(state) = state {
             self.missing_since = None;
-            return state.outcome(self.spec, now, self.grace, &mut self.cache);
+            let grace = self.wait.left(self.grace, now);
+            let outcome = state.outcome(self.spec, now, grace, &mut self.cache);
+            self.wait.looked(now, self.grace, outcome.as_ref());
+            return outcome;
         }
         // A reload takes the old connection down before it opens the new one:
         // that is ours, not an outage of the broker.
@@ -1027,6 +1100,43 @@ mod tests {
         assert!(check.verdict().is_none(), "connecting");
         hub.brokers.write().unwrap().clear();
         assert!(check.verdict().is_none(), "replaced again");
+    }
+
+    /// A publisher that died is found out even if no connection lasts as long
+    /// as the topic's grace.
+    #[test]
+    fn the_wait_for_a_message_does_not_start_over_with_each_connection() {
+        let mut spec = spec();
+        spec.max_age_secs = Some(900);
+        let grace = grace(60, &spec);
+        let down = |kind| Outcome::down(kind, String::new());
+        let (cut, silent) = (
+            down(FailureKind::ConnectionFailed),
+            down(FailureKind::NoMessage),
+        );
+        let mut wait = Wait::default();
+        let mut now = Instant::now();
+        // Connected for five minutes at a time, seen cut off in between.
+        for _ in 0..3 {
+            assert_eq!(wait.left(grace, now), grace);
+            for _ in 0..6 {
+                wait.looked(now, grace, None);
+                now += Duration::from_mins(1);
+            }
+            wait.looked(now, grace, Some(&cut));
+        }
+        wait.looked(now, grace, None);
+        now += Duration::from_mins(1);
+        let left = wait.left(grace, now);
+        assert_eq!(left.message, RETAINED_WITHIN, "only a retained one now");
+        assert_eq!(left.connection, grace.connection);
+        // Judged silent, it stays so on the next connection.
+        wait.looked(now, grace, Some(&silent));
+        wait.looked(now, grace, Some(&cut));
+        assert_eq!(wait.left(grace, now).message, RETAINED_WITHIN);
+        // A message settles it, whatever it says.
+        wait.looked(now, grace, Some(&down(FailureKind::Content)));
+        assert_eq!(wait.left(grace, now), grace);
     }
 
     #[test]

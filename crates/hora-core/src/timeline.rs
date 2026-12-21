@@ -80,18 +80,10 @@ pub struct Sources {
 ///
 /// Returns an error if any query fails.
 pub async fn fetch(store: &Store, since: i64, limit: i64) -> crate::db::Result<Sources> {
-    let mut incidents = db::recent_incidents(store, limit).await?;
-    incidents.retain(|incident| {
-        incident.started_at >= since || incident.ended_at.is_some_and(|ended| ended >= since)
-    });
     Ok(Sources {
-        incidents,
+        incidents: db::incidents_since(store, since, limit).await?,
         events: db::events_since(store, since).await?,
-        alerts: {
-            let mut alerts = db::recent_pushed_alerts(store, limit).await?;
-            alerts.retain(|alert| alert.created_at >= since);
-            alerts
-        },
+        alerts: db::pushed_alerts_since(store, since, limit).await?,
         announcements: db::announcements_since(store, since).await?,
         silences: db::silences_since(store, since).await?,
         maintenance: db::maintenance_windows_since(store, since).await?,

@@ -113,7 +113,9 @@ async fn an_edit_made_during_the_start_is_applied() {
     assert_eq!(change(&mut reloader).await, "two");
 
     let mut unchanged = quick(start(&path, "two".to_owned()));
-    let quiet = tokio::time::timeout(Duration::from_millis(400), unchanged.next_change()).await;
+    // Long next to the wait of this very reloader, whatever it becomes.
+    let wait = unchanged.quiet * 8;
+    let quiet = tokio::time::timeout(wait, unchanged.next_change()).await;
     assert!(quiet.is_err(), "nothing changed, nothing to apply");
 }
 

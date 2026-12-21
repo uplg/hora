@@ -172,6 +172,17 @@ pub fn convert_kuma_to_hora(json_str: &str) -> Result<String> {
         .filter_map(|group| group.id("id").map(|id| (id, group)))
         .collect();
 
+    let converted = convert_all(&backup, &groups, false);
+    // Each entry loads on its own. What two of them may not have in common (a
+    // Kuma token that is another's id) shows only together: then each is tried
+    // with the ones before it, which is slower.
+    Ok(match refusal(&converted) {
+        None => converted,
+        Some(_) => convert_all(&backup, &groups, true),
+    })
+}
+
+fn convert_all(backup: &KumaBackup, groups: &HashMap<i64, KumaMonitor>, together: bool) -> String {
     let mut out = String::new();
     out.push_str(
         "# Imported from Uptime Kuma\n# Review and adjust as needed\n\
@@ -186,10 +197,17 @@ pub fn convert_kuma_to_hora(json_str: &str) -> Result<String> {
         if monitor.is_group() {
             continue; // Folders become `group = "..."` on their children.
         }
-        convert_monitor(&mut out, &monitor, idx, &groups, &mut ids, &mut kuma_tokens);
+        convert_monitor(
+            &mut out,
+            &monitor,
+            idx,
+            groups,
+            &mut ids,
+            &mut kuma_tokens,
+            together,
+        );
     }
-
-    Ok(out)
+    out
 }
 
 fn convert_monitor(
@@ -199,6 +217,7 @@ fn convert_monitor(
     groups: &HashMap<i64, KumaMonitor>,
     ids: &mut HashSet<String>,
     kuma_tokens: &mut HashSet<String>,
+    together: bool,
 ) {
     let (name, monitor_type) = (monitor.name(), monitor.monitor_type());
     // Anything we cannot probe becomes a comment instead of a half valid
@@ -225,7 +244,8 @@ fn convert_monitor(
                 .to_owned(),
         )
     } else {
-        refusal(&block).map(|err| format!("Hora refuses it as it is: {err:?}"))
+        let before = if together { out.as_str() } else { "" };
+        refusal(&format!("{before}{block}")).map(|err| format!("Hora refuses it as it is: {err:?}"))
     };
     match why_not {
         None => out.push_str(&block),
@@ -239,7 +259,7 @@ fn convert_monitor(
     out.push('\n');
 }
 
-/// Why the loader would refuse this monitor on its own, if it would: one such
+/// Why the loader would refuse these monitors, if it would: one such
 /// entry keeps the whole generated file from loading.
 fn refusal(block: &str) -> Option<String> {
     // The loader's warnings are for the file once reviewed, not for this.
@@ -716,7 +736,22 @@ fn unique_id(id: &str, taken: &mut HashSet<String>) -> String {
 /// every character a hand-rolled escaper could miss (control characters,
 /// lone quotes, backslashes) comes out valid.
 fn toml_string(text: &str) -> String {
-    toml::Value::String(text.to_owned()).to_string()
+    // What the loader would read as something else: `${NAME}` as a variable,
+    // `$$` as `$`. A lone `$` (a JSON path) means itself.
+    let mut escaped = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('$') {
+        escaped.push_str(&rest[..at]);
+        let after = rest[at..].trim_start_matches('$');
+        let run = &rest[at..rest.len() - after.len()];
+        escaped.push_str(run);
+        if run.len() > 1 || after.starts_with('{') {
+            escaped.push_str(run);
+        }
+        rest = after;
+    }
+    escaped.push_str(rest);
+    toml::Value::String(escaped).to_string()
 }
 
 #[cfg(test)]
@@ -969,6 +1004,29 @@ mod tests {
         let toml = convert_kuma_to_hora(json).unwrap();
         assert!(toml.contains("# Skipped \"Container\""));
         assert!(!toml.contains("\nkind = "));
+    }
+
+    /// Entries that load one by one and not together, and text that reads as a
+    /// variable.
+    #[test]
+    fn the_file_as_a_whole_loads() {
+        let toml = convert_kuma_to_hora(
+            r#"{"monitorList": [
+                {"id": 1, "name": "Backup ${HOME} $$", "type": "push",
+                 "pushToken": "abcdefghijklmnopqrstuvwxyz"},
+                {"id": 2, "name": "abcdefghijklmnopqrstuvwxyz", "type": "push",
+                 "pushToken": "0123456789012345678901234567"}
+            ]}"#,
+        )
+        .expect("converted");
+        let config = crate::config::parse(&format!("[page]\n[server]\n{toml}"))
+            .unwrap_or_else(|err| panic!("{err:#}\n{toml}"));
+        assert_eq!(config.monitors[0].name, "Backup ${HOME} $$");
+        assert_eq!(
+            config.monitors.len(),
+            1,
+            "the clash is commented out: {toml}"
+        );
     }
 
     #[test]

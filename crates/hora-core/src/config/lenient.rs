@@ -160,9 +160,10 @@ pub(super) fn parse_lenient_with(
 
     // The strict validation on what is left, dropping the entry each error
     // names. Its warnings are said once, for the attempt that held.
+    let reserved = reserved_channels(&config);
     let mut attempts = monitors + channels + config.maintenance.len() + config.peers.len() + 3;
     loop {
-        prune(&mut config, &mut issues);
+        prune(&mut config, &reserved, &mut issues);
         let (validated, warnings) = super::captured_warnings(|| super::validate(&config));
         let err = match validated {
             Ok(()) => {
@@ -256,17 +257,21 @@ fn entry_item(key: &str, name: Option<&str>, index: usize) -> String {
 /// Fix what refers to something that is not loaded, and drop what no error
 /// message could name (an empty name, an id that is not URL-safe). Running
 /// it again changes nothing.
-fn prune(config: &mut Config, issues: &mut Vec<ConfigIssue>) {
+fn prune(config: &mut Config, reserved: &HashSet<String>, issues: &mut Vec<ConfigIssue>) {
     prune_unnamed(config, issues);
     prune_dependencies(config, issues);
     prune_values(config, issues);
 
-    let mut routes = Routes {
-        channels: config
+    let loaded = || {
+        config
             .channels
             .iter()
             .map(|channel| channel.name().to_owned())
-            .collect(),
+    };
+    let shared: Vec<String> = loaded().filter(|name| !reserved.contains(name)).collect();
+    let mut routes = Routes {
+        channels: loaded().collect(),
+        shared: (!shared.is_empty()).then_some(shared),
         removed: BTreeMap::new(),
         emptied: BTreeSet::new(),
     };
@@ -440,12 +445,30 @@ fn named<'a>(owners: impl ExactSizeIterator<Item = &'a String>) -> String {
     format!("{}{more}", named.join(", "))
 }
 
+/// The channels some monitor or peer names in its `notify`, as the file is
+/// written: they are its own, and may belong to somebody the others' alerts are
+/// not for.
+fn reserved_channels(config: &Config) -> HashSet<String> {
+    config
+        .monitors
+        .iter()
+        .map(|monitor| &monitor.notify)
+        .chain(config.peers.iter().map(|peer| &peer.notify))
+        .flatten()
+        .flatten()
+        .cloned()
+        .collect()
+}
+
 /// The owner of `[alerts] notify_unconfirmed`, as the issues name it.
 const UNCONFIRMED: &str = "alerts.notify_unconfirmed";
 
 /// The routes being fixed, against the channels that are loaded.
 struct Routes {
     channels: HashSet<String>,
+    /// Those nobody names (see [`reserved_channels`]), for whoever is left
+    /// with none; `None` when there are none, which reads as every channel.
+    shared: Option<Vec<String>>,
     /// Who lost a route, per channel: one issue each, not one per route.
     removed: BTreeMap<String, Vec<String>>,
     /// Who lost the last one.
@@ -454,7 +477,8 @@ struct Routes {
 
 impl Routes {
     /// Remove from `routes` the channels that are not loaded. Left with none,
-    /// `owner` goes to every channel: an empty list would alert nobody, and
+    /// `owner` goes to the channels that are nobody's in particular, or to
+    /// every one if all are somebody's: an empty list would alert nobody, and
     /// silence is the one thing a faulty channel must not cause. (A list
     /// written empty is a choice, and stays.)
     fn fix(&mut self, owner: &str, routes: &mut Option<Vec<String>>) {
@@ -470,7 +494,8 @@ impl Routes {
             }
         });
         if names.is_empty() && configured > 0 {
-            *routes = None;
+            // Unset, notify_unconfirmed is the monitor's own channels.
+            *routes = self.shared.clone().filter(|_| owner != UNCONFIRMED);
             self.emptied.insert(owner.to_owned());
         }
     }
@@ -495,8 +520,15 @@ impl Routes {
             issues.push(ConfigIssue::new(
                 "notify",
                 format!(
-                    "no channel is left for {}; every channel is used",
-                    named(self.emptied.iter())
+                    "no channel is left for {}; {}",
+                    named(self.emptied.iter()),
+                    match &self.shared {
+                        Some(shared) => format!(
+                            "the channels no monitor names are used: {}",
+                            named(shared.iter())
+                        ),
+                        None => "every channel is used".to_owned(),
+                    }
                 ),
             ));
         }
@@ -527,11 +559,26 @@ fn drop_blamed(config: &mut Config, message: &str, issues: &mut Vec<ConfigIssue>
             return true;
         }
     }
-    // No peer can confirm anything (any more), or one could only over a
-    // cleartext link: the alerts go out without their opinion.
-    if message.starts_with("confirm_with_peers requires")
-        || message.contains(": confirm_with_peers requires")
+    // One peer that could only confirm over a cleartext link: it is not asked,
+    // the others are.
+    if message.contains(": confirm_with_peers requires")
+        && let Some(peer) = config
+            .peers
+            .iter_mut()
+            .find(|peer| message.starts_with(&format!("peer {}: ", peer.id)))
     {
+        peer.not_asked = true;
+        let owner = format!("peer {}", peer.id);
+        let reason = message
+            .strip_prefix(&format!("{owner}: "))
+            .unwrap_or(message);
+        let reason = format!("{reason}; this peer is not asked");
+        issues.push(ConfigIssue::new(owner, reason));
+        return true;
+    }
+    // No peer can confirm anything (any more): the alerts go out without
+    // their opinion.
+    if message.starts_with("confirm_with_peers requires") {
         if let Some(health) = &mut config.health {
             health.confirm_with_peers = false;
         }
@@ -1226,10 +1273,62 @@ mod tests {
         );
     }
 
+    /// One customer's faulty channel must not send its alerts to another's.
+    #[test]
+    fn a_route_left_empty_spares_the_channels_of_others() {
+        let hook = |name: &str| WEBHOOK.replace("\"ok\"", &format!("{name:?}"));
+        let monitors = format!(
+            "{}notify = [\"broken\"]\n{}notify = [\"tenant-b\"]\n",
+            http("a"),
+            http("b")
+        );
+        let notify = |config: &Config, id: &str| config.find_monitor(id).unwrap().notify.clone();
+        let some = |name: &str| Some(vec![name.to_owned()]);
+        let config = load(&format!(
+            "{}{}{BROKEN}{monitors}",
+            hook("ops"),
+            hook("tenant-b")
+        ));
+        assert_eq!(notify(&config, "a"), some("ops"));
+        assert_eq!(notify(&config, "b"), some("tenant-b"));
+        assert!(has_issue(&config, "notify", "are used: ops"));
+        // Every channel is somebody's: better too many than nobody.
+        let config = load(&format!("{}{BROKEN}{monitors}", hook("tenant-b")));
+        assert_eq!(notify(&config, "a"), None);
+        assert!(has_issue(&config, "notify", "every channel is used"));
+    }
+
+    /// The one peer reached in clear text is not asked; the others are.
+    #[test]
+    fn a_cleartext_peer_does_not_end_confirmation_for_the_others() {
+        let peer = |id: &str, scheme: &str| {
+            format!(
+                "[[peers]]\nid = \"{id}\"\nname = \"{id}\"\n\
+                 ping_url = \"{scheme}://{id}.example/api/push/n\"\n\
+                 ping_token = \"a-long-enough-token\"\n"
+            )
+        };
+        let config = load(&format!(
+            "[health]\nid = \"n\"\nconfirm_with_peers = true\n{}{}{}",
+            peer("clear", "http"),
+            peer("safe", "https"),
+            http("a")
+        ));
+        assert!(config.health.as_ref().unwrap().confirm_with_peers);
+        let asked: Vec<bool> = config
+            .peers
+            .iter()
+            .map(|peer| peer.probe_url().is_some())
+            .collect();
+        assert_eq!(asked, [false, true]);
+        assert!(has_issue(&config, "peer clear", "this peer is not asked"));
+        assert_eq!(config.issues.len(), 1, "{:?}", config.issues);
+    }
+
     /// Losing its last channel must not leave a monitor - the one that
     /// reports this very fault included - without anybody to alert.
     #[test]
-    fn a_route_left_empty_goes_to_every_channel() {
+    fn a_route_left_empty_goes_to_the_shared_channels() {
         let config = load(&format!(
             "[config_monitor]\nnotify = [\"broken\"]\n[alerts]\n\
              notify_unconfirmed = [\"broken\"]\n{WEBHOOK}{BROKEN}{}notify = [\"broken\"]\n{}\
@@ -1238,15 +1337,17 @@ mod tests {
             http("quiet")
         ));
         let notify = |id: &str| &config.find_monitor(id).expect("monitor").notify;
-        assert_eq!(*notify("a"), None);
-        assert_eq!(*notify(CONFIG_MONITOR_ID), None);
+        let shared = Some(vec!["ok".to_owned()]);
+        assert_eq!(*notify("a"), shared);
+        assert_eq!(*notify(CONFIG_MONITOR_ID), shared);
         assert_eq!(*notify("quiet"), Some(Vec::new()), "empty by choice");
         assert_eq!(config.alerts.notify_unconfirmed, None);
         assert!(
             has_issue(
                 &config,
                 "notify",
-                "no channel is left for config_monitor, monitor a; every channel is used"
+                "no channel is left for config_monitor, monitor a; the channels no monitor names \
+                 are used: ok"
             ),
             "{:?}",
             config.issues
@@ -1348,11 +1449,14 @@ mod tests {
         );
         assert!(config.find_monitor("a").is_some());
 
-        // Over cleartext the peer's word is worth nothing; its heartbeat is.
+        // Over cleartext the peer's word is worth nothing (its case is the same
+        // in capitals); its heartbeat is.
         let config = load(&mesh(&format!(
             "ping_url = \"HTTP://b.example/api/push/n\"\n{watched}"
         )));
         assert_eq!(config.peers.len(), 1);
-        assert!(has_issue(&config, "confirm_with_peers", "turned off"));
+        assert!(config.peers[0].is_watched());
+        assert_eq!(config.peers[0].probe_url(), None);
+        assert!(has_issue(&config, "peer b", "this peer is not asked"));
     }
 }

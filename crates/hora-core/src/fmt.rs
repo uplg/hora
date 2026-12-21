@@ -330,7 +330,7 @@ mod tests {
         assert_eq!(basis_points(0, 0), None);
         assert_eq!(basis_points(1, 3), Some(3333));
         assert_eq!(basis_points(2, 3), Some(6666));
-        // Rounded to the nearest, on an even total too (16.666… %).
+        // Rounded down, on an even total too (16.666… %).
         assert_eq!(basis_points(1, 6), Some(1666));
         // One failed check in 30 001 is not "100.00 %".
         assert_eq!(basis_points(30_000, 30_001), Some(9999));

@@ -71,9 +71,16 @@ async fn insert_check_row(
             status_code = excluded.status_code, error = excluded.error, \
             reason = excluded.reason, source = excluded.source"
     } else {
-        "INSERT OR IGNORE INTO checks \
+        // Never over a heartbeat. Over anything else: the row in its place is
+        // one a clock that ran ahead left there.
+        "INSERT INTO checks \
             (time, monitor_id, status, latency_ms, status_code, error, reason, source) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT(monitor_id, time) DO UPDATE SET \
+            status = excluded.status, latency_ms = excluded.latency_ms, \
+            status_code = excluded.status_code, error = excluded.error, \
+            reason = excluded.reason, source = excluded.source \
+         WHERE checks.source != 'push'"
     };
     sqlx::query(sql)
         .bind(row.time)
@@ -291,10 +298,12 @@ pub async fn check_samples(
 ///
 /// Returns an error if the query fails.
 pub async fn last_check_time(store: &Store, monitor_id: &str) -> sqlx::Result<Option<i64>> {
-    sqlx::query_scalar::<_, Option<i64>>("SELECT MAX(time) FROM checks WHERE monitor_id = ?")
-        .bind(monitor_id)
-        .fetch_one(store.sqlx())
-        .await
+    sqlx::query_scalar::<_, Option<i64>>(
+        "SELECT MAX(time) FROM checks WHERE monitor_id = ? AND time <= unixepoch() + 60",
+    )
+    .bind(monitor_id)
+    .fetch_one(store.sqlx())
+    .await
 }
 
 /// [`last_check_time`] of several monitors in one statement: one primary-key
@@ -315,7 +324,7 @@ pub async fn last_check_times(
         serde_json::to_string(monitor_ids).map_err(|err| sqlx::Error::Encode(Box::new(err)))?;
     let rows: Vec<(String, Option<i64>)> = sqlx::query_as(
         "SELECT ids.value, (SELECT time FROM checks WHERE monitor_id = ids.value \
-         ORDER BY time DESC LIMIT 1) FROM json_each(?) AS ids",
+         AND time <= unixepoch() + 60 ORDER BY time DESC LIMIT 1) FROM json_each(?) AS ids",
     )
     .bind(ids)
     .fetch_all(store.sqlx())

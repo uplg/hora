@@ -214,16 +214,28 @@ impl Connectivity {
 
     /// Ask, whatever was found before. The caller holds `round`.
     async fn ask_now(&self, targets: Vec<String>) -> bool {
-        let answered = (self.ask)(targets.clone()).await;
+        let mut answered = (self.ask)(targets.clone()).await;
+        let new_ones = answered;
+        // The list was changed during a spell. The new references may be wrong,
+        // so their silence ends nothing: the ones it began on are asked too.
+        let before = {
+            let state = self.state();
+            state
+                .trusted
+                .clone()
+                .filter(|before| state.offline.is_some() && *before != targets)
+        };
+        if !answered && let Some(before) = before {
+            answered = (self.ask)(before).await;
+        }
         let now = jiff::Timestamp::now().as_second();
         let newly_trusted = {
             let mut state = self.state();
             state.asked = Some(Instant::now());
             let trusted = state.trusted.as_ref() == Some(&targets);
             if !answered {
-                if !trusted {
+                if !trusted && state.offline.is_none() {
                     // Another list than the one that was believed.
-                    state.offline = None;
                     return false;
                 }
                 if state.offline.is_none() {
@@ -260,10 +272,11 @@ impl Connectivity {
                 }
                 self.flips.send_modify(|flips| *flips += 1);
             }
-            if !trusted {
+            let newly_trusted = new_ones && !trusted;
+            if newly_trusted {
                 state.trusted = Some(targets.clone());
             }
-            !trusted
+            newly_trusted
         };
         if newly_trusted {
             let saved = db::meta_set(&self.store, REACHED_KEY, &targets.join(" ")).await;
@@ -291,6 +304,15 @@ impl Connectivity {
         }
     }
 
+    /// Whether silent references would mean anything: these have answered once,
+    /// or a spell is on. If not, asking them only makes a failed check wait -
+    /// for three seconds, each time, on a node kept off the internet.
+    async fn believes(&self, targets: &[String]) -> bool {
+        self.load().await;
+        let state = self.state();
+        state.offline.is_some() || state.trusted.as_deref() == Some(targets)
+    }
+
     /// Whether the failure `reason` of a check of `monitor` begun at `began`
     /// is this host being offline, and so no verdict on the target. Also when
     /// the network came back while the check was waiting.
@@ -300,10 +322,13 @@ impl Connectivity {
         reason: Option<FailureKind>,
         began: Instant,
     ) -> bool {
-        if !reason.is_some_and(no_answer) || self.targets().is_none() {
+        if !reason.is_some_and(no_answer) {
             return false;
         }
-        let offline = self.is_offline().await;
+        let Some(targets) = self.targets() else {
+            return false;
+        };
+        let offline = self.believes(&targets).await && self.is_offline().await;
         let overlapped = {
             let state = self.state();
             // An MQTT check reads a connection that takes a moment to come back.
@@ -393,15 +418,26 @@ impl Connectivity {
 
     /// Until when (unix seconds) a heartbeat that became late at `late_at` is
     /// not called missed: it could not come in while this host was offline,
-    /// and gets `grace` seconds once it is back. `None`: it is missed.
-    pub(crate) async fn hold(&self, late_at: i64, grace: i64, now: i64) -> Option<i64> {
+    /// and gets `grace` seconds once it is back. `None`: it is missed. So is one
+    /// whose `last` heartbeat came in during the spell: its job does not need
+    /// the internet to reach this host (or the references are wrong).
+    pub(crate) async fn hold(
+        &self,
+        last: Option<i64>,
+        late_at: i64,
+        grace: i64,
+        now: i64,
+    ) -> Option<i64> {
         self.targets()?;
         // Asked while it can matter; a job dead for days is no reason to.
         if now.saturating_sub(late_at) <= grace.max(NOTICED_WITHIN_SECS) {
             self.is_offline().await;
         }
         let state = self.state();
-        let during = |spell: Spell| late_at.saturating_add(NOTICED_WITHIN_SECS) >= spell.since;
+        let during = |spell: Spell| {
+            late_at.saturating_add(NOTICED_WITHIN_SECS) >= spell.since
+                && last.is_none_or(|last| last <= spell.since)
+        };
         if let Some(spell) = state.offline {
             // Looked at again soon: the grace runs from the return, not from here.
             return during(spell).then(|| now.saturating_add(grace.clamp(1, 60)));

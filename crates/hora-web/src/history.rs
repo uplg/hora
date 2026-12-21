@@ -642,15 +642,23 @@ pub(crate) fn incident_rows(
 /// not an address (RFC 4287, 4.2.6): it must not change with the host or the
 /// scheme the reader came through, or every entry is new again to a reader
 /// that follows both `http://` and `https://`, or a moved page. An incident's
-/// carries its start, which a database begun anew does not repeat.
-const FEED_ID: &str = "tag:hora,2026:history";
+/// carries its start, which a database begun anew does not repeat. Nor may two
+/// Horas share it, hence `instance` ([`hora_core::db::instance_id`]), nor two
+/// feeds of one: a group's own has the group in it. An incident is the same
+/// entry in both.
+fn feed_id(instance: &str) -> String {
+    format!("tag:hora,2026:{instance}:history")
+}
 
 pub(crate) fn render_atom(
     incidents: &[Incident],
     monitor_names: &HashMap<String, String>,
     base_url: &str,
     page_title: &str,
+    instance: &str,
+    group: Option<&str>,
 ) -> String {
+    let feed_id = feed_id(instance);
     // `base_url` is built from the client-supplied Host header, so escape it
     // before it lands in XML attributes/elements - an unescaped `"` or `<` would
     // otherwise break out of an `href` or inject feed elements.
@@ -671,7 +679,9 @@ pub(crate) fn render_atom(
         out,
         "  <link href=\"{base_url}/history\" rel=\"alternate\"/>"
     );
-    let _ = writeln!(out, "  <id>{FEED_ID}</id>");
+    let scope =
+        group.map_or_default(|group| format!(":group:{}", hora_core::fmt::percent_encode(group)));
+    let _ = writeln!(out, "  <id>{feed_id}{scope}</id>");
     let _ = writeln!(out, "  <author><name>Hora</name></author>");
 
     // The feed's `updated` is the most recent activity: an incident's end when
@@ -709,7 +719,7 @@ pub(crate) fn render_atom(
         let _ = writeln!(out, "    <title>{}</title>", xml_escape(&title));
         let _ = writeln!(
             out,
-            "    <id>{FEED_ID}:incident:{}:{}</id>",
+            "    <id>{feed_id}:incident:{}:{}</id>",
             incident.id, incident.started_at
         );
         let _ = writeln!(out, "    <link href=\"{link}\" rel=\"alternate\"/>");
@@ -791,7 +801,18 @@ mod tests {
     fn atom_escapes_host_derived_base_url() {
         // base_url comes from the client's Host header; a crafted one must not
         // break out of the href attribute or inject feed elements.
-        let xml = render_atom(&[], &HashMap::new(), "http://x\"><inject", "Status");
+        let xml = render_atom(
+            &[],
+            &HashMap::new(),
+            "http://x\"><inject",
+            "Status",
+            "abc",
+            Some("team a"),
+        );
+        assert!(
+            xml.contains("<id>tag:hora,2026:abc:history:group:team%20a</id>"),
+            "{xml}"
+        );
         assert!(!xml.contains("\"><inject"), "{xml}");
         assert!(xml.contains("&quot;&gt;&lt;inject"), "{xml}");
     }
@@ -821,6 +842,8 @@ mod tests {
             &names,
             "https://status.example",
             "Acme <Status>",
+            "abc",
+            None,
         );
         // The feed title follows the page title (escaped).
         assert!(
@@ -835,7 +858,7 @@ mod tests {
         // The link points at the real post-mortem route; the id names the
         // incident whatever the host the feed is read through.
         assert!(
-            xml.contains("<id>tag:hora,2026:history:incident:7:1000</id>"),
+            xml.contains("<id>tag:hora,2026:abc:history:incident:7:1000</id>"),
             "{xml}"
         );
         assert_eq!(xml.matches("https://status.example").count(), 3, "{xml}");
@@ -896,7 +919,7 @@ mod tests {
         );
         let shown = outcome(rows[0].resolved, rows[0].local).into_string();
         assert!(shown.contains("One checkpoint only"), "{shown}");
-        let xml = render_atom(&[local], &names, "http://x", "Status");
+        let xml = render_atom(&[local], &names, "http://x", "Status", "abc", None);
         assert!(!xml.contains("Ongoing"), "{xml}");
 
         // Unknown id (monitor removed from config): fall back to the id.

@@ -25,6 +25,10 @@ pub struct Peer {
     /// the peer's access logs, unlike a `?token=` query).
     #[serde(default)]
     pub ping_token: Option<Secret>,
+    /// Never asked to confirm: the lenient load found its link to be
+    /// cleartext, where anyone on the path could forge the answer.
+    #[serde(skip)]
+    pub not_asked: bool,
     /// IN: the local push id the peer heartbeats (`/api/push/{listen_id}`).
     /// Defaults to `id`. Only meaningful when `expect_every_secs` is set.
     #[serde(default)]
@@ -137,6 +141,7 @@ impl Peer {
     #[must_use]
     pub fn probe_url(&self) -> Option<String> {
         self.api_origin()
+            .filter(|_| !self.not_asked)
             .map(|origin| format!("{origin}/api/peer/probe"))
     }
 

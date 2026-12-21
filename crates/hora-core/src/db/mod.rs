@@ -65,8 +65,9 @@ pub(crate) use annotations::meta_delete;
 pub use annotations::{
     Announcement, EventMarker, PushedAlert, Silence, active_announcements, active_silences,
     announcements_since, clear_announcements, clear_silences, events_since, insert_announcement,
-    insert_event, insert_pushed_alert, insert_silences, is_silenced, latest_event_before, meta_get,
-    meta_set, recent_events, recent_pushed_alerts, silences_since,
+    insert_event, insert_pushed_alert, insert_silences, instance_id, is_silenced,
+    latest_event_before, meta_get, meta_set, pushed_alerts_since, recent_events,
+    recent_pushed_alerts, silences_since,
 };
 pub use certs::{
     cert_all, cert_pin_fingerprint, domain_expiry, upsert_cert, upsert_cert_pin,
@@ -87,10 +88,11 @@ pub use incidents::update_incident_end;
 pub use incidents::{
     Incident, IncidentMarks, IncidentMarksCache, end_open_incidents, find_open_incident,
     forget_recovery, incident_by_id, incident_folded, incident_local_only, incident_marks,
-    incident_notified, incident_owing_recovery, incidents_between, insert_incident_start,
-    latest_incident_id, mark_incident_folded, mark_incident_notified, mark_incident_taken,
-    mark_incident_unannounced, mark_recovery_taken, monitor_incidents, recent_incidents,
-    recovery_owed, set_incident_local_only, set_incident_note, update_incident_vantage,
+    incident_notified, incident_owing_recovery, incidents_between, incidents_since,
+    insert_incident_start, latest_incident_id, mark_incident_folded, mark_incident_notified,
+    mark_incident_taken, mark_incident_unannounced, mark_recovery_taken, monitor_incidents,
+    recent_incidents, recovery_owed, set_incident_local_only, set_incident_note,
+    update_incident_vantage,
 };
 pub use maintenance::{
     MaintenanceWindow, NewMaintenanceWindow, delete_maintenance_window, end_maintenance_window,
@@ -384,7 +386,9 @@ pub async fn connect_sized(database_path: &str, sizing: PoolSizing) -> anyhow::R
 ///
 /// Returns an error if the database is missing or cannot be opened.
 pub async fn connect_existing(database_path: &str, sizing: PoolSizing) -> anyhow::Result<Store> {
-    Ok(open_pools(options(database_path, sizing), sizing).await?)
+    // The journal mode too: setting it writes to the file.
+    let options = settings(database_path, sizing);
+    Ok(open_pools(options, sizing).await?)
 }
 
 /// How a database's schema compares with the one this build works with.
@@ -431,11 +435,15 @@ pub async fn schema_state(store: &Store) -> Result<SchemaState> {
     })
 }
 
-/// The settings every connection opens with.
+/// The settings the daemon's connections open with.
 fn options(database_path: &str, sizing: PoolSizing) -> SqliteConnectOptions {
+    settings(database_path, sizing).journal_mode(SqliteJournalMode::Wal)
+}
+
+/// The settings every connection opens with, none of which changes the file.
+fn settings(database_path: &str, sizing: PoolSizing) -> SqliteConnectOptions {
     SqliteConnectOptions::new()
         .filename(database_path)
-        .journal_mode(SqliteJournalMode::Wal)
         // NORMAL is the recommended durability level under WAL: writes fsync only
         // at checkpoint, not on every probe insert. Safe for this time series -
         // at worst a power loss drops the last few checks.

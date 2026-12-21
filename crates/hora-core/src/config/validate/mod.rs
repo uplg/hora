@@ -675,7 +675,7 @@ fn validate_confirm(config: &Config) -> anyhow::Result<()> {
         // cleartext http anyone on the path can write that answer (and read
         // the token that asks for it), so a peer that confirms must be
         // reached over https - or on this very host, where there is no path.
-        for peer in &config.peers {
+        for peer in config.peers.iter().filter(|peer| !peer.not_asked) {
             let Some(url) = &peer.ping_url else { continue };
             anyhow::ensure!(
                 !is_cleartext_url(url.as_ref()) || is_loopback_url(url.as_ref()),
