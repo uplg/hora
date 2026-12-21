@@ -257,6 +257,9 @@ async fn heatmap_is_svg_and_unknown_is_404() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(res.headers().get("content-type").unwrap(), "image/svg+xml");
+    // Its own style is allowed (its dark theme), and nothing else.
+    let policy = res.headers()["content-security-policy"].to_str().unwrap();
+    assert!(policy.starts_with("default-src 'none'; style-src 'unsafe-inline'"));
 
     let res = test_app()
         .await
@@ -562,9 +565,92 @@ async fn text_responses_are_compressed_but_not_fonts_or_credentialed_views() {
                 .map(|value| value.to_str().unwrap().to_owned())
         }
     };
-    for uri in ["/", "/api/summary", "/assets/hora.css"] {
+    for uri in ["/", "/api/summary", "/assets/hora.css", "/api/openapi.json"] {
         assert_eq!(encoding(uri).await.as_deref(), Some("gzip"), "{uri}");
     }
     assert_eq!(encoding("/assets/fonts/CalSansVF.woff2").await, None);
     assert_eq!(encoding("/?token=0123456789abcdef").await, None);
+}
+
+/// What is compressed once and kept reads the same as the plain text, and
+/// both forms say they depend on what was asked.
+#[tokio::test]
+async fn the_kept_gzip_is_the_stylesheet() {
+    let app = test_app().await;
+    let fetch = |coding: Option<&'static str>| {
+        let app = app.clone();
+        async move {
+            let mut request = get("/assets/hora.css");
+            if let Some(coding) = coding {
+                request
+                    .headers_mut()
+                    .insert(header::ACCEPT_ENCODING, coding.parse().unwrap());
+            }
+            app.oneshot(request).await.unwrap()
+        }
+    };
+    let plain = fetch(None).await;
+    assert_eq!(plain.headers()["content-type"], "text/css; charset=utf-8");
+    assert!(plain.headers().contains_key("vary"));
+    assert!(plain.headers().get("content-encoding").is_none());
+    let plain = body_text(plain).await;
+    assert!(plain.contains(".bar"));
+    for _ in 0..2 {
+        let zipped = fetch(Some("gzip")).await;
+        assert_eq!(zipped.headers()["content-encoding"], "gzip");
+        assert_eq!(zipped.headers()["content-type"], "text/css; charset=utf-8");
+        assert!(
+            zipped.headers()["cache-control"]
+                .to_str()
+                .unwrap()
+                .contains("immutable")
+        );
+        let bytes = axum::body::to_bytes(zipped.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        // One gzip stream (not gzipped twice), and a smaller one.
+        assert_eq!(bytes[..2], [0x1f, 0x8b]);
+        assert!(bytes.len() * 2 < plain.len());
+        // Its trailer holds the length of what went in.
+        let length = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap());
+        assert_eq!(usize::try_from(length).unwrap(), plain.len());
+    }
+}
+
+/// Any site may read the public JSON by default; with `allowed_origins`, the
+/// listed ones only. Never a write, never with credentials.
+#[tokio::test]
+async fn cors_opens_reads_to_the_allowed_origins() {
+    let ask = |app: Router, method: Method, origin: &'static str| async move {
+        let mut request = get("/api/summary");
+        *request.method_mut() = method;
+        let headers = request.headers_mut();
+        headers.insert(header::ORIGIN, origin.parse().unwrap());
+        headers.insert(
+            header::ACCESS_CONTROL_REQUEST_METHOD,
+            "POST".parse().unwrap(),
+        );
+        let res = app.oneshot(request).await.unwrap();
+        let value = |name: header::HeaderName| {
+            res.headers()
+                .get(name)
+                .map(|value| value.to_str().unwrap().to_owned())
+        };
+        assert_eq!(value(header::ACCESS_CONTROL_ALLOW_CREDENTIALS), None);
+        (
+            value(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            value(header::ACCESS_CONTROL_ALLOW_METHODS),
+        )
+    };
+    let open = app_from("[page]\n[server]\n").await;
+    let (origin, _) = ask(open.clone(), Method::GET, "https://any.example").await;
+    assert_eq!(origin.as_deref(), Some("*"));
+    let (_, methods) = ask(open, Method::OPTIONS, "https://any.example").await;
+    assert_eq!(methods.as_deref(), Some("GET"));
+
+    let listed = app_from("[page]\n[server]\nallowed_origins = [\"https://good.example\"]\n").await;
+    let (origin, _) = ask(listed.clone(), Method::GET, "https://good.example").await;
+    assert_eq!(origin.as_deref(), Some("https://good.example"));
+    let (origin, _) = ask(listed, Method::GET, "https://other.example").await;
+    assert_eq!(origin, None);
 }

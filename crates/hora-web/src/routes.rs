@@ -160,7 +160,8 @@ pub(crate) fn router_with_deadline(state: AppState, deadline: Duration) -> Route
             StatusCode::SERVICE_UNAVAILABLE,
             deadline,
         ))
-        .layer(SetResponseHeaderLayer::overriding(
+        // Unless the handler set its own (the heatmap image, see there).
+        .layer(SetResponseHeaderLayer::if_not_present(
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static(CSP),
         ))
@@ -332,9 +333,6 @@ pub(crate) fn new_request_id() -> String {
     format!("{:016x}{counter:016x}", *PREFIX)
 }
 
-/// Build the tracing span for a request, tagged with its `x-request-id` so log
-/// lines can be correlated. The id is always present: the request first passes
-/// through the [`request_id`] middleware, which is the outermost layer.
 /// Marks a response as the expected answer of a node still starting (see
 /// [`crate::handlers::healthz`]): a 503 that is not a failure to log.
 #[derive(Clone, Copy, Debug)]
@@ -383,6 +381,9 @@ pub(crate) fn logged_path<'a>(path: &'a str, config: &hora_core::config::Config)
     }
 }
 
+/// Build the tracing span for a request, tagged with its `x-request-id` so log
+/// lines can be correlated. The id is always present: the request first passes
+/// through the [`request_id`] middleware, which is the outermost layer.
 pub(crate) fn make_request_span(
     request: &Request<Body>,
     config: &hora_core::config::Config,

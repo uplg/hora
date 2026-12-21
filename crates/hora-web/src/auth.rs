@@ -12,7 +12,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use tower_governor::key_extractor::KeyExtractor;
 
-use hora_core::config::Config;
+use hora_core::config::{Config, Secret};
 
 use crate::error::AppError;
 use crate::visibility::Audience;
@@ -53,13 +53,13 @@ pub(crate) fn ct_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// Whether `provided` matches the optional `expected` secret. No expected
-/// secret never matches.
 /// Whether the request's `X-Push-Token` is `expected` (constant-time).
 pub(crate) fn push_token_is(headers: &HeaderMap, expected: &impl AsRef<str>) -> bool {
     matches(push_token(headers), Some(expected))
 }
 
+/// Whether `provided` matches the optional `expected` secret. No expected
+/// secret never matches.
 fn matches(provided: Option<&str>, expected: Option<&impl AsRef<str>>) -> bool {
     match (provided, expected) {
         (Some(provided), Some(expected)) => ct_eq(provided, expected.as_ref()),
@@ -150,9 +150,11 @@ pub(crate) async fn log_failed_auth(
 pub(crate) struct Viewer {
     pub(crate) config: Arc<Config>,
     pub(crate) audience: Audience,
-    /// The presented credential (Bearer first, then `?token=`), kept so a
-    /// group page can check it against its own group token.
-    token: Option<String>,
+    /// The two credentials a request may present, kept so a group page can
+    /// check them against its own group token. Both: a client's stale Bearer
+    /// must not hide the good `?token=` of the link it follows.
+    bearer: Option<String>,
+    query_token: Option<String>,
 }
 
 impl Viewer {
@@ -166,23 +168,41 @@ impl Viewer {
             .filter(|_| read_only)
             .and_then(|Query(query)| query.token);
         let bearer = bearer(&parts.headers).map(str::to_owned);
-        let presented = |expected: Option<&hora_core::config::Secret>| {
-            matches(bearer.as_deref(), expected) || matches(query_token.as_deref(), expected)
+        let mut viewer = Self {
+            config,
+            audience: Audience::Public,
+            bearer,
+            query_token,
         };
         // The operator token first: config validation keeps the two apart,
         // and if it ever did not, the stronger reading is the configured one.
-        let audience = if presented(config.server.auth_token.as_ref()) {
+        viewer.audience = if viewer.presents(viewer.config.server.auth_token.as_ref()) {
             Audience::Operator
-        } else if presented(config.server.view_token.as_ref()) {
+        } else if viewer.presents(viewer.config.server.view_token.as_ref()) {
             Audience::Reader
         } else {
             Audience::Public
         };
-        // In-page links carry the `?token=` themselves (see `layout::Chrome`).
-        Self {
-            config,
-            audience,
-            token: bearer.or(query_token),
+        viewer
+    }
+
+    /// Whether either credential is `expected` (constant-time, both compared).
+    fn presents(&self, expected: Option<&Secret>) -> bool {
+        matches(self.bearer.as_deref(), expected) | matches(self.query_token.as_deref(), expected)
+    }
+
+    /// Whether the `?token=` itself opens `audience`: the only one a page's
+    /// links carry on (see `layout::Chrome::carry_token`). A token that opens
+    /// nothing, or a stray one beside a good header, stays out of the page.
+    pub(crate) fn query_token_opens(&self, audience: &Audience) -> bool {
+        let server = &self.config.server;
+        let is = |expected| matches(self.query_token.as_deref(), expected);
+        match audience {
+            Audience::Public => false,
+            Audience::Group(group) => is(server.group_tokens.get(group)),
+            Audience::Reader | Audience::Operator => {
+                is(server.auth_token.as_ref()) | is(server.view_token.as_ref())
+            }
         }
     }
 
@@ -195,16 +215,39 @@ impl Viewer {
     /// The audience on `group`'s own pages: the operator stays the operator
     /// and the read-only token keeps its view of everything, the group's
     /// `server.group_tokens` entry yields [`Audience::Group`], and anyone
-    /// else is public. A group token is never accepted anywhere else.
+    /// else is public.
     pub(crate) fn audience_for_group(&self, group: &str) -> Audience {
         if matches!(self.audience, Audience::Operator | Audience::Reader) {
             return self.audience.clone();
         }
-        let expected = self.config.server.group_tokens.get(group);
-        if matches(self.token.as_deref(), expected) {
+        if self.presents(self.config.server.group_tokens.get(group)) {
             Audience::Group(group.to_owned())
         } else {
             Audience::Public
+        }
+    }
+
+    /// The audience on the pages of no group in particular that a group's
+    /// pages link to (the history, its feed, the timeline): a group token
+    /// opens them on its own group. A token shared by several groups names
+    /// none of them, so it stays public. Nothing else takes a group token
+    /// without naming the group (the summary, the metrics, `/`).
+    pub(crate) fn audience_or_group(&self) -> Audience {
+        if self.audience != Audience::Public {
+            return self.audience.clone();
+        }
+        // Every token is compared, so the timing does not tell which came close.
+        let opened: Vec<&String> = self
+            .config
+            .server
+            .group_tokens
+            .iter()
+            .filter(|(_, token)| self.presents(Some(token)))
+            .map(|(group, _)| group)
+            .collect();
+        match opened.as_slice() {
+            [group] => Audience::Group((*group).clone()),
+            _ => Audience::Public,
         }
     }
 }

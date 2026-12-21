@@ -1,8 +1,8 @@
 //! The operator's view of the mesh (`/watchers`): this node's health, every
 //! configured peer as this node sees it (the `/healthz` data), how the
 //! confirmations went over 30 days, and each shared service from each place.
-//! Operator only: node names, heartbeats and verdicts never reach a public
-//! page.
+//! Operator only: heartbeats, raw verdicts and who watches whom never reach
+//! a public page (a peer's name does, beside its view of a shared service).
 
 use std::fmt::Write as _;
 
@@ -73,7 +73,7 @@ impl WatchersTemplate {
                     tbody {
                         @for row in &page.rows {
                             tr class=[row.disagree.then_some("disagree")] {
-                                td { (row.name) }
+                                th scope="row" { (row.name) }
                                 @for (state, text) in &row.cells {
                                     td {
                                         (glyph(state))
@@ -121,7 +121,7 @@ impl WatchersTemplate {
                         (tile("Asked", page.asked, html! { "times this node saw a service down" }))
                         (tile("Confirmed", page.confirmed, state("down", "Real outages")))
                         (tile("Local only", page.local, state("degraded", "Network near this node")))
-                        (tile("No answer", page.unconfirmed, state("none", "No peer could be asked")))
+                        (tile("No answer", page.unconfirmed, state("none", "No peer could tell")))
                     }
                 }
                 section.section aria-labelledby="lx" {
@@ -293,7 +293,11 @@ pub(crate) fn build(
                     (
                         "none",
                         "Not watched",
-                        "heartbeats sent".to_owned(),
+                        if peer.ping_url.is_some() {
+                            "heartbeats sent".to_owned()
+                        } else {
+                            "not watched".to_owned()
+                        },
                         "link out",
                     )
                 }
@@ -364,7 +368,7 @@ pub(crate) fn build(
     let local = verdicts.iter().filter(|v| v.starts_with("seen UP")).count();
     let unconfirmed = verdicts
         .iter()
-        .filter(|v| v.starts_with("no peer vantage"))
+        .filter(|v| v.starts_with("no peer "))
         .count();
 
     let (columns, rows, rows_more) = matrix(summary);
@@ -372,12 +376,15 @@ pub(crate) fn build(
     WatchersPage {
         state,
         state_word,
-        lede: format!(
-            "{total} Hora node{} watch your services{}. Each one asks the others before it calls \
-             an outage.",
-            if total == 1 { "" } else { "s" },
-            if total > 1 { " and each other" } else { "" }
-        ),
+        lede: if total == 1 {
+            "1 Hora node watches your services, with no peer to ask before it calls an outage."
+                .to_owned()
+        } else {
+            format!(
+                "{total} Hora nodes watch your services and each other. Each one asks the others \
+                 before it calls an outage."
+            )
+        },
         map: map(&self_name, healthy, &links),
         nodes,
         asked: verdicts.len(),
@@ -398,42 +405,59 @@ fn map(self_name: &str, healthy: bool, links: &[PeerLink]) -> Html {
     // so no label sits on a link.
     const CX: f64 = 110.0;
     const CY: f64 = 190.0;
+    /// From one peer to the next, at least: a node's ring and its name.
+    const STEP: f64 = 100.0;
     let whole = |value: f64| format!("{value:.0}");
     let count = links.len();
+    // As tall as the fan of peers needs, no taller: one peer sits level with
+    // this node, and a fixed square left that drawing afloat in an empty card.
+    let reach = if count > 1 {
+        (STEP / 2.0 * coord(count - 1)).max(140.0)
+    } else {
+        0.0
+    };
     let placed: Vec<(&PeerLink, f64, f64)> = links
         .iter()
         .enumerate()
         .map(|(index, link)| {
-            let spread = std::f64::consts::FRAC_PI_3;
-            let angle = if count > 1 {
-                -spread + 2.0 * spread * coord(index) / coord(count - 1)
+            // From -1, the top one, to 1: evenly down the arc.
+            let along = if count > 1 {
+                2.0 * coord(index) / coord(count - 1) - 1.0
             } else {
                 0.0
             };
-            (link, CX + 330.0 * angle.cos(), CY + 160.0 * angle.sin())
+            let angle = std::f64::consts::FRAC_PI_3 * along;
+            (link, CX + 330.0 * angle.cos(), CY + reach * along)
         })
         .collect();
     let label = if links.is_empty() {
         format!("{self_name} watches alone: no peer configured.")
     } else {
-        let silent = links.iter().filter(|link| link.state == "down").count();
+        let count = |word: &str| links.iter().filter(|link| link.word == word).count();
+        let (silent, unheard) = (count("Silent"), count("Not heard yet"));
+        let mut parts = Vec::new();
+        if silent > 0 {
+            parts.push(format!("{silent} sent no heartbeat lately"));
+        }
+        if unheard > 0 {
+            parts.push(format!("{unheard} never heard from yet"));
+        }
+        if parts.is_empty() {
+            parts.push(
+                if count("Well") > 0 {
+                    "heartbeats flow on every watched link"
+                } else {
+                    "none is watched from here"
+                }
+                .to_owned(),
+            );
+        }
         format!(
-            "{self_name} and {} peer{}; {}",
+            "{self_name} and {} peer{}; {}.",
             links.len(),
             if links.len() == 1 { "" } else { "s" },
-            if silent == 0 {
-                "heartbeats flow on every watched link.".to_owned()
-            } else {
-                format!("{silent} sent no heartbeat lately.")
-            }
+            parts.join(", ")
         )
-    };
-    // As tall as the fan of peers needs, no taller: one peer sits level with
-    // this node, and a fixed square left that drawing afloat in an empty card.
-    let reach = if count > 1 {
-        160.0 * std::f64::consts::FRAC_PI_3.sin()
-    } else {
-        0.0
     };
     let (top, height) = (CY - reach - 56.0, 2.0 * reach + 140.0);
     // A node of the mesh: a ring, its owl, its name.
@@ -541,5 +565,56 @@ mod tests {
         assert_eq!(ago(360), "6 min");
         assert_eq!(ago(7200), "2 h");
         assert_eq!(ago(3 * 86_400), "3 d");
+    }
+
+    fn link(state: &'static str, word: &'static str) -> PeerLink {
+        PeerLink {
+            name: "Peer".to_owned(),
+            id: "peer".to_owned(),
+            state,
+            word,
+            detail: String::new(),
+            label: String::new(),
+            link: "link",
+        }
+    }
+
+    /// Eight peers on the arc made for four drew their owls over each other.
+    #[test]
+    fn nodes_of_the_map_never_overlap() {
+        for count in 2..=12 {
+            let links: Vec<PeerLink> = (0..count).map(|_| link("up", "Well")).collect();
+            let svg = map("me", true, &links).into_string();
+            let mut at: Vec<f64> = svg
+                .split("translate(")
+                .skip(2) // before the first, then this node itself
+                .filter_map(|rest| rest.split(')').next()?.split(' ').nth(1)?.parse().ok())
+                .collect();
+            at.sort_by(f64::total_cmp);
+            assert_eq!(at.len(), count, "{svg}");
+            assert!(
+                at.windows(2).all(|pair| pair[1] - pair[0] >= 98.0),
+                "{at:?}"
+            );
+            let view: Vec<f64> = svg
+                .split("viewBox=\"")
+                .nth(1)
+                .and_then(|rest| rest.split('"').next())
+                .map(|view| view.split(' ').filter_map(|n| n.parse().ok()).collect())
+                .expect("a viewBox");
+            assert!(at[0] - 34.0 >= view[1] && at[count - 1] + 56.0 <= view[1] + view[3]);
+        }
+    }
+
+    #[test]
+    fn the_map_says_who_was_never_heard() {
+        let said = |links: &[PeerLink]| map("me", true, links).into_string();
+        let svg = said(&[link("up", "Well"), link("none", "Not heard yet")]);
+        assert!(svg.contains("1 never heard from yet."), "{svg}");
+        let svg = said(&[link("up", "Well"), link("none", "Not watched")]);
+        assert!(
+            svg.contains("heartbeats flow on every watched link."),
+            "{svg}"
+        );
     }
 }

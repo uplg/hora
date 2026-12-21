@@ -32,7 +32,6 @@ pub(crate) struct ReportTemplate {
     pub(crate) group_query: String,
 }
 
-/// The month at a glance.
 impl ReportTemplate {
     /// The screen-only bar above the sheet: the neighbouring months, the way
     /// back to the status page, the theme, and how to keep a copy.
@@ -55,7 +54,7 @@ impl ReportTemplate {
                     @if let Some((month, name)) = &self.next { (month_link(month, name)) }
                 }
                 span.tools {
-                    a.btn.quiet href={ "/" (raw(chrome.q())) } { "Status page" }
+                    a.btn.quiet href={ (chrome.home()) (raw(chrome.q())) } { "Status page" }
                     a.btn.theme-btn href=(raw(chrome.theme_href()))
                         aria-label={ "Theme: " (raw(chrome.theme_label())) ". Change theme" } {
                         (icon("sun"))
@@ -125,7 +124,7 @@ impl ReportTemplate {
                 div class=(if targeted { "kpi-rest" } else { "kpi-rest three" }) {
                     (kpi("Incidents", &kpis.incidents, &kpis.incidents_note))
                     (kpi("Downtime", &kpis.downtime, &kpis.downtime_note))
-                    (kpi("To recover", &kpis.mttr, "median, outages only"))
+                    (kpi("To recover", &kpis.mttr, "average, outages only"))
                     @if targeted {
                         div.kpi {
                             div.k { "Targets met" }
@@ -163,7 +162,7 @@ impl ReportTemplate {
                     thead role="rowgroup" { tr role="row" {
                         (column("Service")) (column("Up")) (column("Target")) (column("Met"))
                         (column("Incidents")) (column("Downtime"))
-                        (explained("Time to recover, the typical outage", "Recovery"))
+                        (explained("Average time to recover from an outage", "Recovery"))
                         (explained("Allowed downtime left at the target", "Budget"))
                     } }
                     tbody role="rowgroup" {
@@ -214,11 +213,12 @@ impl ReportTemplate {
                 div.method {
                     p {
                         b { "How this is counted." }
-                        " A service is up when it answers as expected; slow answers count as up. Downtime is the time of confirmed outages within the month. Recovery is the typical length of an outage, over the outages that ended this month. Budget is the downtime still allowed by the target."
+                        " A service is up when it answers as expected; slow answers count as up. Downtime is the time of confirmed outages within the month. Recovery is the average length of an outage, over the outages that ended this month. Budget is the downtime still allowed by the target."
+                        @if !self.kpis.local.is_empty() { " " (self.kpis.local) }
                     }
                     p {
                         "Generated " (self.generated) " by Hora. "
-                        a.noprint href={ "/" (raw(chrome.q())) } { "Live status" }
+                        a.noprint href={ (chrome.home()) (raw(chrome.q())) } { "Live status" }
                     }
                 }
             }
@@ -234,6 +234,7 @@ impl ReportTemplate {
     }
 }
 
+/// The month at a glance.
 pub(crate) struct Kpis {
     pub(crate) uptime: String,
     pub(crate) incidents: usize,
@@ -251,6 +252,9 @@ pub(crate) struct Kpis {
     /// The services that missed their target, named.
     pub(crate) missed: String,
     pub(crate) all_met: bool,
+    /// The downs one checkpoint alone saw, which no figure counts; empty
+    /// without any.
+    pub(crate) local: String,
 }
 
 pub(crate) struct ReportGroup {
@@ -329,8 +333,13 @@ pub(crate) fn kpis(report: &MonthReport, visible: impl Fn(&MonitorMonth) -> bool
     let rows: Vec<&MonitorMonth> = report.rows.iter().filter(|row| visible(row)).collect();
     let incidents: usize = rows.iter().map(|row| row.incidents).sum();
     let downtime: i64 = rows.iter().map(|row| row.downtime_secs).sum();
-    let mut mttrs: Vec<i64> = rows.iter().filter_map(|row| row.mttr_secs).collect();
-    mttrs.sort_unstable();
+    // Over the outages, not over the services' averages.
+    let repairs: usize = rows.iter().map(|row| row.repairs).sum();
+    let repair_secs: i64 = rows.iter().map(|row| row.repair_secs).sum();
+    let mttr = i64::try_from(repairs)
+        .ok()
+        .and_then(|repairs| repair_secs.checked_div(repairs));
+    let local: usize = rows.iter().map(|row| row.local_incidents).sum();
     let targeted: Vec<&&MonitorMonth> = rows.iter().filter(|row| row.slo_met.is_some()).collect();
     let met = targeted
         .iter()
@@ -372,9 +381,18 @@ pub(crate) fn kpis(report: &MonthReport, visible: impl Fn(&MonitorMonth) -> bool
             1 => "Targets met; 1 service without a target had outages".to_owned(),
             out => format!("Targets met; {out} services without a target had outages"),
         },
-        mttr: mttrs
-            .get(mttrs.len() / 2)
-            .map_or_else(|| "n/a".to_owned(), |secs| minutes((secs + 59) / 60)),
+        mttr: mttr.map_or_else(|| "n/a".to_owned(), |secs| minutes((secs + 59) / 60)),
+        local: match local {
+            0 => String::new(),
+            1 => "Once, a service could not be reached from one checkpoint while the others \
+                  reached it: that is not an outage, though its failed checks are in the uptime."
+                .to_owned(),
+            times => format!(
+                "{times} times, a service could not be reached from one checkpoint while the \
+                 others reached it: those are not outages, though their failed checks are in \
+                 the uptime."
+            ),
+        },
         targets: if targeted.is_empty() {
             String::new()
         } else {
@@ -392,13 +410,23 @@ pub(crate) fn kpis(report: &MonthReport, visible: impl Fn(&MonitorMonth) -> bool
 /// A month link: its path segment (`2026-04`) and its name (`April`).
 pub(crate) type MonthLink = Option<(String, String)>;
 
-/// The month before and after `month` (`YYYY-MM`); the next one only once it
-/// has started.
-pub(crate) fn neighbours(month: &str) -> (MonthLink, MonthLink) {
+/// Whether a month that ended at `end` is out of reach at `now`: the daily
+/// aggregates a report reads live that long, and an older month would only
+/// be an empty - and needlessly expensive - report.
+pub(crate) fn is_forgotten(end: i64, now: i64) -> bool {
+    end <= now - hora_core::db::AGGREGATE_RETENTION_DAYS * hora_core::SECONDS_PER_DAY
+}
+
+/// The month before and after `month` (`YYYY-MM`) as of `now`: the one
+/// before while its report can be read, the next one once it has started.
+pub(crate) fn neighbours(month: &str, now: jiff::Timestamp) -> (MonthLink, MonthLink) {
     let Some(first) = first_day(month) else {
         return (None, None);
     };
-    let prev = first.yesterday().ok().map(|day| {
+    // The month before ends where this one begins.
+    let forgotten = hora_core::clock::unix(first.at(0, 0, 0, 0))
+        .is_none_or(|end| is_forgotten(end, now.as_second()));
+    let prev = first.yesterday().ok().filter(|_| !forgotten).map(|day| {
         (
             day.strftime("%Y-%m").to_string(),
             day.strftime("%B").to_string(),
@@ -407,7 +435,7 @@ pub(crate) fn neighbours(month: &str) -> (MonthLink, MonthLink) {
     let next = first
         .checked_add(1.month())
         .ok()
-        .filter(|day| *day <= hora_core::clock::date(jiff::Timestamp::now()))
+        .filter(|day| *day <= hora_core::clock::date(now))
         .map(|day| {
             (
                 day.strftime("%Y-%m").to_string(),
@@ -462,8 +490,9 @@ fn maintenance_days(month: &str, id: &str, windows: &[Window]) -> Vec<u32> {
     for window in windows.iter().filter(|window| window.covers(id)) {
         // Only the month's own days can count: a window years long does
         // not walk every day of them.
-        let mut day = hora_core::clock::date(window.start).max(first);
-        let end = hora_core::clock::date(window.end).min(first.last_of_month());
+        let (start, end) = crate::summary::window_days(window);
+        let mut day = start.max(first);
+        let end = end.min(first.last_of_month());
         while day <= end {
             days.push(u32::from(day.day().unsigned_abs()));
             let Ok(next) = day.tomorrow() else { break };
@@ -523,10 +552,23 @@ mod tests {
 
     #[test]
     fn months_around_and_their_span() {
-        let (prev, _) = neighbours("2026-03");
-        assert_eq!(prev, Some(("2026-02".to_owned(), "February".to_owned())));
-        // A month in the future has no "next".
-        assert_eq!(neighbours("2999-01").1, None);
+        let link = |month: &str, name: &str| Some((month.to_owned(), name.to_owned()));
+        let now: jiff::Timestamp = "2026-04-10T12:00:00Z".parse().expect("time");
+        assert_eq!(
+            neighbours("2026-03", now),
+            (link("2026-02", "February"), link("2026-04", "April"))
+        );
+        // The next month has not started.
+        assert_eq!(neighbours("2026-04", now).1, None);
+        // No link to a month too old to be read: its page is a 404.
+        let mut month = first_day("2026-04").expect("date");
+        while let Some((before, _)) = neighbours(&month.strftime("%Y-%m").to_string(), now).0 {
+            month = first_day(&before).expect("date");
+        }
+        let end = |first: Date| hora_core::clock::unix(first.at(0, 0, 0, 0)).expect("time");
+        assert!(is_forgotten(end(month), now.as_second()));
+        let next = month.checked_add(1.month()).expect("date");
+        assert!(!is_forgotten(end(next), now.as_second()));
         assert_eq!(span("2026-02"), "1 to 28 February 2026");
         assert_eq!(span("2024-02"), "1 to 29 February 2024");
         assert_eq!(fmt::pct_bp(9997), "99.97 %");
@@ -544,7 +586,10 @@ mod tests {
             uptime_bp: Some(10_000),
             incidents: usize::from(downtime_secs > 0),
             downtime_secs,
+            local_incidents: 0,
             mttr_secs: None,
+            repairs: 0,
+            repair_secs: 0,
             slo_bp: slo_met.map(|_| 9_990),
             slo_met,
             budget_minutes: None,
@@ -585,6 +630,43 @@ mod tests {
             hosts.untargeted_out,
             "Targets met; 2 services without a target had outages"
         );
+    }
+
+    /// One service out nine times for a minute, one out once for an hour: the
+    /// average outage is 7 minutes, whatever each service's own average.
+    #[test]
+    fn recovery_is_averaged_over_the_outages() {
+        let row = |name, repairs, repair_secs, local_incidents| MonitorMonth {
+            repairs,
+            repair_secs,
+            mttr_secs: Some(repair_secs / 10),
+            local_incidents,
+            ..month_row(name, None, repair_secs)
+        };
+        let report = |rows| MonthReport {
+            month: "2026-06".to_owned(),
+            label: "June 2026".to_owned(),
+            rows,
+            maintenance: Vec::new(),
+        };
+        let figures = kpis(
+            &report(vec![row("Web", 9, 540, 0), row("Host", 1, 3600, 0)]),
+            |_| true,
+        );
+        assert_eq!(figures.mttr, "7 min");
+        assert_eq!(figures.local, "");
+        let figures = kpis(&report(vec![month_row("Web", None, 0)]), |_| true);
+        assert_eq!(figures.mttr, "n/a");
+        // What only one checkpoint saw is told, and counted nowhere else.
+        let figures = kpis(
+            &report(vec![MonitorMonth {
+                local_incidents: 2,
+                ..month_row("Web", None, 0)
+            }]),
+            |_| true,
+        );
+        assert_eq!(figures.incidents, 0);
+        assert!(figures.local.starts_with("2 times"), "{}", figures.local);
     }
 
     #[test]

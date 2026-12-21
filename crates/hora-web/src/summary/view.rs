@@ -25,13 +25,15 @@ pub(crate) struct Summary {
     #[serde(skip)]
     pub(crate) upcoming: Vec<MaintenanceView>,
     /// Shared with the groups' card lists (and the per-group pages derived
-    /// from this summary), so a view - chart SVG included - is built once.
+    /// from this summary), so a view is built once.
     #[serde(serialize_with = "serialize_views")]
     #[schema(value_type = Vec<MonitorView>)]
     pub(crate) monitors: Vec<Arc<MonitorView>>,
     /// Monitor groups: `(group_name, monitors)`. Ungrouped monitors appear under
     /// an empty-string key, always last.
     pub(crate) groups: Vec<GroupView>,
+    /// The watched peers (operator only; empty in every other view: which
+    /// nodes keep watch, and whether they do, is not a visitor's business).
     pub(crate) peers: Vec<PeerView>,
     /// Notification-channel health (operator only; empty in the public view).
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -74,6 +76,8 @@ pub(crate) struct RecentIncident {
     /// The operator's note on it, else what it answered (sanitized).
     pub(crate) note: Option<String>,
     pub(crate) resolved: bool,
+    /// Seen from this node only (see `Incident::seen_here_only`).
+    pub(crate) local: bool,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -328,6 +332,9 @@ pub(crate) struct DayCell {
     /// build, the largest share of the summary's memory and build time.)
     #[serde(skip)]
     pub(crate) permille: Option<i64>,
+    /// Some checks failed: a `degraded` day is then more than slow.
+    #[serde(skip)]
+    pub(crate) failed: bool,
     /// A configured maintenance window covering this monitor touched the day.
     #[serde(skip)]
     pub(crate) maint: bool,

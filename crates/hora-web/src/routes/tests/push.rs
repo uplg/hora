@@ -665,3 +665,27 @@ async fn the_builtin_monitors_cannot_be_pushed_from_outside() {
         assert!(recorded.is_empty());
     }
 }
+
+/// HEAD goes to the GET handler in axum: a link preview or a checker sending
+/// one to a push URL must record nothing, whichever form the URL has.
+#[tokio::test]
+async fn a_head_never_records_a_heartbeat() {
+    let (app, store) = app_with_pool(
+        "[page]\n[server]\n[[monitors]]\nid='job'\nname='Job'\nkind='push'\n\
+         interval_secs=60\nkuma_push=true\npush_token='synthetic-credential'\n\
+         [[monitors]]\nid='open'\nname='Open'\nkind='push'\ninterval_secs=60\n\
+         allow_unauthenticated=true\n",
+    )
+    .await;
+    for uri in ["/api/push/synthetic-credential?status=up", "/api/push/open"] {
+        let mut request = get(uri);
+        *request.method_mut() = Method::HEAD;
+        let res = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED, "{uri}");
+        assert_eq!(res.headers()[header::ALLOW], "GET, POST");
+    }
+    for id in ["job", "open"] {
+        let checks = hora_core::db::recent_checks(&store, id, 10).await.unwrap();
+        assert!(checks.is_empty(), "{id}");
+    }
+}

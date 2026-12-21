@@ -133,14 +133,15 @@ impl<'a> Document<'a> {
 /// navigation, and what this viewer may know about itself.
 fn site_header(chrome: &Chrome) -> Html {
     let q = raw(chrome.q());
-    let link = |href: String, name: &str, label: &str| {
+    let home = html! { (chrome.home()) (q) };
+    let link = |href: Html, name: &str, label: &str| {
         html! {
-            a.navlink href={ (href) (q) } aria-current=[(chrome.current == name).then_some("page")] { (label) }
+            a.navlink href=(href) aria-current=[(chrome.current == name).then_some("page")] { (label) }
         }
     };
     html! {
         header.top { div.page {
-            a.sign href={ "/" (q) } {
+            a.sign href=(home) {
                 @match (&chrome.logo, &chrome.logo_dark) {
                     (Some(logo), Some(dark)) => {
                         img.op-logo.for-light src=(logo) alt="";
@@ -153,12 +154,12 @@ fn site_header(chrome: &Chrome) -> Html {
                 span { "Status" }
             }
             nav aria-label="Pages" {
-                (link("/".to_owned(), "status", "Status")) " "
-                (link("/history".to_owned(), "history", "History")) " "
-                (link("/timeline".to_owned(), "timeline", "Timeline")) " "
-                (link(format!("/report/{}", chrome.month), "report", "Report"))
+                (link(home, "status", "Status")) " "
+                (link(html! { "/history" (q) }, "history", "History")) " "
+                (link(html! { "/timeline" (q) }, "timeline", "Timeline")) " "
+                (link(raw(chrome.report_href()), "report", "Report"))
                 @if chrome.operator {
-                    " " (link("/watchers".to_owned(), "watchers", "Watchers"))
+                    " " (link(html! { "/watchers" (q) }, "watchers", "Watchers"))
                 }
             }
             (raw(chrome.live()))
@@ -185,7 +186,7 @@ fn site_footer(chrome: &Chrome) -> Html {
             nav aria-label="More" {
                 a href={ "/history" (q) } { "Incident history" } " "
                 a href={ "/timeline" (q) } { "Timeline" } " "
-                a href={ "/report/" (chrome.month) (q) } { "Monthly report" } " "
+                a href=(raw(chrome.report_href())) { "Monthly report" } " "
                 a href="/history.atom" { "Atom feed" } " "
                 a href="/api/summary" { "JSON" }
             }

@@ -46,7 +46,7 @@ pub(crate) enum BudgetState {
     Met,
     /// A quarter of the budget or less is left.
     Low,
-    /// Nothing is left.
+    /// More than all of it is spent.
     Breached,
 }
 
@@ -170,6 +170,7 @@ pub(crate) fn build_bar(daily: &[DayRow], now: jiff::Timestamp, days: u16) -> Ve
                 date: date.clone(),
                 state: "empty",
                 permille: None,
+                failed: false,
                 maint: false,
             },
             |row| day_cell(date.clone(), row),
@@ -217,6 +218,7 @@ pub(crate) fn day_cell(date: String, row: &DayRow) -> DayCell {
         date,
         state: state.map_or("empty", |(state, _)| state),
         permille: state.map(|(_, permille)| permille),
+        failed: row.down > 0,
         maint: false,
     }
 }

@@ -74,7 +74,13 @@ impl Flood {
             slot.suppressed += 1;
             Admission::Coalesce {
                 suppressed: slot.suppressed,
-                retry_after: (slot.sent_at + window - now).max(0),
+                // Saturating: the window is the operator's figure, however
+                // absurd, and `sent_at + window` must not overflow on it.
+                retry_after: slot
+                    .sent_at
+                    .saturating_add(window)
+                    .saturating_sub(now)
+                    .max(0),
             }
         } else {
             // Fresh key (or the window had elapsed and the slot was pruned):
@@ -181,6 +187,16 @@ mod tests {
                 retry_after: 200
             }
         );
+    }
+
+    #[test]
+    fn an_absurd_window_does_not_overflow() {
+        let flood = Flood::default();
+        assert_eq!(flood.admit("m", Some("k"), 100, i64::MAX), Admission::Send);
+        assert!(matches!(
+            flood.admit("m", Some("k"), 200, i64::MAX),
+            Admission::Coalesce { suppressed: 1, .. }
+        ));
     }
 
     #[test]

@@ -61,8 +61,7 @@ impl HistoryTemplate {
                                         }
                                     }
                                     span.r {
-                                        @if incident.resolved { (state("up", "Resolved")) }
-                                        @else { (state("down", "Ongoing")) }
+                                        (outcome(incident.resolved, incident.local))
                                     }
                                 }
                             }
@@ -121,11 +120,38 @@ impl HistoryTemplate {
     }
 }
 
+/// An incident in one sentence: "Web was down for 41 min", "Web is down" - or,
+/// when only this node saw it, that one checkpoint could not reach it: the
+/// service was up for its users, and no page says otherwise.
+pub(crate) fn headline(monitor: &str, incident: &Incident, length: Option<&str>) -> String {
+    let what = if incident.seen_here_only() {
+        "unreachable from one checkpoint"
+    } else {
+        "down"
+    };
+    match (incident.ended_at, length) {
+        (Some(_), Some(length)) => format!("{monitor} was {what} for {length}"),
+        (Some(_), None) => format!("{monitor} was {what}"),
+        (None, _) => format!("{monitor} is {what}"),
+    }
+}
+
+/// Where an incident stands, as every list shows it.
+pub(crate) fn outcome(resolved: bool, local: bool) -> Html {
+    match (resolved, local) {
+        (true, _) => state("up", "Resolved"),
+        (false, true) => state("degraded", "One checkpoint only"),
+        (false, false) => state("down", "Ongoing"),
+    }
+}
+
 /// One incident, formatted for display.
 pub(crate) struct IncidentRow {
     id: i64,
     monitor: String,
     resolved: bool,
+    /// Seen from this node only (see `Incident::seen_here_only`).
+    local: bool,
     error: Option<String>,
     cause: Option<String>,
     impacted: Option<String>,
@@ -262,24 +288,27 @@ impl IncidentTemplate {
         html! {
             h2 { "Timeline" }
             ol.tl {
-                li {
-                    (glyph("down"))
-                    time datetime=(row.started_iso) { (row.started_short) }
-                    span.e {
-                        b { "Down" }
-                        span {
-                            @match &row.verdict {
-                                Some((_, verdict)) => (verdict),
-                                None => "Several failures in a row: Hora retries a single failure before it records anything.",
-                            }
-                        }
-                    }
-                }
+                // Before the down it came before: the text says by how much
+                // ("deploy api v2.3, 3 min before").
                 @if let Some(event) = &row.event {
                     li {
                         (glyph("info"))
-                        time datetime=(row.started_iso) { (row.started_short) }
+                        span.at { "Just before" }
                         span.e { b { "Recent change" } span { (event) } }
+                    }
+                }
+                li {
+                    (glyph(if row.local { "degraded" } else { "down" }))
+                    time datetime=(row.started_iso) { (row.started_short) }
+                    span.e {
+                        b { @if row.local { "Unreachable from one checkpoint" } @else { "Down" } }
+                        span {
+                            @match &row.verdict {
+                                Some((_, verdict)) => (verdict),
+                                None if row.local => "The other places could reach it: a network problem near this checkpoint, not an outage.",
+                                None => "Several failures in a row: Hora retries a single failure before it records anything.",
+                            }
+                        }
                     }
                 }
                 @match &row.ended_short {
@@ -287,16 +316,16 @@ impl IncidentTemplate {
                         (glyph("up"))
                         time datetime=[row.ended_iso.as_deref()] { (ended) }
                         span.e {
-                            b { "Up again" }
-                            span { @if let Some(length) = &row.length { "Down for " (length) "." } }
+                            b { @if row.local { "Reachable again" } @else { "Up again" } }
+                            span { @if let Some(length) = &row.length { "After " (length) "." } }
                         }
                     },
                     None => li {
                         (glyph("degraded"))
                         time datetime=(row.now_iso) { "Now" }
                         span.e {
-                            b { "Still down" }
-                            span { "This page updates when it answers again." }
+                            b { @if row.local { "Still unreachable from there" } @else { "Still down" } }
+                            span { "As of now: reload this page for the latest." }
                         }
                     },
                 }
@@ -331,7 +360,7 @@ impl IncidentTemplate {
         let main = html! {
             main id="main" class="page" {
                 nav.crumbs aria-label="Breadcrumb" {
-                    a href={ "/" (q) } { "Status" }
+                    a href={ (chrome.home()) (q) } { "Status" }
                     span.sep aria-hidden="true" { "/" }
                     a href=(monitor_href) { (row.monitor) }
                     span.sep aria-hidden="true" { "/" }
@@ -343,8 +372,7 @@ impl IncidentTemplate {
                         p.eyebrow {
                             span { "Post-mortem #" (row.id) }
                             span aria-hidden="true" { "·" }
-                            @if row.resolved { (state("up", "Resolved")) }
-                            @else { (state("down", "Ongoing")) }
+                            (outcome(row.resolved, row.local))
                         }
                         h1 { (row.headline) }
                         p.sub {
@@ -468,6 +496,7 @@ pub(crate) fn timeline_rows(entries: &[hora_core::timeline::Entry]) -> Vec<Timel
         .iter()
         .map(|entry| {
             let (state, word) = match entry.kind.as_str() {
+                "down" if entry.local_only => ("degraded", "One checkpoint only"),
                 "down" => ("down", "Down"),
                 "recovered" => ("up", "Up again"),
                 "alert" => ("degraded", "Alert"),
@@ -552,11 +581,7 @@ pub(crate) fn incident_rows(
                 .unwrap_or(&incident.monitor_id)
                 .clone();
             let length = incident.duration_s.map(fmt::duration);
-            let headline = match (&incident.ended_at, &length) {
-                (Some(_), Some(length)) => format!("{monitor} was down for {length}"),
-                (Some(_), None) => format!("{monitor} was down"),
-                (None, _) => format!("{monitor} is down"),
-            };
+            let headline = headline(&monitor, incident, length.as_deref());
             let start_day = at(incident.started_at, "%Y-%m-%d");
             let span = match incident.ended_at {
                 Some(ended) if at(ended, "%Y-%m-%d") == start_day => format!(
@@ -595,6 +620,7 @@ pub(crate) fn incident_rows(
                 length,
                 verdict: incident.vantage.as_deref().and_then(humanize_verdict),
                 resolved: incident.ended_at.is_some(),
+                local: incident.seen_here_only(),
                 error: incident.error.clone(),
                 cause: incident.cause.clone(),
                 impacted: incident
@@ -611,6 +637,13 @@ pub(crate) fn incident_rows(
         )
         .collect()
 }
+
+/// The feed's id, and the start of its entries'. An Atom id is an identity,
+/// not an address (RFC 4287, 4.2.6): it must not change with the host or the
+/// scheme the reader came through, or every entry is new again to a reader
+/// that follows both `http://` and `https://`, or a moved page. An incident's
+/// carries its start, which a database begun anew does not repeat.
+const FEED_ID: &str = "tag:hora,2026:history";
 
 pub(crate) fn render_atom(
     incidents: &[Incident],
@@ -638,7 +671,7 @@ pub(crate) fn render_atom(
         out,
         "  <link href=\"{base_url}/history\" rel=\"alternate\"/>"
     );
-    let _ = writeln!(out, "  <id>{base_url}/history.atom</id>");
+    let _ = writeln!(out, "  <id>{FEED_ID}</id>");
     let _ = writeln!(out, "  <author><name>Hora</name></author>");
 
     // The feed's `updated` is the most recent activity: an incident's end when
@@ -662,18 +695,23 @@ pub(crate) fn render_atom(
             .get(&incident.monitor_id)
             .map_or(incident.monitor_id.as_str(), String::as_str);
 
-        let status = if incident.ended_at.is_some() {
-            "Resolved"
-        } else {
-            "Ongoing"
+        let status = match (incident.ended_at, incident.seen_here_only()) {
+            (Some(_), false) => "Resolved",
+            (None, false) => "Ongoing",
+            (Some(_), true) => "Reachable again from one checkpoint",
+            (None, true) => "Unreachable from one checkpoint only",
         };
         let title = format!("{monitor_name} - {status}");
-        // The entry's permalink is its post-mortem page; it doubles as the id.
+        // The entry's permalink is its post-mortem page.
         let link = format!("{base_url}/incident/{}", incident.id);
 
         let _ = writeln!(out, "  <entry>");
         let _ = writeln!(out, "    <title>{}</title>", xml_escape(&title));
-        let _ = writeln!(out, "    <id>{link}</id>");
+        let _ = writeln!(
+            out,
+            "    <id>{FEED_ID}:incident:{}:{}</id>",
+            incident.id, incident.started_at
+        );
         let _ = writeln!(out, "    <link href=\"{link}\" rel=\"alternate\"/>");
 
         if let Some(dt) = hora_core::clock::at(incident.started_at) {
@@ -774,6 +812,7 @@ mod tests {
             snapshot: None,
             event: None,
             vantage: None,
+            local_only: None,
             created_at: 1000,
         };
         let names = HashMap::from([("web".to_owned(), "Web".to_owned())]);
@@ -793,11 +832,13 @@ mod tests {
         assert!(xml.contains("&lt;p&gt;&lt;strong&gt;Error:"), "{xml}");
         assert!(xml.contains("&amp;lt;script&amp;gt;"), "{xml}");
         assert!(!xml.contains("<p>") && !xml.contains("<script>"), "{xml}");
-        // Ids and links point at the real post-mortem route.
+        // The link points at the real post-mortem route; the id names the
+        // incident whatever the host the feed is read through.
         assert!(
-            xml.contains("<id>https://status.example/incident/7</id>"),
+            xml.contains("<id>tag:hora,2026:history:incident:7:1000</id>"),
             "{xml}"
         );
+        assert_eq!(xml.matches("https://status.example").count(), 3, "{xml}");
         assert!(
             xml.contains("<link href=\"https://status.example/incident/7\" rel=\"alternate\"/>"),
             "{xml}"
@@ -821,11 +862,12 @@ mod tests {
             snapshot: Some("HTTP/2 503\n\nmaintenance".to_owned()),
             event: Some("deploy api v2.3, 3 min before".to_owned()),
             vantage: Some("confirmed down from 2/2 vantage points".to_owned()),
+            local_only: None,
             created_at: 1000,
         };
         let names = HashMap::from([("db".to_owned(), "Database".to_owned())]);
 
-        let rows = incident_rows(&[incident], &names);
+        let rows = incident_rows(std::slice::from_ref(&incident), &names);
         assert_eq!(rows[0].monitor, "Database");
         assert!(rows[0].resolved);
         assert_eq!(rows[0].length.as_deref(), Some("1 min 30 s"));
@@ -840,6 +882,22 @@ mod tests {
             rows[0].vantage.as_deref(),
             Some("confirmed down from 2/2 vantage points")
         );
+
+        // Seen from this node only: never "down", never an "ongoing" outage.
+        let local = Incident {
+            ended_at: None,
+            local_only: Some(true),
+            ..incident
+        };
+        let rows = incident_rows(std::slice::from_ref(&local), &names);
+        assert_eq!(
+            rows[0].headline,
+            "Database is unreachable from one checkpoint"
+        );
+        let shown = outcome(rows[0].resolved, rows[0].local).into_string();
+        assert!(shown.contains("One checkpoint only"), "{shown}");
+        let xml = render_atom(&[local], &names, "http://x", "Status");
+        assert!(!xml.contains("Ongoing"), "{xml}");
 
         // Unknown id (monitor removed from config): fall back to the id.
         let orphan = Incident {
@@ -856,6 +914,7 @@ mod tests {
             snapshot: None,
             event: None,
             vantage: None,
+            local_only: None,
             created_at: 1000,
         };
         let rows = incident_rows(&[orphan], &HashMap::new());

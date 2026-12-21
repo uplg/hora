@@ -7,7 +7,7 @@ use std::sync::Arc;
 use hora_core::config::Monitor;
 use hora_core::db::{self, DayRow, Latest, Point};
 use hora_core::status::MonitorState;
-use hora_core::{slo, topology};
+use hora_core::{SECONDS_PER_DAY, slo, topology};
 
 use super::status::{
     BudgetState, build_bar, cert_days_left, cert_label, cert_state_for, iso, slo_state,
@@ -38,6 +38,18 @@ pub(crate) struct MonitorData<'a> {
     pub(super) vantage: &'a HashMap<String, Vec<hora_core::mesh::vantage::PeerVantage>>,
 }
 
+/// The first and the last day a window touches (UTC). Its end is the instant
+/// it is over: one that ends at midnight does not touch the day that begins.
+pub(crate) fn window_days(
+    window: &hora_core::planned::Window,
+) -> (jiff::civil::Date, jiff::civil::Date) {
+    let last = hora_core::clock::shift(window.end, -1).max(window.start);
+    (
+        hora_core::clock::date(window.start),
+        hora_core::clock::date(last),
+    )
+}
+
 /// Mark the bar's days a maintenance window covering `id` touched (the
 /// windows stay in the config, and a year in the database, after they end:
 /// past ones show too).
@@ -47,9 +59,9 @@ fn mark_maintenance(
     id: &str,
 ) {
     for window in windows.iter().filter(|window| window.covers(id)) {
+        let (first, last) = window_days(window);
         // ISO dates compare as strings.
-        let first = window.start.strftime("%Y-%m-%d").to_string();
-        let last = window.end.strftime("%Y-%m-%d").to_string();
+        let (first, last) = (first.to_string(), last.to_string());
         for cell in bar
             .iter_mut()
             .filter(|cell| cell.date >= first && cell.date <= last)
@@ -172,12 +184,28 @@ pub(crate) fn build_monitor_view(
 }
 
 /// The per-vantage line of a card: each peer's view of this target, with a
-/// pre-formatted label ("Hora B: 220 ms", "Hora C: down").
+/// pre-formatted label ("Hora B: 220 ms", "Hora C: down"). A peer is one
+/// place however many of its monitors watch the target: its worst view
+/// stands for it, so "2 of 3 places" counts places.
 fn vantage_views(
     map: &HashMap<String, Vec<hora_core::mesh::vantage::PeerVantage>>,
     monitor: &Monitor,
 ) -> Vec<VantageView> {
-    hora_core::mesh::vantage::for_monitor(map, monitor)
+    let rank = |status: MonitorState| match status {
+        MonitorState::Unknown => 0,
+        MonitorState::Up => 1,
+        MonitorState::Degraded => 2,
+        MonitorState::Down => 3,
+    };
+    let mut places: Vec<hora_core::mesh::vantage::PeerVantage> = Vec::new();
+    for view in hora_core::mesh::vantage::for_monitor(map, monitor) {
+        match places.iter_mut().find(|place| place.peer == view.peer) {
+            Some(place) if rank(view.status) > rank(place.status) => *place = view,
+            Some(_) => {}
+            None => places.push(view),
+        }
+    }
+    places
         .into_iter()
         .map(|view| {
             let label = match (view.status.as_str(), view.p50_ms) {
@@ -277,9 +305,11 @@ struct BudgetView {
 }
 
 /// Compute the error budget over the monitor's SLO window from the merged
-/// daily rows (which extend beyond raw retention thanks to the aggregates).
-/// Coverage counts only days with data, so a young monitor shows a mostly
-/// intact budget rather than a fictional one.
+/// daily rows (which extend beyond raw retention thanks to the aggregates):
+/// each day spends its share of failed checks over the time it was watched.
+/// That is the whole day, except today (the part gone by) and the monitor's
+/// first day with data (what its checks amount to): counted whole, a first
+/// failed check on a new monitor spent hours of budget nobody was down.
 fn budget_view(monitor: &Monitor, ctx: &SummaryCtx, daily: &[DayRow]) -> Option<BudgetView> {
     let slo_bp = monitor.slo_uptime?;
     let window = monitor.slo_window_days();
@@ -289,21 +319,36 @@ fn budget_view(monitor: &Monitor, ctx: &SummaryCtx, daily: &[DayRow]) -> Option<
     let cutoff = hora_core::clock::shift_days(ctx.now, -i64::from(window).saturating_sub(1))
         .strftime("%Y-%m-%d")
         .to_string();
-    let mut available = 0_i64;
-    let mut total = 0_i64;
-    let mut days = 0_i64;
+    let today = hora_core::clock::date(ctx.now).to_string();
+    let first = daily.iter().map(|row| row.day.as_str()).min();
+    let interval = i64::try_from(monitor.interval_secs).unwrap_or(i64::MAX);
+    let mut spent = 0_i64;
     // ISO dates compare lexicographically, so a string cutoff suffices.
     for row in daily.iter().filter(|row| row.day >= cutoff) {
-        available += row.up + row.degraded;
-        total += row.up + row.down + row.degraded;
-        days += 1;
+        let total = row.up + row.down + row.degraded;
+        if total <= 0 {
+            continue;
+        }
+        let mut watched = if row.day == today {
+            ctx.timestamp.rem_euclid(SECONDS_PER_DAY)
+        } else {
+            SECONDS_PER_DAY
+        };
+        if first == Some(row.day.as_str()) {
+            watched = watched.min(total.saturating_mul(interval));
+        }
+        spent += row.down.saturating_mul(watched) / total;
     }
-    let covered_minutes = days.min(i64::from(window)) * 1440;
     let budget_total = slo::budget_minutes(window, slo_bp);
-    let left = (budget_total - slo::consumed_minutes(available, total, covered_minutes)).max(0);
-    let state = if left == 0 {
+    // The state goes by the second: a tight target over a short window allows
+    // less than a minute, which is not a budget already spent.
+    let allowed =
+        i64::from(window) * SECONDS_PER_DAY * i64::from(10_000 - slo_bp.min(9_999)) / 10_000;
+    let left_secs = allowed - spent;
+    let left = left_secs.max(0) / 60;
+    let state = if left_secs < 0 {
         BudgetState::Breached
-    } else if left.saturating_mul(4) <= budget_total {
+    } else if left_secs.saturating_mul(4) <= allowed {
         BudgetState::Low
     } else {
         BudgetState::Met
@@ -339,7 +384,7 @@ mod tests {
 
     use super::super::SummaryCtx;
     use super::super::status::BudgetState;
-    use super::budget_view;
+    use super::{MonitorState, budget_view, vantage_views, window_days};
 
     fn day(now: jiff::Timestamp, days_ago: i64, up: i64, down: i64) -> DayRow {
         DayRow {
@@ -377,18 +422,133 @@ mod tests {
         let whole = 7 * 1440 / 100;
 
         // Seven clean days in the window, and a day-long outage just out of it.
-        let mut daily: Vec<DayRow> = (0..7).map(|ago| day(now, ago, 100, 0)).collect();
-        daily.push(day(now, 7, 0, 100));
+        let mut daily: Vec<DayRow> = (0..7).map(|ago| day(now, ago, 1440, 0)).collect();
+        daily.push(day(now, 7, 0, 1440));
         let budget = budget_view(monitor, &ctx, &daily).expect("an SLO is set");
         assert_eq!(budget.total, whole);
         assert_eq!(budget.left, whole, "a day out of the window spent budget");
         assert_eq!(budget.state, BudgetState::Met);
 
         // The same outage on the window's first day counts.
-        let mut daily: Vec<DayRow> = (0..6).map(|ago| day(now, ago, 100, 0)).collect();
-        daily.push(day(now, 6, 0, 100));
+        let mut daily: Vec<DayRow> = (0..6).map(|ago| day(now, ago, 1440, 0)).collect();
+        daily.push(day(now, 6, 0, 1440));
         let budget = budget_view(monitor, &ctx, &daily).expect("an SLO is set");
         assert_eq!(budget.left, 0);
         assert_eq!(budget.state, BudgetState::Breached);
+    }
+
+    fn slo_monitor(slo: &str, window_days: u16) -> hora_core::config::Config {
+        hora_core::config::parse(&format!(
+            "[page]\n[server]\n[[monitors]]\nid = \"web\"\nname = \"Web\"\n\
+             target = \"https://example.com\"\ninterval_secs = 60\n\
+             slo_uptime = {slo}\nslo_window_days = {window_days}\n"
+        ))
+        .expect("config")
+    }
+
+    /// One failed check out of the first two: a minute, not half a day.
+    #[test]
+    fn a_new_monitor_spends_what_was_watched() {
+        let config = slo_monitor("99", 30);
+        // 13:46 UTC.
+        let now = hora_core::clock::at(1_780_062_400).expect("date");
+        let ctx = SummaryCtx {
+            now,
+            timestamp: now.as_second(),
+            alerts: hora_core::config::Alerts::default(),
+            cert_threshold: 14,
+            history_days: 90,
+        };
+        let budget =
+            budget_view(&config.monitors[0], &ctx, &[day(now, 0, 1, 1)]).expect("an SLO is set");
+        assert_eq!(budget.left, budget.total - 1);
+        // An older monitor's day so far: half its checks are half the time
+        // gone by, not half of 24 hours.
+        let gone = now.as_second() % 86_400;
+        let budget = budget_view(
+            &config.monitors[0],
+            &ctx,
+            &[day(now, 1, 1440, 0), day(now, 0, 400, 400)],
+        )
+        .expect("an SLO is set");
+        assert_eq!(budget.left, (budget.total * 60 - gone / 2) / 60);
+    }
+
+    /// 99.99 % over a day allows under nine seconds: zero whole minutes, and
+    /// yet nothing is breached until something fails.
+    #[test]
+    fn a_budget_under_a_minute_is_not_breached_from_the_start() {
+        let config = slo_monitor("99.99", 1);
+        let now = hora_core::clock::at(1_780_062_400).expect("date");
+        let ctx = SummaryCtx {
+            now,
+            timestamp: now.as_second(),
+            alerts: hora_core::config::Alerts::default(),
+            cert_threshold: 14,
+            history_days: 90,
+        };
+        let state = |up, down| {
+            budget_view(&config.monitors[0], &ctx, &[day(now, 0, up, down)])
+                .expect("an SLO is set")
+                .state
+        };
+        assert_eq!(state(700, 0), BudgetState::Met);
+        assert_eq!(state(700, 1), BudgetState::Breached);
+    }
+
+    /// A window that ends at midnight is over when the day begins.
+    #[test]
+    fn a_window_ending_at_midnight_leaves_the_next_day_alone() {
+        let window = |start: &str, end: &str| {
+            let config = hora_core::config::parse(&format!(
+                "[page]\n[server]\n[[monitors]]\nid = \"web\"\nname = \"Web\"\n\
+                 target = \"https://example.com\"\ninterval_secs = 60\n\
+                 [[maintenance]]\ntitle = \"w\"\nstart = \"{start}\"\nend = \"{end}\"\n"
+            ))
+            .expect("config");
+            let schedule = hora_core::planned::Schedule::merged(&config, &[], 0, i64::MAX);
+            let (first, last) = window_days(&schedule.windows()[0]);
+            (first.to_string(), last.to_string())
+        };
+        let days = |first: &str, last: &str| (first.to_owned(), last.to_owned());
+        assert_eq!(
+            window("2026-05-01T22:00:00Z", "2026-05-02T00:00:00Z"),
+            days("2026-05-01", "2026-05-01")
+        );
+        assert_eq!(
+            window("2026-05-01T22:00:00Z", "2026-05-02T00:00:01Z"),
+            days("2026-05-01", "2026-05-02")
+        );
+    }
+
+    /// A peer with two monitors on one target is one place, and its worst
+    /// view is the one shown.
+    #[test]
+    fn a_peer_is_one_place_however_many_monitors_it_has() {
+        let config = slo_monitor("99", 30);
+        let view = |peer: &str, status, p50_ms| hora_core::mesh::vantage::PeerVantage {
+            peer: peer.to_owned(),
+            status,
+            p50_ms,
+        };
+        let map = std::collections::HashMap::from([(
+            "http|https://example.com".to_owned(),
+            vec![
+                view("Paris", MonitorState::Up, Some(80)),
+                view("Oslo", MonitorState::Up, Some(30)),
+                view("Paris", MonitorState::Down, None),
+            ],
+        )]);
+        let seen: Vec<(String, MonitorState)> = vantage_views(&map, &config.monitors[0])
+            .into_iter()
+            .map(|view| (view.peer, view.status))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("Paris".to_owned(), MonitorState::Down),
+                ("Oslo".to_owned(), MonitorState::Up)
+            ]
+        );
     }
 }

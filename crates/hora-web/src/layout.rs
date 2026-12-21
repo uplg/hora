@@ -25,6 +25,7 @@ use axum::http::request::Parts;
 
 use crate::AppState;
 use crate::handlers::assets::ASSET_VERSION;
+use crate::visibility::Audience;
 
 /// The kiosk refresh a page may ask for with `?refresh=`, in seconds:
 /// anything outside is ignored (no refresh, the default).
@@ -48,6 +49,9 @@ pub(crate) struct Chrome {
     /// Whether the viewer holds the operator token (shows the operator pill
     /// and the watchers link).
     pub(crate) operator: bool,
+    /// The group whose token the viewer holds, URL-encoded: its pages are the
+    /// ones the navigation leads to.
+    group: Option<String>,
     /// The asset cache buster (`?v=`).
     pub(crate) v: &'static str,
     /// This month (`2026-10`), the report link's target.
@@ -76,9 +80,15 @@ pub(crate) struct PerRequest {
     pub(crate) theme_label: &'static str,
     /// `?refresh=<secs>` within [`REFRESH_SECS`]: the page reloads itself.
     pub(crate) refresh: Option<u16>,
-    /// A `?token=` came with the request (whatever it opens).
-    pub(crate) has_token: bool,
+    /// The `?token=` that came with the request, whatever it opens, ready to
+    /// follow a `?` or `&`. In no link until [`Chrome::carry_token`] puts it
+    /// there; one longer than [`MAX_TOKEN_CHARS`] is no token at all.
+    token: Option<String>,
 }
+
+/// The longest `?token=` a page takes notice of. A token goes into every link
+/// of the page, so an unbounded one multiplied the request into the answer.
+const MAX_TOKEN_CHARS: usize = 256;
 
 /// A part of a page that depends on the request, not on the audience.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,27 +166,18 @@ impl PerRequest {
             "dark" => Some("dark"),
             _ => None,
         });
-        let token = last("token").filter(|token| !token.is_empty());
+        let token = last("token")
+            .filter(|token| !token.is_empty() && token.chars().count() <= MAX_TOKEN_CHARS)
+            .map(|token| format!("token={}", hora_core::fmt::percent_encode(token)));
         let refresh = last("refresh")
             .and_then(|value| value.parse::<u16>().ok())
             .filter(|secs| REFRESH_SECS.contains(secs));
 
-        let mut carried = Vec::new();
-        if let Some(token) = token {
-            carried.push(format!("token={}", hora_core::fmt::percent_encode(token)));
-        }
-        if let Some(theme) = theme {
-            carried.push(format!("theme={theme}"));
-        }
-        let q = if carried.is_empty() {
-            String::new()
-        } else {
-            format!("?{}", carried.join("&"))
-        };
+        let q = theme.map_or_default(|theme| format!("?theme={theme}"));
 
-        // The switch keeps every other parameter (a report's `group`, the
-        // token, a kiosk's refresh) and moves the theme one step along. It is
-        // a query-only link, so the same bytes serve every path of the page.
+        // The switch keeps every other parameter (a report's `group`, a
+        // kiosk's refresh) and moves the theme one step along. It is a
+        // query-only link, so the same bytes serve every path of the page.
         let (next, theme_label) = match theme {
             None => (Some("light"), "Auto"),
             Some("light") => (Some("dark"), "Light"),
@@ -184,7 +185,7 @@ impl PerRequest {
         };
         let mut kept: Vec<String> = pairs
             .iter()
-            .filter(|(key, _)| key != "theme")
+            .filter(|(key, _)| key != "theme" && key != "token")
             .map(|(key, value)| {
                 format!(
                     "{}={}",
@@ -202,8 +203,13 @@ impl PerRequest {
             theme_href: format!("?{}", kept.join("&")),
             theme_label,
             refresh,
-            has_token: token.is_some(),
+            token,
         }
+    }
+
+    /// Whether a `?token=` came with the request, whatever it opens.
+    pub(crate) fn has_token(&self) -> bool {
+        self.token.is_some()
     }
 
     /// Whether this request asks for nothing of its own: the pre-filled
@@ -220,7 +226,7 @@ impl PerRequest {
             theme_href: "?theme=light".to_owned(),
             theme_label: "Auto",
             refresh: None,
-            has_token: false,
+            token: None,
         }
     }
 
@@ -295,6 +301,7 @@ impl Chrome {
             logo_dark: logo_dark.map(|version| format!("/logo-dark?v={version}")),
             current: "",
             operator: false,
+            group: None,
             v: ASSET_VERSION.as_str(),
             month: jiff::Timestamp::now().strftime("%Y-%m").to_string(),
             req: PerRequest::from_uri(uri),
@@ -312,6 +319,50 @@ impl Chrome {
         self
     }
 
+    /// Put the request's `?token=` in the page's links, first - when it
+    /// `opens` something on this page (see `auth::Viewer::query_token_opens`).
+    /// A token that opens nothing is left out: it is of no use to the next
+    /// page, and anyone can make a link that holds one.
+    #[must_use]
+    pub(crate) fn carry_token(mut self, opens: bool) -> Self {
+        if let Some(token) = self.req.token.take().filter(|_| opens) {
+            for query in [&mut self.req.q, &mut self.req.theme_href] {
+                *query = match query.strip_prefix('?').filter(|rest| !rest.is_empty()) {
+                    Some(rest) => format!("?{token}&{rest}"),
+                    None => format!("?{token}"),
+                };
+            }
+        }
+        self
+    }
+
+    /// Point the navigation at `audience`'s own pages: a group token opens
+    /// its group's status page and report, not the whole ones.
+    #[must_use]
+    pub(crate) fn seen_by(mut self, audience: &Audience) -> Self {
+        self.operator = *audience == Audience::Operator;
+        self.group = match audience {
+            Audience::Group(group) => Some(hora_core::fmt::percent_encode(group)),
+            _ => None,
+        };
+        self
+    }
+
+    /// The status page's path.
+    pub(crate) fn home(&self) -> String {
+        self.group
+            .as_ref()
+            .map_or_else(|| "/".to_owned(), |group| format!("/status/{group}"))
+    }
+
+    /// This month's report, with the query its link carries (HTML).
+    pub(crate) fn report_href(&self) -> String {
+        match &self.group {
+            Some(group) => format!("/report/{}?group={group}{}", self.month, self.q_more()),
+            None => format!("/report/{}{}", self.month, self.q()),
+        }
+    }
+
     /// Mark the navigation entry this page is.
     #[must_use]
     pub(crate) fn at(mut self, current: &'static str) -> Self {
@@ -319,15 +370,8 @@ impl Chrome {
         self
     }
 
-    /// Record whether the viewer is the operator.
-    #[must_use]
-    pub(crate) fn operator(mut self, operator: bool) -> Self {
-        self.operator = operator;
-        self
-    }
-
     /// A per-request part, as HTML: the marker in a cached render, else this
-    /// request's value. The templates print it unescaped (`|safe`), so both
+    /// request's value. The templates write it unescaped (`page::raw`), so both
     /// renders write the very same characters.
     fn hole(&self, hole: Hole) -> Cow<'_, str> {
         if self.holes {
@@ -398,21 +442,24 @@ impl Spliced {
         let text = std::str::from_utf8(&whole).unwrap_or_default();
         let mut pieces = Vec::new();
         let mut holes = Vec::new();
-        let mut from = 0;
-        while let Some(found) = text[from..].find(prefix.as_str()) {
-            let at = from + found;
+        // `from`: where the piece being cut starts; `search`: where to look on.
+        let (mut from, mut search) = (0, 0);
+        while let Some(found) = text[search..].find(prefix.as_str()) {
+            let at = search + found;
             let index = text
                 .get(at + prefix.len()..at + prefix.len() + 2)
                 .and_then(|digits| digits.parse::<usize>().ok())
                 .and_then(|index| Hole::ALL.get(index));
             let Some(&hole) = index else {
-                // Not one of ours after all (it cannot be forged; be safe).
-                from = at + prefix.len();
+                // Not one of ours after all (it cannot be forged; be safe):
+                // it stays in the piece as the text it is.
+                search = at + prefix.len();
                 continue;
             };
             pieces.push(whole.slice(from..at));
             holes.push(hole);
             from = at + marker_len;
+            search = from;
         }
         pieces.push(whole.slice(from..));
         let mut spliced = Self {
@@ -531,7 +578,7 @@ mod tests {
 
     #[test]
     fn carries_token_and_theme_only() {
-        let page = chrome("/status/App?token=a%20b&theme=dark&group=X");
+        let page = chrome("/status/App?token=a%20b&theme=dark&group=X").carry_token(true);
         assert_eq!(page.req.q, "?token=a%20b&theme=dark");
         assert_eq!(page.req.theme, Some("dark"));
         assert_eq!(page.initial, "P");
@@ -603,7 +650,7 @@ mod tests {
             "/status/A?theme=light&refresh=30&x=%3Cy%3E",
             "/?token=a%26b",
         ] {
-            let direct = chrome(uri);
+            let direct = chrome(uri).carry_token(true);
             assert_eq!(
                 cached.serve(&direct.req),
                 Bytes::from(page(&direct)),
@@ -636,7 +683,9 @@ mod tests {
     /// render is dropped, not baked in.
     #[test]
     fn a_cached_render_holds_no_token() {
-        let chrome = chrome("/?token=s3cret&theme=dark").cached();
+        let chrome = chrome("/?token=s3cret&theme=dark")
+            .carry_token(true)
+            .cached();
         let rendered = format!(
             "{}{}{}",
             chrome.q(),
@@ -661,6 +710,23 @@ mod tests {
         let text = "a\u{E000}0000000000000000 01\u{E001}b".to_owned();
         let spliced = Spliced::new(text.clone());
         assert_eq!(spliced.serve(&PerRequest::plain()), Bytes::from(text));
+        // Even with the nonce but no hole of ours, no text is lost.
+        let text = format!("before{}99after", MARKERS.0);
+        let spliced = Spliced::new(text.clone());
+        assert_eq!(spliced.serve(&PerRequest::plain()), Bytes::from(text));
+    }
+
+    #[test]
+    fn a_token_that_opens_nothing_stays_out_of_the_links() {
+        let page = chrome("/?token=guess&theme=dark");
+        assert!(page.req.has_token());
+        let page = page.carry_token(false);
+        assert_eq!(page.req.q, "?theme=dark");
+        assert_eq!(page.req.theme_href, "?");
+        // An overlong one is no token at all.
+        let long = chrome(&format!("/?token={}", "x".repeat(MAX_TOKEN_CHARS + 1)));
+        assert_eq!(long.req, PerRequest::plain());
+        assert_eq!(long.carry_token(true).req, PerRequest::plain());
     }
 
     #[test]

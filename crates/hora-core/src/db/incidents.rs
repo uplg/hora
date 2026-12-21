@@ -30,7 +30,20 @@ pub struct Incident {
     /// The multi-vantage verdict recorded once the peers answered; `None` when
     /// no peers were asked.
     pub vantage: Option<String>,
+    /// How the down was routed (see [`set_incident_local_only`]); read it
+    /// through [`Self::seen_here_only`].
+    pub local_only: Option<bool>,
     pub created_at: i64,
+}
+
+impl Incident {
+    /// Whether only this node saw it: every peer that answered reached the
+    /// service, to the end. A network problem near this node, not an outage,
+    /// and worded so wherever an incident is shown.
+    #[must_use]
+    pub fn seen_here_only(&self) -> bool {
+        self.local_only == Some(true)
+    }
 }
 
 /// Record the start of an incident (monitor going down).
@@ -251,8 +264,9 @@ pub async fn recent_incidents(store: &Store, limit: i64) -> sqlx::Result<Vec<Inc
     .await
 }
 
-/// One monitor's incidents started since `since`, newest first, at most
-/// `limit` (its own page: an indexed read of its rows only).
+/// One monitor's incidents still open or ended after `since` - one that began
+/// long before is part of the period too - newest first, at most `limit` (its
+/// own page: an indexed read of its rows only).
 ///
 /// # Errors
 ///
@@ -266,7 +280,7 @@ pub async fn monitor_incidents(
     sqlx::query_as::<_, Incident>(concat!(
         "SELECT ",
         incident_columns!(),
-        " FROM incidents WHERE monitor_id = ? AND started_at >= ? \
+        " FROM incidents WHERE monitor_id = ? AND (ended_at IS NULL OR ended_at > ?) \
          ORDER BY started_at DESC, id DESC LIMIT ?"
     ))
     .bind(monitor_id)

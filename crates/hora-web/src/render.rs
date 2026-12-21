@@ -1,5 +1,5 @@
-//! Server-rendered SVG: the owl, the daily bar, the latency sparkline and the
-//! status/uptime badges.
+//! Server-rendered SVG: the owl, the daily bar, the meters and the latency
+//! charts (the badges are drawn in `crate::badge`).
 
 use std::fmt::Write as _;
 
@@ -159,7 +159,13 @@ fn runs(days: &[u8]) -> Vec<(u8, usize, usize)> {
     out
 }
 
-/// Render the daily bar, oldest day first, from day cell classes.
+/// The days a phone's bar shows: its last thirty, however many it has.
+pub(crate) const PHONE_DAYS: u16 = 30;
+
+/// Render the daily bar, oldest day first, from day cell classes. The svg's
+/// `width` is the phone's: as many times the row as the bar holds thirty
+/// days, its right end in view (wider screens set theirs in the stylesheet).
+/// An attribute, since the stylesheet cannot know how many days there are.
 pub(crate) fn day_bar(days: &[u8]) -> Html {
     let shape = |class: u8| match class {
         b'u' => (0, 22),
@@ -168,8 +174,11 @@ pub(crate) fn day_bar(days: &[u8]) -> Html {
         b'm' => (11, 11),
         _ => (18, 4),
     };
+    let percent = (days.len() * 100)
+        .div_ceil(usize::from(PHONE_DAYS))
+        .max(100);
     html! {
-        svg viewBox={ "0 0 " (days.len().max(1)) " 29" } preserveAspectRatio="none"
+        svg viewBox={ "0 0 " (days.len().max(1)) " 29" } width={ (percent) "%" } preserveAspectRatio="none"
             aria-hidden="true" focusable="false" {
             g mask="url(#gaps)" {
                 @for (class, start, run) in runs(days) {
@@ -214,7 +223,9 @@ pub(crate) fn day_strip(days: &[u8], month_days: usize) -> Html {
 /// an attribute, not an inline style the CSP would refuse.
 pub(crate) fn meter(value: i64, max: i64, class: &str) -> Html {
     let filled = if max > 0 {
-        (value.clamp(0, max) * 100) / max
+        // In 128 bits: a peer's answer time may be any `i64`.
+        let percent = i128::from(value.clamp(0, max)) * 100 / i128::from(max);
+        i64::try_from(percent).unwrap_or(100)
     } else {
         0
     };
@@ -764,6 +775,13 @@ mod tests {
         days[89] = b'd';
         let svg = day_bar(&days).into_string();
         assert!(svg.starts_with("<svg viewBox=\"0 0 90 29\""), "{svg}");
+        // A phone shows its last thirty days: thirty to a row whatever the
+        // bar's length, and a shorter bar whole.
+        assert!(svg.contains("width=\"300%\""), "{svg}");
+        let width = |days: usize| text(&day_bar(&vec![b'u'; days]));
+        assert!(width(365).contains("width=\"1217%\""));
+        assert!(width(30).contains("width=\"100%\""));
+        assert!(width(7).contains("width=\"100%\""));
         // up, down, up, slow: four runs, not ninety nodes.
         assert_eq!(svg.matches("<rect").count(), 4, "{svg}");
         assert!(
@@ -777,6 +795,14 @@ mod tests {
         assert!(svg.contains("mask=\"url(#gaps)\""));
         // An empty bar still renders a valid (blank) svg.
         assert!(text(&day_bar(&[])).contains("viewBox=\"0 0 1 29\""));
+    }
+
+    #[test]
+    fn a_meter_takes_any_value() {
+        let fill = |value, max| text(&meter(value, max, "m"));
+        assert!(fill(i64::MAX, i64::MAX).contains("class=\"fill\" width=\"100\""));
+        assert!(fill(1, 4).contains("class=\"fill\" width=\"25\""));
+        assert!(fill(1, 0).contains("class=\"fill\" width=\"0\""));
     }
 
     #[test]
