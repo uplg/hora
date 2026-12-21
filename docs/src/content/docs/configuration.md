@@ -20,6 +20,7 @@ documents every option; this page covers the mechanics.
 | `[[maintenance]]` | Scheduled windows that mute alerts |
 | `[[incidents]]` | Manual announcements shown as a status page banner |
 | `[[monitors]]` | The monitors themselves |
+| `[connectivity]` | Telling this machine being offline from everything being down ([Concepts](../concepts/#when-horas-own-machine-is-offline)) |
 | `[digest]` | The periodic recap sent to your channels (optional) |
 | `[updates]` | The daily check for a new Hora release, and who is told ([Upgrading](../upgrading/#knowing-a-new-release-is-out)) |
 | `[health]` / `[[peers]]` | Mutual surveillance ([dead-man's switch](../guides/peers/)) |
@@ -85,12 +86,15 @@ Put `view_token`, not `auth_token`, in any URL that leaves your hands: a
 kiosk, a bookmark, a colleague. If it leaks it shows the page; it cannot
 mute an alert or pin a banner. The two must differ.
 
-Three rules hold for all of them, checked at load:
+Four rules hold for all of them, checked at load:
 
 - **At least 16 characters.** A shorter `auth_token`, `view_token`, group
   token, `push_token` or `listen_token` fails startup
   (`openssl rand -hex 16` makes one). A `ping_token` is the receiver's
   secret, so a short one only warns.
+- **One token, one role.** The same value cannot be the operator's and a
+  group's, or a push monitor's and a peer's: whoever holds one would hold the
+  other. `hora check` refuses it.
 - **A push monitor sets a `push_token`, a watched peer a `listen_token`.**
   Their ids are public (the page, the API, `/healthz`), so the id alone
   must not be enough to fake a heartbeat and hide an outage. On a network
@@ -157,6 +161,9 @@ A few `[server]` settings are read once at startup and need a restart:
 `bind`, `allowed_origins`, the rate limit (`rate_limit_burst`,
 `rate_limit_refill_secs`), `client_ip_header`, `trusted_proxies`,
 `max_connections`, `max_connections_per_ip`, `database_path` and `database`.
+
+Hora speaks HTTP/1.1 only. A proxy in front of it must not use HTTP/2 in
+clear text (`h2c`) towards it: such a connection is closed at once.
 
 ### Connections and memory
 
@@ -258,6 +265,10 @@ dangling is fixed rather than failed:
 | Monitor invalid (type error, unknown key, bad value, duplicate id) | Not loaded; of duplicates the first one is |
 | Channel invalid (or a duplicate name) | Not loaded; routes to it are removed (one issue per channel) |
 | Maintenance window invalid | Not loaded |
+| A `notify` route to a channel that is not loaded | The route is removed; a monitor left with none alerts through every channel |
+| A token used for two roles | A group's is ignored; a `push_token` or `listen_token` still works, until you change it |
+| A retention of 0 days | The default is used |
+| A `ping_url` that is not an http(s) URL | The peer is still watched, but not pinged |
 | `depends_on` names a monitor that is not loaded, or forms a cycle | That dependency is ignored |
 | `server.group_tokens` group without a loaded monitor | Token ignored |
 | `[digest]` invalid, logo unreadable | Digest not sent, no logo shown |
@@ -291,13 +302,16 @@ is reported too, and the defaults are used.
 What has no partial form:
 
 - **The file cannot be read, is not valid TOML, or a global section
-  (`[server]`, `[alerts]`, `[health]`, `[[peers]]`, ...) is invalid.** At
+  (`[server]`, `[alerts]`, `[health]`, `[[peers]]`, ...) is invalid** - and
+  `[monitors]`, `[channels]` or `[maintenance]` in single brackets, which
+  would read as an empty list. At
   startup Hora does not exit (a container would restart it in a loop): it
   answers every request with `503` (the reason is in its log, not in the
   answer, which anyone can read), and reads the file again every 5 s until it
   loads. On a live reload the monitors and channels keep
   running as loaded before, and `hora-config` says the file cannot be loaded.
-- **No channel or no monitor could be loaded**, of the ones configured. Hora
+- **No channel or no monitor could be loaded**, of the ones configured, or
+  every channel is disabled by an empty secret. Hora
   cannot alert anybody itself, so it withholds its external heartbeat
   (`[health] heartbeat_url`, and the peers') and the dead-man service raises
   the alarm.
@@ -313,6 +327,10 @@ Values that cannot work are refused too:
 | `method` | `"GET"` or `"HEAD"`, on an http monitor; no `"HEAD"` with `keyword`, `json_query`, `jq` or `number_regex` |
 | `jq_operator` | `==`, `!=`, `<`, `<=`, `>` or `>=`, with a `jq`; so is `jq_expected` |
 | `fail_threshold` on a monitor | at least 1 |
+| `retention_days`, `alerts.default_retention_days` | at least 1 |
+| `connectivity.targets` | 1 to 16 `host:port` (an empty list only with `check = false`) |
+| A `tcp` target's port | 1 to 65535 |
+| `ping_url` | an `http://` or `https://` URL |
 | `retry_interval_secs` on a monitor | from 1 to its `interval_secs`; not on a push monitor |
 | A `[[maintenance]]` window | `start` and `end`, or a `cron` with `duration_secs` from 1 to a week (604800) and an IANA `timezone` |
 | `repeat_alert_secs`, in `[alerts]`, on a monitor, in `[config_monitor]` or `[self_monitor]` | 0 (off) or at most 30 days (2592000) |
@@ -338,8 +356,11 @@ Raw checks are kept per monitor (`retention_days`, default
 rolled up into an hourly bucket; hourly buckets become daily ones after 90
 days, kept for a year. The daily
 uptime bars keep working beyond the raw retention window, and the database
-never grows forever. Closed incidents age out after a year; expired silences
-are swept too. The prune runs every 6 hours (the first one 5 minutes after
+never grows forever. Raw checks are kept 26 hours at least, whatever the
+retention, and the last heartbeat of a push monitor for as long as the monitor
+exists. Closed incidents age out a year after their end; expired silences and
+announcements after a year. Nothing is deleted while an entry of the config
+is left out: it may be a typo. The prune runs every 6 hours (the first one 5 minutes after
 start) and deletes five minutes of checks per statement, pausing in
 between, so the checks being recorded never wait on it. A tick spends at
 most two minutes deleting: after lowering a retention a lot, the backlog is

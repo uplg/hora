@@ -142,9 +142,10 @@ read as numbers (`"2.0"` equals `2`), as text otherwise; `<`, `<=`, `>` and
 `jq` is refused at load, as is an expression that does not compile.
 
 The expression is part of the configuration and is trusted like the rest of
-it; the body it reads is the server's. Hora does not cap the time or memory
-an expression takes on a body, so what could go on for ever is refused at
-load: `repeat`, `until`, `while`, `range` and `recurse(f)` (`recurse` alone
+it; the body it reads is the server's. The expression runs within the check's
+own timeout. Its memory is not capped, so repeating a string is refused
+(`"ab" * 3` fails the check, a number times a number is fine), and what could
+go on for ever is refused at load: `repeat`, `until`, `while`, `range` and `recurse(f)` (`recurse` alone
 and `..` walk the body and end with it). Expressions are compiled once at load
 and shared between monitors that spell them the same. They have no access to
 the environment, files, the clock or modules (`env`, `input`, `now`,
@@ -173,12 +174,14 @@ method: a `HEAD` stays a `HEAD`.
 Compressed bodies (`gzip`, `br`, `deflate`, `zstd`) are decoded before the
 assertions run, and `max_body_kb` caps the decoded size; an assertion that
 fails on a body cut at the cap says so (*keyword missing: operational
-(body cut at 256 KiB)*). A failed connection names its cause:
+(body cut at 256 KiB)*). `keyword_invert` fails on such a body: a keyword that
+was not seen may be in the rest. A failed connection names its cause:
 *connection failed: connection refused*, *connection failed: TLS invalid
 peer certificate: Expired*. Through a `proxy`, a proxy that refuses the
 request (`407`, a refused tunnel, SOCKS credentials) is reported as
 *proxy failed: ...*, not as the target failing; the TLS certificate is read
-through the proxy too.
+through the proxy too (not through an `https://` proxy: the load warns that
+the certificate is not watched).
 
 **`ignore_tls = true`** accepts the target's certificate without verifying
 it - self-signed, expired, or issued for another name - for a device that
@@ -244,7 +247,7 @@ kind = "dns"
 target = "example.com"
 interval_secs = 300
 dns_record = "A"             # A (default), AAAA, CNAME, MX, NS, TXT, SRV, SOA, PTR
-dns_expected = "1.2.3.4"     # comma-separated, order-insensitive
+dns_expected = "1.2.3.4"     # several answers: comma-separated, any order
 dns_resolver = "8.8.8.8:53"  # optional; default: system resolver
 ```
 
@@ -252,6 +255,11 @@ dns_resolver = "8.8.8.8:53"  # optional; default: system resolver
 (`"[2620:fe::fe]:53"`). A hostname is refused when the config loads. A
 custom resolver is asked over UDP, then over TCP when the answer is too
 large for a datagram (long TXT, SPF or DKIM records).
+
+The name is asked as it is written: `/etc/hosts` and the search domains of
+`/etc/resolv.conf` are not used. Answers are compared as DNS does: names
+without regard to case or a final dot, and a record that contains commas is
+matched whole.
 
 A failed lookup says what happened: *domain does not exist (NXDOMAIN)*
 (shown publicly as *could not resolve host*), *no AAAA records found* when
@@ -291,7 +299,8 @@ access on top of config access. With the variable set:
   plugin has any business reading them;
 - output is bounded and drained (a chatty plugin never deadlocks on a full
   pipe), and a stuck plugin is killed at the monitor's timeout, with
-  everything it started. A plugin that exits while a background child
+  everything it started - except a process that moved itself to a session of
+  its own (`setsid`), which outlives it. A plugin that exits while a background child
   still holds its output (`sleep 30 &`) is judged by its exit code, and the
   child is killed.
 
@@ -489,9 +498,10 @@ subscription. Like any failed check, these count towards `fail_threshold`.
 A disconnect empties the cache, and Clean Start makes every reconnect
 subscribe again, so retained topics come back at once. A topic that is only
 published periodically has nothing cached for a while after a start, a
-reconnect or a change to the broker's topic list: for one interval (or
-`max_age_secs`, when shorter) such a monitor gets no verdict and nothing is
-recorded, instead of reading as down. A JSON or jq assertion's verdict is kept
+reconnect or a change to the broker's topic list: for `max_age_secs` (one
+interval when it is not set) such a monitor gets no verdict and nothing is
+recorded, instead of reading as down. A broker that cannot be reached is told
+after one interval. A JSON or jq assertion's verdict is kept
 for an unchanged message, so a frequently checked topic is parsed once per
 message. Two broker entries for the same endpoint and user are refused:
 monitors share one name. The peers of a mesh do not confirm MQTT monitors.
@@ -548,7 +558,9 @@ with the old and new fingerprints. Disable expiry checking per monitor with
 
 The watcher reads the certificate without verifying it, so expiry and pin
 work the same on a monitor with `ignore_tls`: a self-signed certificate is
-warned about before it expires, and its pin is checked.
+warned about before it expires, and its pin is checked. The server must prove
+it holds the certificate's key: replaying a public certificate does not
+satisfy a pin.
 
 Mail servers get the same watch: set `starttls = "smtp"` (or `"imap"`) on a
 tcp monitor and the watcher negotiates STARTTLS before reading the

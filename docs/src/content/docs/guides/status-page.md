@@ -36,7 +36,8 @@ default) and nothing else, from the top:
   monitor's own page.
 - **Recent incidents**: the last three, with the note you added to each
   (`hora annotate`), and a link to the whole history.
-- **Who keeps watch**: with peers, how many places check the services.
+- **Who keeps watch**: with peers, how many places check the services. Which
+  peers they are is for the operator only.
 
 Every state has a shape, a word and a colour, so none relies on colour
 alone: up is a disc, *Slow* a half disc, *Down* a diamond, *Maintenance* a
@@ -159,22 +160,23 @@ Saturday 3 October, 14:40 UTC
 
 Pelican
 -------
-  ● Website      Up            100.0 %     64 ms
+  ● Website      Up              100 %     64 ms
   ● Web app      Up             99.9 %     88 ms
   ● Public API   Up             99.9 %    112 ms
-  ● Mobile sync  Up            100.0 %     71 ms
+  ● Mobile sync  Up              100 %     71 ms
 
 Payments and email
 ------------------
   ◆ Card payments   Down           97.3 %         -
-  ● Bank transfers  Up            100.0 %    210 ms
-  ◐ Invoice emails  Slow          100.0 %   1820 ms
-  ● Webhooks        Up            100.0 %     95 ms
+  ● Bank transfers  Up              100 %    210 ms
+  ◐ Invoice emails  Slow            100 %   1820 ms
+  ● Webhooks        Up              100 %     95 ms
 ```
 
 Each line has the state's shape and its word (`●` up, `◐` slow, `◆` down,
 `◷` maintenance, `◌` no data), the 24-hour uptime and the latest answer
-time. A down seen from one place only reads *Up*, with a line under it
+time. `100 %` means not one failed check: uptimes round down. A down seen from
+one place only reads *Up*, with a line under it
 saying so.
 
 For a live view that also acts (announce, silence), use

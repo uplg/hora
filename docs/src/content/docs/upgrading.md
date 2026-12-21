@@ -58,6 +58,23 @@ docker run --rm -v "$PWD/hora-config:/etc/hora" ghcr.io/uplg/hora:latest check
 As a rule, deploy a new binary before a config that uses its new keys: an
 older binary refuses keys it does not know.
 
+## After 0.14 (not released yet)
+
+Two quick migrations; 0.14 cannot open the database afterwards. Run
+`hora check` with the new binary first: it refuses unknown channel keys, a
+token used for two roles and a retention of 0 days, among others. Restart the
+daemon before using the other `hora` commands. Then, without a key being set:
+
+- **An offline host no longer counts everything down.** Hora connects to a few
+  public addresses to know; `[connectivity] check = false` turns it off. See
+  [When Hora's own machine is offline](../concepts/#when-horas-own-machine-is-offline).
+- **ntfy titles start with the node's id** when it has Hora peers.
+- **A reverse proxy must speak HTTP/1.1 to Hora**, not clear-text HTTP/2.
+- **DNS monitors no longer read `/etc/hosts`** nor the search domains.
+
+The full list is in
+[UPGRADES.md](https://github.com/uplg/hora/blob/main/UPGRADES.md).
+
 ## 0.13 to 0.14
 
 No migration, and two new optional keys: `gitea` and `forgejo` in a

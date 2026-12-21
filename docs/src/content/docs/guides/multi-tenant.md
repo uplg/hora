@@ -25,7 +25,9 @@ fully private one viewed without a token - answers 404, revealing nothing.
 
 A group token reveals the **full view of its group** - private monitors
 included - **and nothing else**: it is never accepted as a global viewer
-token, so handing it to a client exposes none of your other groups. Sent
+token, so handing it to a client exposes none of your other groups. It also
+opens `/history`, `/history.atom` and `/timeline`, restricted to that group.
+Where a monitor depends on one of another group, that one is not named. Sent
 like any viewer token (`Authorization: Bearer` or `?token=`):
 
 ```
@@ -41,7 +43,7 @@ typo, not a plan).
 
 `/report/2026-05` renders a **printable** report for a calendar month (UTC):
 uptime per monitor and per group, incidents, downtime clipped to the month,
-MTTR (averaged over incidents resolved within the month), the SLO verdict
+the average time to recover (over incidents resolved within the month), the SLO verdict
 and the error budget consumed. Print-first design - "Save as PDF" is the
 export.
 
@@ -59,4 +61,5 @@ hora report 2026-05    # any month within the one-year aggregate retention
 ```
 
 The running month is judged against elapsed time only, and consumption is
-conservative: the covered part of the month is assumed fully monitored.
+conservative: the covered part of the month is assumed fully monitored. A down
+that only this node saw is listed apart and is not counted as an outage.

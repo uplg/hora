@@ -22,8 +22,8 @@ Editor...) at it.
 | `GET /incident/{id}` | One incident as a post-mortem page, with the raw markdown to copy. Visitors get the sanitized view; a private monitor's incident is a 404. |
 | `GET /timeline` | The unified chronology of the last 7 days: downs and recoveries, events, pushed alerts, announcements, silences, planned maintenance. Visitors see public incidents and announcements only. |
 | `GET /report/{YYYY-MM}` | Printable monthly SLA report; `?group=` scopes it to one group. Months older than the 12-month aggregate retention answer 400. |
-| `GET /api/summary` | All monitors: status, 24 h uptime (per-mille), p50/p95/p99 latency, cert days left, daily history; plus active incidents and the running `version`. |
-| `GET /api/monitors/{id}/latency?hours=24` | Latency samples `[{ "t", "latency_ms" }]` (404 if unknown). |
+| `GET /api/summary` | All monitors: status, 24 h uptime (per-mille), p50/p95/p99 latency, cert days left, daily history; plus active incidents and the running `version`. `peers` is filled for the operator token only. |
+| `GET /api/monitors/{id}/latency?hours=24` | Latency samples `[{ "t", "latency_ms" }]` (404 if unknown), at most a minute old. |
 | `POST /api/push/{id}` | Record a heartbeat for a push monitor or a watched peer. A peer's may carry the [maintenance windows it plans](../../guides/peers/#planned-maintenance-of-a-host), as a JSON body. |
 | `POST /api/monitors/{id}/alert` | Push an ad-hoc alert to a monitor's channels (a producer's own failure); records a timeline line, never changes the monitor's status. |
 | `POST /api/silence` | Mute alerts ad hoc (deploy hook). Requires `server.auth_token`. |
@@ -31,13 +31,13 @@ Editor...) at it.
 | `POST /api/event` | Record an event marker ("deploy api v2.3"), correlated into incidents. Requires `server.auth_token`. |
 | `GET /api/monitors/{id}/heatmap.svg` | 28-day hours-by-days latency heatmap (SVG), colour relative to the monitor's median. |
 | `POST /api/announce` | Pin a public status-page banner (`DELETE` clears); auto-expiry via `until`, a duration (`4h`) or a UTC time of day (`18:00`). Requires `server.auth_token`. |
-| `POST /api/peer/probe` | [Multi-vantage confirmation](../../guides/peers/#multi-vantage-confirmation) between nodes: probe a target *from this node's own config* and answer with the verdict. The target is sent with the secrets of its URL masked; with a `check` fingerprint, only a monitor that checks the same way answers (404 otherwise). Requires the requesting peer's `listen_token`. |
-| `GET /api/peer/monitors?from=<peer-id>` | The mesh exchange behind `hora peers diff` and the per-vantage view: this node's probeable monitors with its own view of each and the fingerprint of its check (`check`); credentials in a target URL (`user:pass@`, query values) are masked. Same peer authentication as `/api/peer/probe`. |
+| `POST /api/peer/probe` | [Multi-vantage confirmation](../../guides/peers/#multi-vantage-confirmation) between nodes: probe a target *from this node's own config* and answer with the verdict. The target is sent with the secrets of its URL masked; with a `check` fingerprint, only a monitor that checks the same way answers (404 otherwise). 503 when this node cannot check itself, being offline included. Requires the requesting peer's `listen_token`. |
+| `GET /api/peer/monitors?from=<peer-id>` | The mesh exchange behind `hora peers diff` and the per-vantage view: this node's probeable monitors, private ones included, with its own view of each and the fingerprint of its check (`check`); credentials in a target URL (`user:pass@`, query values) are masked. Same peer authentication as `/api/peer/probe`. |
 | `GET /api/badge/{id}/status` | Embeddable SVG status badge. |
 | `GET /api/badge/{id}/uptime` | Embeddable SVG 24 h uptime badge. |
 | `GET /api/openapi.json` | The OpenAPI 3.1 spec, generated from the code. |
 | `GET /logo`, `GET /logo-dark` | The logo set by `page.logo`, and its dark variant. |
-| `GET /healthz` | Health of this node and its view of watched peers, as JSON. Answers **503** when the node is degraded (stalled scheduler, unwritable database, or checks skipped because the host is out of file descriptors or memory: `probes_ok` is then `false`), 200 otherwise. |
+| `GET /healthz` | Health of this node and its view of watched peers, as JSON. Answers **503** when the node is degraded (stalled scheduler, unwritable database (`db_ok`), or checks skipped because the host is out of file descriptors or memory: `probes_ok` is then `false`), 200 otherwise. |
 
 ## Authentication
 
@@ -47,12 +47,13 @@ Hora knows five kinds of token, each sent in a header:
 | --- | --- | --- |
 | `server.auth_token` (operator) | `Authorization: Bearer <token>` | Private monitors and the operator's streams on every read view; announce, silence, maintenance, event and alert writes. |
 | `server.view_token` (read-only) | `Authorization: Bearer <token>` | Every monitor, private ones and their failure detail included, on every read view. **No write endpoint**, no event markers, silences, channel health or `/watchers`. |
-| A group token | `Authorization: Bearer <token>` | `/status/{group}` and `/report/{month}?group=` with that group's full detail. |
+| A group token | `Authorization: Bearer <token>` | `/status/{group}` and `/report/{month}?group=` with that group's full detail; `/history`, its feed and `/timeline`, restricted to the group. |
 | A monitor's `push_token` | `X-Push-Token: <token>` | `POST /api/push/{id}` and `POST /api/monitors/{id}/alert` for that monitor. |
 | A peer's `listen_token` | `X-Push-Token: <token>` | `POST /api/push/{listen_id}`, `POST /api/peer/probe` and `GET /api/peer/monitors` for that peer. |
 
 Every one of them is at least 16 characters long (shorter ones fail at
-load).
+load), and has one role: the same value cannot be used for two. A 401 says
+which scheme to use in `WWW-Authenticate`.
 
 Without a token, read views serve the public subset only, and a private
 monitor answers exactly like a missing one (404), so its existence is not
@@ -88,7 +89,7 @@ Optional query: `status=up|down|degraded` (default up), `msg=...` (recorded
 with the heartbeat, bounded), `ping=<ms>`. Answers 401 on a missing or
 wrong token - and on an id that is not a push target, so push ids cannot be
 probed from outside - and 400 on an unknown `status` or a negative `ping`.
-The token is required: only a monitor or peer that sets
+A `HEAD` answers 405 and records nothing. The token is required: only a monitor or peer that sets
 `allow_unauthenticated = true` accepts a heartbeat on its id alone.
 
 **Uptime Kuma's push URL.** A push monitor with `kuma_push = true` also
@@ -220,7 +221,8 @@ window already over answer 400; an unknown monitor or host 404.
 first, as `{"windows": [...]}`: this node's and the ones its peers
 announced (`"origin": "peer:<id>"`). The config's `[[maintenance]]` windows
 are not listed. `DELETE /api/maintenance/{id}` cancels a window planned
-here, started or not, and answers it; the peers drop it at the next
+here, started or not, and answers it; one that is running ends there, and the
+time already spent stays marked as maintenance. The peers drop it at the next
 heartbeat. A window announced by a peer answers 400: it is cancelled on
 that node.
 
@@ -277,7 +279,8 @@ Only name a header your proxy sets, and block direct access to the origin.
 A proxy that appends to what the client sent (`x-forwarded-for` with nginx's
 `$proxy_add_x_forwarded_for`, or HAProxy, which adds a line of its own) is
 fine: Hora counts the addresses **from the right**, across every line of the
-header, and never reads the ones a client could have written. Say how many
+header, and never reads the ones a client could have written. An entry may
+carry a port (`203.0.113.7:4711`). Say how many
 proxies are really in front with `server.trusted_proxies` (default 1): with
 two, the second address from the right is the client's.
 

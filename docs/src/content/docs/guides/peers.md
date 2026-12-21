@@ -6,7 +6,10 @@ description: Who watches the watcher - dead-man heartbeats between Hora nodes, q
 A monitor is only as good as the machine it runs on. Two Hora nodes (two
 Raspberry Pi at two friends' places, a VPS and a homelab...) can watch each
 other with **dead-man heartbeats**: each node pings the other while it is
-healthy; when the pings stop, the survivor alerts.
+healthy; when the pings stop, the survivor alerts. It is also the only way to
+hear at once that a node lost its network: that node cannot tell anyone
+itself (see [when Hora's own machine is
+offline](../../concepts/#when-horas-own-machine-is-offline)).
 
 Nothing here is a bespoke protocol - every exchange is plain HTTP, so a peer
 can be another Hora, a healthchecks.io / UptimeRobot endpoint, or a cron job.
@@ -30,7 +33,9 @@ Healthy also means "able to alert": the heartbeat stops while checks are
 being skipped for lack of file descriptors or memory, while every
 notification channel is failing, while the alert coalescer (the task that
 delivers down and recovered alerts) has stopped, and when the config load
-kept no channel or no monitor of the ones configured.
+kept no channel or no monitor of the ones configured, or every channel is
+disabled. While every channel fails they are tried again every 10 minutes, so
+the heartbeat resumes by itself once one is repaired.
 
 ### The self-check monitor
 
@@ -46,12 +51,14 @@ it looks for:
   hour;
 - a stopped alert coalescer;
 - checks skipped for lack of file descriptors or memory (what `/healthz`
-  reports as `probes_ok: false`).
+  reports as `probes_ok: false`);
+- this host offline for a minute or more.
 
 A channel that keeps failing while others deliver is the
 [channel watchdog](../alerting/#channel-watchdog)'s to report, not this
 monitor's. A look that comes late itself (the host was suspended, the clock
-was set) blames no monitor: each gets the grace of a new one.
+was set), or that follows an offline spell, blames no monitor: each gets the
+grace of a new one.
 
 While anything is found it is down with every finding in its message and
 alerts like any monitor; it recovers by itself. Its state is recorded when
@@ -86,7 +93,7 @@ ping_token = "${PEER_B_TOKEN}"                   # sent as X-Push-Token
 expect_every_secs = 90
 listen_token = "${PEER_B_IN}"                    # required with expect_every_secs (16+ characters)
 # listen_id = "hora-b"                           # the push id it pings: /api/push/{listen_id} (default: id)
-# witness_url = "https://b.example/healthz"      # default: origin(ping_url)/healthz
+# witness_url = "https://b.example/healthz"      # default: origin(ping_url)/healthz, with a ping_token
 # notify = ["ops-telegram"]                      # route this peer's alerts
 ```
 
@@ -255,6 +262,12 @@ the node asks the *other* peers' `/healthz` whether they still see it. If any
 does, it is a network partition between you two - reported as a degraded peer
 link, not a false "node down". A no-op with fewer than three nodes.
 
+The peers asked are the ones with a `ping_token` or a `witness_url`; an
+external receiver (healthchecks.io) is not one of them. Any HTTP answer, a 503
+included, proves this node can reach the others, and the alert goes out. If
+not one of them answers, this node is probably the isolated one: the alert is
+held back, 10 minutes at most, then sent with a note that says so.
+
 ## Multi-vantage confirmation
 
 The peers don't just watch *each other* - they can confirm **your monitors'
@@ -312,7 +325,12 @@ monitor's own by default); both after a late confirmation. The
 
 Confirmation only applies to network probes (http, tcp, icmp, dns). Exec,
 push and mqtt monitors have no remote point of view, so they are never sent to
-peers, and a peer asked to probe one answers 400.
+peers, and a peer asked to probe one answers 400. Only peers with both a
+`ping_url` and a `ping_token` are asked.
+
+A peer answers within 7 seconds. One that cannot check itself (out of file
+descriptors, not allowed to ping, offline) answers 503, which counts as no
+answer, never as "down".
 
 The same round is available on demand from the terminal with
 [`hora probe <id> --confirm`](../../reference/cli/#hora-probe): it prints the
@@ -350,10 +368,13 @@ before the peers are even consulted.
 
 ## Seeing from elsewhere
 
-Every peer with a `ping_url` is also asked, once a minute, how it sees the
+Every peer with a `ping_url` and a `ping_token` is also asked, once a minute, how it sees the
 targets both nodes monitor. The status page then shows each shared monitor
 from the other places ("Hora B: 220 ms"). The exchange is
-authenticated like a probe request, read-only and fail-open.
+authenticated like a probe request, read-only and fail-open. The answer lists
+every monitor a peer could probe, **private ones included**, with their
+targets (secrets masked): give a `listen_token` only to a node you trust with
+that list.
 
 Confirmation only works for monitors both nodes have. To check that the
 mesh agrees, run:

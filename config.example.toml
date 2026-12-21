@@ -26,7 +26,7 @@ history_days = 90
 bind = "127.0.0.1:8787"
 # SQLite database file. Created if missing. In Docker, point this at a volume.
 database_path = "hora.db"
-# Browser origins allowed to call the JSON API (CORS). Empty = allow any (read-only, public data).
+# Browser origins allowed to call the JSON API (CORS). Empty or ["*"] = allow any (read-only, public data).
 allowed_origins = []
 # Trust this header for the client IP when rate limiting. Set it behind a reverse
 # proxy, or every visitor shares the proxy's address (and its rate-limit bucket).
@@ -38,7 +38,7 @@ allowed_origins = []
 # proxies of yours stand in front of Hora: each appends the address it saw, so
 # the client's is that many entries from the right; anything further left is
 # whatever the client sent. Default 1 (one reverse proxy). 2 for a CDN in front
-# of your proxy, when both append.
+# of your proxy, when both append. Read once at startup.
 # trusted_proxies = 1
 # Per-IP rate limit. One request slot is replenished every
 # `rate_limit_refill_secs` seconds, up to a burst of `rate_limit_burst`, on /api/*;
@@ -74,7 +74,8 @@ rate_limit_burst = 30
 # page, /api/summary, /api/monitors/{id}/latency, /metrics, /history and
 # /history.atom; without it those endpoints only show public monitors.
 # Every access token (this one, view_token, group tokens, push_token,
-# listen_token) must be at least 16 characters: `openssl rand -hex 16`.
+# listen_token) must be at least 16 characters (`openssl rand -hex 16`) and
+# have one role: never the same value twice.
 # Read live: a change applies on the next reload.
 # auth_token = "${HORA_AUTH_TOKEN}"
 # A read-only token: every monitor, private ones and their failure detail
@@ -145,7 +146,8 @@ rate_limit_burst = 30
 # [[channels]]
 # name = "ntfy-alerts"
 # type = "ntfy"                    # ntfy.sh or self-hosted ntfy server
-# url = "https://ntfy.sh/my-topic" # topic URL
+# url = "https://ntfy.sh/my-topic" # topic URL. With several Hora nodes, titles
+#                                  # start with this one's [health] id
 # token = "${NTFY_TOKEN:-}"        # optional; for private ntfy servers
 
 # [[channels]]
@@ -185,7 +187,7 @@ cert_expiry_days = 14
 # Warn this many days before a registered domain expires (for monitors that
 # opt in with `domain_expiry`; checked once a day against the registry, RDAP).
 # domain_expiry_days = 14
-# Default history retention in days, overridable per monitor via `retention_days`.
+# Default history retention in days (at least 1), overridable per monitor via `retention_days`.
 default_retention_days = 90
 # Failed probes are re-tried once (after 1 s) before being recorded, so a
 # single network blip between Hora and the target never lands in the history,
@@ -196,7 +198,8 @@ default_retention_days = 90
 # (`depends_on`) is also down waits this many seconds; if the upstream alerts
 # first (or already did), the dependent's alert folds into that single
 # notification - one alert per incident, not one per affected monitor. Its
-# recovery stays silent too. 0 = every monitor alerts independently.
+# recovery stays silent too. One that outlives its upstream gets its own alert
+# after one more check. 0 = every monitor alerts independently.
 # group_window_secs = 30
 #
 # Anti-flood window for pushed alerts (POST /api/monitors/{id}/alert) that
@@ -230,6 +233,18 @@ default_retention_days = 90
 # folded into its root cause's, or for an unconfirmed local-only one.
 # repeat_alert_secs = 3600
 
+# --- Is it me? --------------------------------------------------------------
+# When this machine loses its network, every check fails. So a check that
+# fails for lack of an answer first tries these addresses (a TCP connection,
+# closed at once, nothing sent): if NONE answers, this host is offline and the
+# check is skipped, not counted as an outage. Told afterwards in one message.
+# On by default. A Hora without internet access can leave it alone (addresses
+# that never answered are not relied on), turn it off, or name its own.
+# [connectivity]
+# check = true               # false: contact nothing, every failure counts
+# targets = ["1.1.1.1:443", "8.8.8.8:443", "86.54.11.100:443", "[2606:4700:4700::1111]:443"]
+# targets = ["192.168.1.1:443"]   # no internet: your router, a server on the LAN
+
 # --- Weekly digest ----------------------------------------------------------
 # A recap of the last 7 days through the notification channels: "99.97 %
 # overall, 2 incidents" plus one line per monitor (uptime, incidents, error
@@ -262,7 +277,8 @@ default_retention_days = 90
 # --- The self-check monitor ------------------------------------------------
 # The built-in monitor `hora-self` is down while Hora itself is partly
 # broken: a monitor that stopped checking, a task restarted within the last
-# hour, a stopped alert coalescer, checks skipped for lack of resources. Same optional keys as [config_monitor].
+# hour, a stopped alert coalescer, checks skipped for lack of resources, this
+# host offline for a minute or more. Same optional keys as [config_monitor].
 # [self_monitor]
 # name = "Self-check"        # default: "Hora self-check"
 # group = "Watchdog"         # status-page group
@@ -518,7 +534,7 @@ allow_unauthenticated = true     # accepts heartbeats from anyone: example only
 # interval_secs = 300
 # timeout_secs = 10
 # dns_record = "A"                # optional; A (default), AAAA, CNAME, MX, NS, TXT, SRV, SOA, PTR
-# dns_expected = "1.2.3.4"        # optional; expected answer (comma-separated, order-insensitive)
+# dns_expected = "1.2.3.4"        # optional; expected answer (several: comma-separated, any order)
 # dns_resolver = "8.8.8.8:53"     # optional; custom resolver (default: system)
 
 # MQTT monitor: the latest message on a topic, from one connection per broker
@@ -540,7 +556,8 @@ allow_unauthenticated = true     # accepts heartbeats from anyone: example only
 # topic = "devices/sensor/state"       # concrete, no + or # wildcards
 # keyword = "online"
 # interval_secs = 60
-# max_age_secs = 180                   # periodic topics; omit for retained state
+# max_age_secs = 180                   # periodic topics (also how long the first message
+#                                      # is waited for after a start); omit for retained state
 
 # --- Mutual surveillance (who watches the watcher) ------------------------
 # A [health] section makes this node emit an outbound "dead-man" heartbeat: it
@@ -558,6 +575,8 @@ allow_unauthenticated = true     # accepts heartbeats from anyone: example only
 # quorum = true             # before alerting a peer down, ask the OTHER peers'
 #                           # /healthz: if any still sees it up, it's a partition
 #                           # (PeerLinkDegraded), not an outage. No-op with < 3 nodes.
+#                           # None answers: this node is the isolated one, the alert
+#                           # waits (10 min at most).
 # confirm_with_peers = true # multi-vantage confirmation: when a MONITOR confirms
 #                           # down, ask the peers to probe the same target before
 #                           # alerting. The alert says "confirmed down from 3/3
@@ -598,7 +617,8 @@ allow_unauthenticated = true     # accepts heartbeats from anyone: example only
 #                           # (peer pings POST /api/push/hora-b; listen_id defaults to id).
 #                           # Required with expect_every_secs, 16 characters at least;
 #                           # `allow_unauthenticated = true` is the explicit opt-out.
-# witness_url = "https://b.example/healthz"   # optional; default = origin(ping_url)/healthz
+# witness_url = "https://b.example/healthz"   # optional; default, with a ping_token:
+#                           # origin(ping_url)/healthz
 # notify = ["ops-telegram"]                   # optional; route this peer's alerts
 # host = "yuki"             # the machine that peer runs on: the only host it may
 #                           # declare maintenance for

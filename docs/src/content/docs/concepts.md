@@ -66,7 +66,58 @@ as a failure, and so does a heartbeat that says so itself
 (`status=down`, with the job's `msg` as the reason). A push monitor that
 **never** sent a heartbeat fails too, once its first interval (or first
 scheduled run plus grace) has passed since Hora started watching it. That
-start time is kept across restarts.
+start time is kept across restarts. When Hora itself has just started, a
+heartbeat gets one more interval (its `grace_secs` with a `schedule`, an hour
+at most) before it counts as missed: it may have been sent while nobody was
+listening.
+
+### When Hora's own machine is offline
+
+A machine that loses its network fails every check it makes, and none of
+that is its targets' fault. So when a check fails for lack of an answer
+(timeout, connection failed, name not resolved), Hora first tries a few
+reference addresses. If **none** of them answers, the machine is offline:
+
+- the check is skipped. Nothing is recorded, no incident opens, the uptime
+  does not move; an incident already open stays open;
+- the heartbeats of push monitors and peers, which could not come in, get
+  the same grace as after a start once the network is back;
+- asked by a peer to confirm a down, this node says it cannot tell.
+
+An answer is still an answer: an HTTP 500 or a missing keyword is a failure
+whatever the references say. A target on an **internal address** does not
+need the internet either: it is still checked, and excused only when the
+machine has no route to it (in Docker, where the container keeps its routes
+when the host's cable is out, it then does count as down). `exec` monitors
+are never excused: Hora does not know what a plugin contacts.
+
+**Who tells you?** Not this node, not right away: its messages need the
+network it lost. It tries (`hora-self` goes down after a minute offline),
+which only gets through to a channel on your own network. Once back it sends
+one message, *this node was offline*, with the times, retried until a channel
+takes it, for a day at most; nothing for an outage under a minute. To know
+**while** it lasts, something elsewhere has to notice the silence: a
+[peer](../guides/peers/), or a dead-man service on
+[`[health] heartbeat_url`](../guides/peers/#external-receivers).
+
+```toml
+[connectivity]
+check = true      # false: contact nothing, count every failure
+# targets = ["1.1.1.1:443", "8.8.8.8:443", "86.54.11.100:443", "[2606:4700:4700::1111]:443"]
+```
+
+The default references are the public resolvers of Cloudflare (IPv4 and
+IPv6), Google and DNS4EU. Hora opens a TCP connection and closes it, sending
+nothing: once at start, after a failed check, and every 10 seconds while
+offline.
+
+**A Hora without internet access** needs no setting. References that never
+answered are not believed: everything counts as it always did, and they are
+tried again at most once an hour. Set `check = false` to have no attempt made
+at all, or name references of your own (`targets = ["192.168.1.1:443"]`, a
+router) to have the detection there too. Likewise, if a target on the
+internet answers while every reference is silent (a firewall that began to
+block them), they are ignored until they answer again, and the log says so.
 
 ## 2. Failures in a row: `fail_threshold`
 
@@ -109,8 +160,9 @@ Two ways to say "I know, do not wake me":
 
 Both work the same way. Checks keep running and are recorded, so the
 history and the error budget stay honest; only the alerts are held back.
-The failure count does not advance while muted, so a monitor that is still
-down when the window ends alerts after `fail_threshold` more failures.
+The failure count starts again from zero when the mute ends, so a monitor
+that is still down then alerts after `fail_threshold` more failures. A down
+that was waiting to be sent when the mute began is held back too.
 Both apply to monitor ids and to watched peers (by their `listen_id`).
 
 See [Maintenance windows](../guides/alerting/#maintenance-windows) and
@@ -156,8 +208,10 @@ the database is down, and it names what it affects.
 
 This is the **coalescing** step. A monitor that has upstreams waits a short
 window before alerting (`alerts.group_window_secs`, 30 seconds by default).
-If one of its upstreams alerted before or during that wait, its alert folds
-into the upstream's notification, and so does its recovery. A monitor that
+If one of its upstreams is down, or goes down during that wait, its alert
+folds into the upstream's notification, and so does its recovery. The cause
+covers its dependents for as long as it is down; one that is still down after
+it recovered is announced after one more check. A monitor that
 recovers while it waits was a flap: nothing is sent at all. Set the window
 to `0` for one alert per monitor.
 
@@ -179,6 +233,10 @@ you asked to be reminded ([still-down reminders](../guides/alerting/#still-down-
 This state survives edits and restarts: changing a monitor's config during
 an outage does not send the down again, and a restart picks up the open
 incident instead of announcing it twice.
+
+A recovery goes to the channels that took the down, and to those only. One
+held back by a mute, a restart or a failing channel is still sent afterwards,
+retried for a day at most.
 
 ## Alongside the down alert
 

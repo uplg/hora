@@ -35,6 +35,11 @@ config.
   both are left out and `[alerts] fail_threshold` applies.
 - **Groups**: Kuma groups become Hora display groups on the status page.
 
+- **Paused** monitors, *upside down* ones and those Hora would refuse come out
+  commented, with the reason.
+- **JSON queries**: a JSONata path becomes the equivalent JSONPath when there
+  is one, a comment otherwise.
+
 Anything Hora does not support comes out as a **commented stub** with the
 original type named, so nothing is silently dropped - you decide what to do
 with each one.

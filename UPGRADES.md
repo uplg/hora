@@ -4,6 +4,58 @@ Version-specific notes when moving between Hora releases. The general
 procedure (pull the new image, recreate the container, history lives on the
 `hora-data` volume) is in the [upgrading guide](https://uplg.github.io/hora/upgrading/).
 
+## 0.14.0 → Unreleased
+
+Two migrations run at the first start and take a moment only: columns on
+`incidents` (what was delivered, to whom) and an index. 0.14 cannot open the
+database afterwards: `hora backup` first if you may need to roll back. No
+recovery is sent for the outages of before the upgrade.
+
+**Before**, run `hora check` with the new binary. These are refused by it; the
+daemon starts anyway, with `hora-config` down and the entry handled as said:
+
+- an unknown key in a `[[channels]]` entry: the channel is not loaded;
+- the same token for two roles: a group's is ignored, a `push_token` or
+  `listen_token` still works until you change it;
+- `retention_days = 0`: the default is used;
+- a `ping_url` that is not an http(s) URL: the peer is not pinged;
+- a `tcp` target on port 0: not loaded.
+
+`[monitors]`, `[channels]` or `[maintenance]` in single brackets instead of
+double refuse the whole file. `hora check --strict` has new warnings, about
+settings without effect.
+
+**The order**: restart the daemon on the new version before running the other
+`hora` commands, which no longer convert the database and say so. If the
+database path is a symbolic link, stop the old daemon before `hora compact`:
+the lock is now beside the real file. On a database of tens of gigabytes, give
+the container's health check a generous start period.
+
+What changes without a key being set:
+
+- **Hora connects to a few public addresses** (1.1.1.1, 8.8.8.8, 86.54.11.100
+  and 2606:4700:4700::1111, port 443, nothing sent) once at start and after a
+  failed check, to tell its own loss of network from an outage. Without
+  internet access nothing else changes; `[connectivity] check = false` makes no
+  attempt at all. Deploy the binary before a config with that section.
+- **ntfy titles start with `[<health id>] `** on a node with Hora peers.
+  Update any filter that matched the start of the title.
+- **`witness_url` has a default only next to a `ping_token`.** Set it for a
+  peer without one that must still count in the quorum.
+- **A reverse proxy must speak HTTP/1.1 to Hora**: clear-text HTTP/2 (`h2c`)
+  is refused.
+- **DNS monitors no longer read `/etc/hosts` nor the search domains.** Write
+  the full name; watch a name of `/etc/hosts` with another kind.
+- **`keyword_invert` fails on a body larger than `max_body_kb`**, and a `jq`
+  that multiplies a string fails the check.
+- **The heartbeat to peers and `heartbeat_url` stops when every channel is
+  disabled**: such a node cannot alert.
+- **A channel URL that answers 301, 302 or 303 fails.** Give its final
+  address.
+- **`peers` in `/api/summary` is empty without the operator token**, and feed
+  readers show the incidents once more: the entries' ids no longer depend on
+  the host name.
+
 ## 0.13.1 → 0.14.0
 
 No migration. Two new optional keys, `gitea` and `forgejo` in a monitor's
