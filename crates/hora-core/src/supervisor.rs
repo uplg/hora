@@ -20,7 +20,11 @@
 //! start confirms and announces it). Only a debug build, which unwinds, sees a
 //! panicked task here.
 //!
-//! `server.bind` is read once at startup; changing it still requires a restart.
+//! Read once at startup, so that changing them still requires a restart:
+//! `server.bind`, `database_path`, `database`, `max_connections`,
+//! `max_connections_per_ip`, `allowed_origins`, `client_ip_header`,
+//! `trusted_proxies`, `rate_limit_refill_secs` and `rate_limit_burst` (and the
+//! environment: `HORA_EXEC_DIR` and the `${VAR}` values).
 //! Everything else - monitors, peers (the surveillance mesh), notification
 //! channels, intervals, thresholds, retention, the certificate window - reloads
 //! live: peer-watch tasks are reconciled like monitors, and the outbound
@@ -164,11 +168,14 @@ pub struct Handle {
 }
 
 /// Start supervising: build the notifier set, spawn the initial monitors and the
-/// reload loop, and return the handles every component reads.
+/// reload loop, and return the handles every component reads. `config_text` is
+/// the text `initial` was loaded from: the file is compared with it, so an edit
+/// made since is a reload.
 #[must_use]
 pub fn start(
     initial: Config,
     config_path: PathBuf,
+    config_text: String,
     store: Store,
     client: Client,
     last_tick: Arc<AtomicU64>,
@@ -198,7 +205,8 @@ pub fn start(
     let self_health = Arc::clone(&deps.self_health);
     let supervisor_rx = rx.clone();
     let task = tokio::spawn(async move {
-        supervise(tx, supervisor_rx, config_path, deps, coalescer, shutdown).await;
+        let file = (config_path, config_text);
+        supervise(tx, supervisor_rx, file, deps, coalescer, shutdown).await;
         // The connections close on the same shutdown signal.
         let _ = mqtt_task.await;
     });
@@ -213,7 +221,7 @@ pub fn start(
 async fn supervise(
     tx: watch::Sender<Arc<Config>>,
     rx: watch::Receiver<Arc<Config>>,
-    config_path: PathBuf,
+    (config_path, config_text): (PathBuf, String),
     deps: Deps,
     coalescer: JoinHandle<()>,
     mut shutdown: watch::Receiver<bool>,
@@ -226,7 +234,7 @@ async fn supervise(
     // Everything that can ask for a reload, debounced and reduced to "the file
     // now holds a text that was not seen before"; dropped (and so stopped) when
     // this function returns.
-    let mut reloads = config_watch::start(&config_path);
+    let mut reloads = config_watch::start(&config_path, config_text);
     let mut liveness = tokio::time::interval(LIVENESS_CHECK);
     liveness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut coalescer_dead_logged = false;
@@ -320,9 +328,8 @@ fn apply_reload(
             tx.send_modify(|current| {
                 let mut kept = Config::clone(current);
                 kept.issues.retain(|issue| issue.item != RELOAD_ISSUE);
-                // Not the error itself: a TOML error quotes the line it stops
-                // at, which may hold a token, and this goes out as an alert
-                // and onto the page. The log line above has it.
+                // Not the error itself: it may quote what the file holds, and
+                // this goes out as an alert and onto the page. The log line above has it.
                 kept.issues.push(config::ConfigIssue::new(
                     RELOAD_ISSUE,
                     "cannot be loaded (the log says why); the monitors keep running the \
@@ -345,7 +352,7 @@ pub fn log_issues(config: &Config) {
     }
     if config.cannot_alert {
         error!(
-            "config: no notification channel or no monitor could be loaded - Hora cannot \
+            "config: no notification channel can send, or no monitor could be loaded - Hora cannot \
              alert by itself and withholds its external heartbeat"
         );
     }
