@@ -24,12 +24,11 @@ pub(super) async fn tcp(monitor: &Monitor, spec: &TcpSpec) -> Outcome {
 /// connect to the addresses of that family.
 pub(super) async fn tcp_family(monitor: &Monitor, spec: &TcpSpec, family: Family) -> Outcome {
     let start = Instant::now();
-    // Bounded like the connect below: an unanswered resolver is a failed
-    // probe, not a monitor loop parked for good.
-    let lookup = tokio::time::timeout(
-        monitor.timeout(),
-        tokio::net::lookup_host(spec.target.as_str()),
-    );
+    // One deadline for the lookup and the connect: an unanswered resolver is
+    // a failed probe, not a monitor loop parked for good, and a slow one eats
+    // into the connect's share rather than doubling the timeout.
+    let deadline = tokio::time::Instant::now() + monitor.timeout();
+    let lookup = tokio::time::timeout_at(deadline, tokio::net::lookup_host(spec.target.as_str()));
     let Ok(Ok(addrs)) = lookup.await else {
         return Outcome::down(
             FailureKind::Unresolvable,
@@ -43,7 +42,7 @@ pub(super) async fn tcp_family(monitor: &Monitor, spec: &TcpSpec, family: Family
             format!("no {} address for host", family.label()),
         );
     }
-    let result = tokio::time::timeout(monitor.timeout(), crate::connect::race(addrs))
+    let result = tokio::time::timeout_at(deadline, crate::connect::race(addrs))
         .await
         .unwrap_or_else(|_elapsed| {
             Err(std::io::Error::new(

@@ -26,7 +26,7 @@
 //! live: peer-watch tasks are reconciled like monitors, and the outbound
 //! heartbeat reads `[health]` on every cycle.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -374,7 +374,7 @@ fn reconcile(
     for monitor in &config.monitors {
         if !fleet.running.contains_key(&monitor.id) {
             // The proxy URL is validated at config load, so this rarely fails.
-            let client = match probe_clients.get(monitor.proxy(), monitor.ignore_tls()) {
+            let client = match probe_clients.get(monitor) {
                 Ok(client) => client,
                 Err(err) => {
                     warn!(monitor = %monitor.id, "monitor not started, bad proxy: {err:#}");
@@ -411,6 +411,7 @@ fn reconcile(
 /// The probe clients monitors share: one for every monitor without a proxy,
 /// one per proxy URL for the others - and apart from those, the same again
 /// for the monitors with `ignore_tls`, which never share a verifying client.
+/// A timeout past the usual connection timeout takes a client of its own too.
 /// A client carries its own TLS setup -
 /// about 45 KB - so one per monitor cost 450 MB at 10,000 monitors. Nothing
 /// about a probe client is per monitor (credentials and timeouts are set per
@@ -418,32 +419,39 @@ fn reconcile(
 /// (see [`probe_client`](crate::http::probe_client)).
 #[derive(Default)]
 struct ProbeClients {
-    /// Keyed by proxy and `ignore_tls`.
-    clients: HashMap<(Option<String>, bool), Client>,
+    clients: HashMap<ProbeClientKey, Client>,
+}
+
+/// What a probe client is built from: proxy, `ignore_tls` and the connection
+/// timeout.
+type ProbeClientKey = (Option<String>, bool, Duration);
+
+fn probe_client_key(monitor: &Monitor) -> ProbeClientKey {
+    (
+        monitor.proxy().map(str::to_owned),
+        monitor.ignore_tls(),
+        crate::http::probe_connect_timeout(monitor.timeout()),
+    )
 }
 
 impl ProbeClients {
-    /// The client for `proxy` and `ignore_tls`, built on first use.
-    fn get(&mut self, proxy: Option<&str>, ignore_tls: bool) -> reqwest::Result<Client> {
-        let key = (proxy.map(str::to_owned), ignore_tls);
+    /// The client that probes `monitor`, built on first use.
+    fn get(&mut self, monitor: &Monitor) -> reqwest::Result<Client> {
+        let key = probe_client_key(monitor);
         if let Some(client) = self.clients.get(&key) {
             return Ok(client.clone());
         }
-        let client = crate::http::probe_client(proxy, ignore_tls)?;
+        let (proxy, ignore_tls, connect) = &key;
+        let client = crate::http::probe_client_within(proxy.as_deref(), *ignore_tls, *connect)?;
         self.clients.insert(key, client.clone());
         Ok(client)
     }
 
     /// Forget the clients no monitor uses any more (running monitors keep
-    /// their own handle on theirs until they restart). The plain verifying
-    /// client stays.
+    /// their own handle on theirs until they restart).
     fn retain_used(&mut self, config: &Config) {
-        self.clients.retain(|(proxy, ignore_tls), _| {
-            (proxy.is_none() && !ignore_tls)
-                || config.monitors.iter().any(|monitor| {
-                    monitor.proxy() == proxy.as_deref() && monitor.ignore_tls() == *ignore_tls
-                })
-        });
+        let used: HashSet<ProbeClientKey> = config.monitors.iter().map(probe_client_key).collect();
+        self.clients.retain(|key, _| used.contains(key));
     }
 }
 
@@ -640,31 +648,37 @@ mod tests {
 
     #[test]
     fn monitors_share_a_probe_client_per_proxy() {
+        let monitor = |extra: &str| {
+            let config = config::parse(&format!(
+                "[page]\n[server]\n[[monitors]]\nid = \"a\"\nname = \"A\"\n\
+                 target = \"https://example.com\"\ninterval_secs = 60\n{extra}"
+            ))
+            .unwrap();
+            (config.monitors[0].clone(), config)
+        };
         let mut clients = ProbeClients::default();
-        clients.get(None, false).unwrap();
-        clients.get(None, false).unwrap();
-        clients
-            .get(Some("http://proxy.example:3128"), false)
-            .unwrap();
-        clients
-            .get(Some("http://proxy.example:3128"), false)
-            .unwrap();
-        clients.get(None, true).unwrap();
+        let (plain, plain_config) = monitor("");
+        let proxied = "proxy = \"http://proxy.example:3128\"";
+        for extra in [
+            "",
+            "timeout_secs = 5",
+            proxied,
+            proxied,
+            "ignore_tls = true",
+            // Waits longer for a connection than the shared client does.
+            "timeout_secs = 30",
+        ] {
+            clients.get(&monitor(extra).0).unwrap();
+        }
         assert_eq!(
             clients.clients.len(),
-            3,
-            "one client per proxy and certificate policy, not per monitor"
+            4,
+            "one client per proxy, certificate policy and connection timeout, not per monitor"
         );
 
-        // A reload that drops the proxied and the ignore_tls monitor forgets
-        // their clients.
-        let config = config::parse(
-            "[page]\n[server]\n[[monitors]]\nid = \"a\"\nname = \"A\"\n\
-             target = \"https://example.com\"\ninterval_secs = 60\n",
-        )
-        .unwrap();
-        clients.retain_used(&config);
+        // A reload that drops the other monitors forgets their clients.
+        clients.retain_used(&plain_config);
         assert_eq!(clients.clients.len(), 1);
-        assert!(clients.clients.contains_key(&(None, false)));
+        assert!(clients.clients.contains_key(&probe_client_key(&plain)));
     }
 }

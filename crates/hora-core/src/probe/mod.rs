@@ -61,6 +61,22 @@ pub(crate) use http::{check_jq, check_json, check_keyword};
 use icmp::icmp;
 use tcp::tcp;
 
+/// The most characters of a failure's reason that are kept. It is stored with
+/// every failed check and copied into alerts and logs, and parts of it can
+/// come from the monitored server (what a regex matched, the names in a
+/// certificate) or from a long setting. Above the bounds of the texts that
+/// have their own (a body snippet, a plugin's first line).
+const MAX_ERROR_CHARS: usize = 500;
+
+/// `error` cut to [`MAX_ERROR_CHARS`], with an ellipsis where it was cut.
+fn clipped(mut error: String) -> String {
+    if let Some((cut, _)) = error.char_indices().nth(MAX_ERROR_CHARS) {
+        error.truncate(cut);
+        error.push('…');
+    }
+    error
+}
+
 /// Result of a single probe.
 #[derive(Debug)]
 pub struct Outcome {
@@ -115,7 +131,7 @@ impl Outcome {
             status: CheckStatus::Down,
             latency_ms: None,
             status_code: None,
-            error: Some(error),
+            error: Some(clipped(error)),
             reason: Some(kind),
             snapshot: None,
         }

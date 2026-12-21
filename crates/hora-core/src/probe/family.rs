@@ -3,8 +3,10 @@
 
 use super::FailureKind;
 use crate::status::CheckStatus;
+use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::Duration;
 
 use reqwest::Client;
 
@@ -15,7 +17,7 @@ use super::tcp::tcp_family;
 use crate::config::{HttpSpec, IcmpSpec, Monitor, NetworkProbe, TcpSpec};
 
 /// One IP address family of a dual-stack probe.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(super) enum Family {
     V4,
     V6,
@@ -53,9 +55,6 @@ impl Family {
     }
 }
 
-/// Probe both address families concurrently and merge the outcomes: a service
-/// whose IPv6 (or IPv4) is silently dead behind a healthy sibling goes down
-/// with the broken family named in the reason.
 /// A probe that can be run once per address family: the kinds `dual_stack`
 /// applies to.
 #[derive(Clone, Copy)]
@@ -77,6 +76,9 @@ impl<'a> DualStack<'a> {
     }
 }
 
+/// Probe both address families concurrently and merge the outcomes: a service
+/// whose IPv6 (or IPv4) is silently dead behind a healthy sibling goes down
+/// with the broken family named in the reason.
 pub(super) async fn dual_stack(monitor: &Monitor, probe: DualStack<'_>) -> Outcome {
     let (v4, v6) = tokio::join!(
         probe_family(monitor, probe, Family::V4),
@@ -89,7 +91,7 @@ async fn probe_family(monitor: &Monitor, probe: DualStack<'_>, family: Family) -
     match probe {
         // The per-monitor client cannot be steered per family, so dual-stack
         // probes share one family-bound client per family.
-        DualStack::Http(spec) => match family_client(family, spec.ignore_tls) {
+        DualStack::Http(spec) => match family_client(family, spec.ignore_tls, monitor.timeout()) {
             Ok(client) => http(&client, monitor, spec).await,
             Err(err) => Outcome::down(
                 FailureKind::Other,
@@ -104,26 +106,23 @@ async fn probe_family(monitor: &Monitor, probe: DualStack<'_>, family: Family) -
 /// The process-wide probe client bound to `family`, built on first use. Every
 /// dual-stack monitor shares it: the client carries no per-monitor setting
 /// (headers go per request, dual-stack excludes proxies) but the certificate
-/// policy, and sharing keeps one TLS setup per family - like the shared
-/// client of single-stack probes - instead of two fresh clients on every
-/// probe. The monitors with `ignore_tls` share a second pair. Connections are
-/// not reused (see [`probe_client`](crate::http::probe_client)).
-fn family_client(family: Family, ignore_tls: bool) -> reqwest::Result<Client> {
-    static V4: OnceLock<Client> = OnceLock::new();
-    static V6: OnceLock<Client> = OnceLock::new();
-    static V4_UNVERIFIED: OnceLock<Client> = OnceLock::new();
-    static V6_UNVERIFIED: OnceLock<Client> = OnceLock::new();
-    let cell = match (family, ignore_tls) {
-        (Family::V4, false) => &V4,
-        (Family::V6, false) => &V6,
-        (Family::V4, true) => &V4_UNVERIFIED,
-        (Family::V6, true) => &V6_UNVERIFIED,
-    };
-    if let Some(client) = cell.get() {
+/// policy and the connection timeout, and sharing keeps one TLS setup per
+/// family - like the shared client of single-stack probes - instead of two
+/// fresh clients on every probe. The monitors with `ignore_tls` share another
+/// pair, those with a longer timeout one per timeout. Connections are not
+/// reused (see [`probe_client`](crate::http::probe_client)).
+fn family_client(family: Family, ignore_tls: bool, timeout: Duration) -> reqwest::Result<Client> {
+    type Clients = HashMap<(Family, bool, Duration), Client>;
+    static CLIENTS: LazyLock<Mutex<Clients>> = LazyLock::new(Mutex::default);
+    let connect = crate::http::probe_connect_timeout(timeout);
+    let mut clients = CLIENTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let key = (family, ignore_tls, connect);
+    if let Some(client) = clients.get(&key) {
         return Ok(client.clone());
     }
-    let client = crate::http::probe_client_family(family.unspecified(), ignore_tls)?;
-    Ok(cell.get_or_init(|| client).clone())
+    let client = crate::http::probe_client_family(family.unspecified(), ignore_tls, connect)?;
+    clients.insert(key, client.clone());
+    Ok(client)
 }
 
 /// Merge the two per-family outcomes of a dual-stack probe. Both up → up, with
