@@ -32,7 +32,7 @@ use tokio::task::JoinHandle;
 use tracing::warn;
 
 use crate::config::{Config, Monitor, MonitorKind, SELF_MONITOR_ID};
-use crate::connectivity::Connectivity;
+use crate::connectivity::{self, Connectivity};
 use crate::db::{self, Store};
 use crate::status::CheckStatus;
 
@@ -229,6 +229,9 @@ pub fn spawn(
         let mut first_seen: HashMap<String, i64> = HashMap::new();
         let mut recorded: Option<(CheckStatus, String, i64)> = None;
         let mut looked: Option<i64> = None;
+        // At once when the network returns too: read a minute late, "this host is
+        // offline" would be sent once it no longer is.
+        let mut flips = connectivity.flips();
         loop {
             let snapshot = config.borrow().clone();
             let now = jiff::Timestamp::now().as_second();
@@ -242,7 +245,10 @@ pub fn spawn(
                 }
             }
             let mut seen = observe(&store, &snapshot, &health, &mut first_seen, now).await;
-            seen.offline_since = connectivity.offline_since();
+            // A blip is no news.
+            seen.offline_since = connectivity
+                .offline_since()
+                .filter(|since| now.saturating_sub(*since) >= connectivity::TOLD_FROM_SECS);
             let (status, message) = state(&findings(&snapshot, &seen, now));
             let due = recorded.as_ref().is_none_or(|(was, said, at)| {
                 *was != status || *said != message || now - at >= REFRESH_SECS
@@ -255,6 +261,7 @@ pub fn spawn(
             }
             tokio::select! {
                 () = tokio::time::sleep(CHECK_EVERY) => {}
+                _ = flips.changed() => {}
                 _ = shutdown.changed() => break,
             }
         }

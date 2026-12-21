@@ -33,7 +33,7 @@ use futures_util::StreamExt as _;
 use futures_util::future::BoxFuture;
 use futures_util::stream::FuturesUnordered;
 use hora_notify::{AlertSeverity, Event};
-use tokio::sync::{Notify, watch};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{error, info, warn};
@@ -58,7 +58,7 @@ const REARM_EVERY: Duration = Duration::from_hours(1);
 /// How long a name may take to resolve, to tell where a target is.
 const RESOLVE_WITHIN: Duration = Duration::from_secs(2);
 /// An offline spell shorter than this is only logged.
-const TOLD_FROM_SECS: i64 = 60;
+pub(crate) const TOLD_FROM_SECS: i64 = 60;
 /// How often, and for how long, the message about a spell is tried again.
 const TELL_AGAIN: Duration = Duration::from_mins(1);
 const TELL_FOR_SECS: i64 = crate::SECONDS_PER_DAY;
@@ -113,8 +113,8 @@ pub struct Connectivity {
     /// One round of questions at a time; the others wait for its answer.
     round: tokio::sync::Mutex<()>,
     state: Mutex<State>,
-    /// Something changed for the task of [`spawn`].
-    wake: Notify,
+    /// Moves when a spell begins or ends.
+    flips: watch::Sender<u64>,
 }
 
 impl std::fmt::Debug for Connectivity {
@@ -161,7 +161,7 @@ impl Connectivity {
             ask,
             round: tokio::sync::Mutex::default(),
             state: Mutex::default(),
-            wake: Notify::new(),
+            flips: watch::Sender::new(0),
         })
     }
 
@@ -176,6 +176,11 @@ impl Connectivity {
             .connectivity
             .check
             .then(|| config.connectivity.targets.clone())
+    }
+
+    /// Hears of every spell as it begins and as it ends.
+    pub(crate) fn flips(&self) -> watch::Receiver<u64> {
+        self.flips.subscribe()
     }
 
     /// Since when this host has been offline (unix seconds), as last found.
@@ -241,7 +246,7 @@ impl Connectivity {
                          internet are skipped, not counted as failures, until one does",
                         targets.join(", ")
                     );
-                    self.wake.notify_one();
+                    self.flips.send_modify(|flips| *flips += 1);
                 }
                 return true;
             }
@@ -262,7 +267,7 @@ impl Connectivity {
                     }
                     state.untold.push((spell.since, now));
                 }
-                self.wake.notify_one();
+                self.flips.send_modify(|flips| *flips += 1);
             }
             if !trusted {
                 state.trusted = Some(targets.clone());
@@ -389,7 +394,7 @@ impl Connectivity {
             state.last = None;
             state.trusted = None;
         }
-        self.wake.notify_one();
+        self.flips.send_modify(|flips| *flips += 1);
         if let Err(err) = db::meta_delete(&self.store, REACHED_KEY).await {
             warn!("cannot forget that the references answered: {err:#}");
         }
@@ -407,7 +412,8 @@ impl Connectivity {
         let state = self.state();
         let during = |spell: Spell| late_at.saturating_add(NOTICED_WITHIN_SECS) >= spell.since;
         if let Some(spell) = state.offline {
-            return during(spell).then(|| now.saturating_add(grace.max(1)));
+            // Looked at again soon: the grace runs from the return, not from here.
+            return during(spell).then(|| now.saturating_add(grace.clamp(1, 60)));
         }
         let last = state.last?;
         let until = last.until.saturating_add(grace);
@@ -626,6 +632,7 @@ pub fn spawn(
     tokio::spawn(async move {
         let mut config = connectivity.config.clone();
         let mut targets = connectivity.targets();
+        let mut flips = connectivity.flips();
         let mut reloads = true;
         connectivity.is_offline().await;
         loop {
@@ -638,7 +645,7 @@ pub fn spawn(
                         connectivity.is_offline().await;
                     }
                 }
-                () = connectivity.wake.notified() => {}
+                _ = flips.changed() => {}
                 changed = config.changed(), if reloads => {
                     reloads = changed.is_ok();
                     let now = connectivity.targets();
