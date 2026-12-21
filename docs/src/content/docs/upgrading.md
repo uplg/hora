@@ -69,7 +69,8 @@ daemon before using the other `hora` commands. Then, without a key being set:
   public addresses to know; `[connectivity] check = false` turns it off. See
   [When Hora's own machine is offline](../concepts/#when-horas-own-machine-is-offline).
 - **ntfy titles start with the node's id** when it has Hora peers.
-- **A reverse proxy must speak HTTP/1.1 to Hora**, not clear-text HTTP/2.
+- **Clear-text HTTP/2 (`h2c`) is refused**, which only concerns a reverse proxy
+  explicitly set to it towards Hora.
 - **DNS monitors no longer read `/etc/hosts`** nor the search domains.
 
 The full list is in

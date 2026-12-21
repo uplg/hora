@@ -285,14 +285,28 @@ fn ticking(path: &Path, trusted: bool) -> (Follower, mpsc::Receiver<()>) {
     (Follower::new(path, tx, how), rx)
 }
 
-/// How many requests arrive within `window`.
-async fn requests_within(rx: &mut mpsc::Receiver<()>, window: Duration) -> usize {
-    let deadline = Instant::now() + window;
-    let mut count = 0;
-    while let Ok(Some(())) = tokio::time::timeout_at(deadline, rx.recv()).await {
-        count += 1;
+/// Waits for more requests than one change's events make: it ticks.
+async fn ticks(rx: &mut mpsc::Receiver<()>) {
+    for _ in 0..12 {
+        tokio::time::timeout(PATIENCE, rx.recv())
+            .await
+            .expect("it ticks")
+            .expect("the follower runs");
     }
-    count
+}
+
+/// Waits until nothing was requested for a dozen ticks. However long the
+/// backend takes to deliver what happened before, that drains first; a
+/// follower that ticks never gets there.
+async fn goes_quiet(rx: &mut mpsc::Receiver<()>) {
+    let quiet = async {
+        while let Ok(request) = tokio::time::timeout(Duration::from_millis(600), rx.recv()).await {
+            request.expect("the follower runs");
+        }
+    };
+    tokio::time::timeout(PATIENCE, quiet)
+        .await
+        .expect("the ticks stop");
 }
 
 /// On a trusted filesystem with every watch in place, nothing ticks: an idle
@@ -307,13 +321,7 @@ async fn trusted_notifications_leave_the_periodic_reread_off() {
     let (follower, mut rx) = ticking(&path, true);
     assert!(!follower.rechecks());
     tokio::spawn(follower.run());
-    // A backend may still deliver the write that created the file (`FSEvents`
-    // replays it as several events): that drains first, then nothing ticks.
-    let _ = requests_within(&mut rx, Duration::from_millis(600)).await;
-    assert_eq!(
-        requests_within(&mut rx, Duration::from_millis(600)).await,
-        0
-    );
+    goes_quiet(&mut rx).await;
     std::fs::write(&path, "two").unwrap();
     tokio::time::timeout(PATIENCE, rx.recv())
         .await
@@ -322,7 +330,7 @@ async fn trusted_notifications_leave_the_periodic_reread_off() {
     let (follower, mut rx) = ticking(&path, false);
     assert!(follower.rechecks());
     tokio::spawn(follower.run());
-    assert!(requests_within(&mut rx, Duration::from_millis(600)).await >= 4);
+    ticks(&mut rx).await;
 }
 
 /// A directory that does not exist yet cannot be watched: until it does, the
@@ -337,13 +345,12 @@ async fn a_missing_watch_keeps_the_periodic_reread_on() {
     let (follower, mut rx) = ticking(&path, true);
     assert!(follower.incomplete && follower.rechecks());
     tokio::spawn(follower.run());
-    assert!(requests_within(&mut rx, Duration::from_millis(600)).await >= 4);
+    ticks(&mut rx).await;
 
     std::fs::create_dir(&sub).unwrap();
     std::fs::write(&path, "one").unwrap();
-    // The next tick places the watch; what was announced meanwhile drains.
-    let _ = requests_within(&mut rx, Duration::from_millis(600)).await;
-    assert!(requests_within(&mut rx, Duration::from_millis(600)).await <= 2);
+    // The next tick places the watch.
+    goes_quiet(&mut rx).await;
     std::fs::write(&path, "two").unwrap();
     tokio::time::timeout(PATIENCE, rx.recv())
         .await
@@ -360,7 +367,7 @@ async fn a_backend_error_turns_the_periodic_reread_on() {
     follower.failed.store(true, Ordering::Relaxed);
     assert!(follower.rechecks());
     tokio::spawn(follower.run());
-    assert!(requests_within(&mut rx, Duration::from_millis(600)).await >= 4);
+    ticks(&mut rx).await;
 }
 
 /// The follower stops, and its watcher with it, when the supervisor drops
@@ -624,7 +631,7 @@ async fn a_release_swapped_above_the_config_is_announced_without_the_reread() {
     let (follower, mut rx) = ticking(&path, true);
     assert!(!follower.rechecks());
     tokio::spawn(follower.run());
-    let _ = requests_within(&mut rx, Duration::from_millis(600)).await;
+    goes_quiet(&mut rx).await;
 
     symlink("releases/2", real.join("current.next")).unwrap();
     std::fs::rename(real.join("current.next"), real.join("current")).unwrap();
@@ -634,7 +641,7 @@ async fn a_release_swapped_above_the_config_is_announced_without_the_reread() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "2");
 
     // The watch moved to the new release's directory.
-    let _ = requests_within(&mut rx, Duration::from_millis(600)).await;
+    goes_quiet(&mut rx).await;
     std::fs::write(real.join("releases/2/conf/config.toml"), "two").unwrap();
     tokio::time::timeout(PATIENCE, rx.recv())
         .await

@@ -162,8 +162,10 @@ A few `[server]` settings are read once at startup and need a restart:
 `rate_limit_refill_secs`), `client_ip_header`, `trusted_proxies`,
 `max_connections`, `max_connections_per_ip`, `database_path` and `database`.
 
-Hora speaks HTTP/1.1 only. A proxy in front of it must not use HTTP/2 in
-clear text (`h2c`) towards it: such a connection is closed at once.
+A reverse proxy talks HTTP/1.1 to Hora, which is what nginx, Caddy, Traefik
+and HAProxy do unless told otherwise; your visitors still get HTTP/2 or HTTP/3
+from the proxy. Only a proxy explicitly set to clear-text HTTP/2 (`h2c`)
+towards Hora needs changing: Hora closes such a connection.
 
 ### Connections and memory
 

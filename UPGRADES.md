@@ -42,8 +42,10 @@ What changes without a key being set:
   Update any filter that matched the start of the title.
 - **`witness_url` has a default only next to a `ping_token`.** Set it for a
   peer without one that must still count in the quorum.
-- **A reverse proxy must speak HTTP/1.1 to Hora**: clear-text HTTP/2 (`h2c`)
-  is refused.
+- **Clear-text HTTP/2 (`h2c`) is refused.** Only a reverse proxy explicitly set
+  to it towards Hora is concerned (`reverse_proxy h2c://...` in Caddy,
+  `scheme=h2c` in Traefik): by default they use HTTP/1.1 there, and visitors
+  keep HTTP/2 or HTTP/3 with the proxy.
 - **DNS monitors no longer read `/etc/hosts` nor the search domains.** Write
   the full name; watch a name of `/etc/hosts` with another kind.
 - **`keyword_invert` fails on a body larger than `max_body_kb`**, and a `jq`
