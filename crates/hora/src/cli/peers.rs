@@ -35,7 +35,8 @@ pub(crate) async fn peers(args: &[String]) -> Result<(), CliError> {
         .collect();
     if askable.is_empty() {
         return Err(CliError::Failed(
-            "No askable peers: [[peers]] entries need a ping_url to derive the API origin."
+            "No askable peers: a [[peers]] entry needs a ping_url and a ping_token to be asked \
+             (an external receiver has none)."
                 .to_owned(),
         ));
     }

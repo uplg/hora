@@ -397,8 +397,10 @@ fn validate_kuma_push(config: &Config, monitor_ids: &HashSet<&str>) -> anyhow::R
 /// Multi-vantage confirmation needs peers that can actually be asked: a
 /// `[health]` section and at least one peer with a `ping_url` (its API origin).
 /// A flag that can never confirm anything is a config mistake, not a plan.
+/// Without any `ping_token` it cannot either (the peers would refuse to
+/// answer), but that only warns: such a config used to load, and a node that
+/// stops watching on upgrade is worse than one that confirms nothing.
 fn validate_confirm(config: &Config) -> anyhow::Result<()> {
-    let confirmable_peers = config.peers.iter().any(|peer| peer.probe_url().is_some());
     let confirm_requested = config
         .health
         .as_ref()
@@ -413,10 +415,16 @@ fn validate_confirm(config: &Config) -> anyhow::Result<()> {
             "confirm_with_peers requires a [health] section"
         );
         anyhow::ensure!(
-            confirmable_peers,
+            config.peers.iter().any(|peer| peer.ping_url.is_some()),
             "confirm_with_peers requires at least one peer with a ping_url \
              (its API origin is where probe requests go)"
         );
+        if !config.peers.iter().any(|peer| peer.probe_url().is_some()) {
+            tracing::warn!(
+                "confirm_with_peers: no peer has both a ping_url and a ping_token, so no peer \
+                 can be asked and every down is alerted unconfirmed"
+            );
+        }
         // A peer's "seen up" turns a down into a local-only one. Over
         // cleartext http anyone on the path can write that answer (and read
         // the token that asks for it), so a peer that confirms must be
