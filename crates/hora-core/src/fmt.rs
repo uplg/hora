@@ -202,23 +202,7 @@ fn is_unprintable(c: char) -> bool {
     c.is_control() && c != '\n' && c != '\t'
 }
 
-/// Percent-encode `value` for a URL component (RFC 3986): every byte outside
-/// the unreserved set becomes `%XX`, uppercase hex.
-#[must_use]
-pub fn percent_encode(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for &byte in value.as_bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                out.push(char::from(byte));
-            }
-            _ => {
-                let _ = write!(out, "%{byte:02X}");
-            }
-        }
-    }
-    out
-}
+pub use hora_notify::percent_encode;
 
 #[cfg(test)]
 mod tests {

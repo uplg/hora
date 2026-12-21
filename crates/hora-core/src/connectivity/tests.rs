@@ -268,12 +268,13 @@ async fn a_target_is_placed_by_its_address() {
         ("192.168.1.5", true),
         ("127.0.0.1", true),
         ("fd00::1", true),
+        ("[fd00::1]", true),
         ("localhost", true),
         ("203.0.113.7", false),
         ("2001:db8::1", false),
     ] {
-        let place = locate(host).await;
-        assert_eq!(matches!(place, Place::Inside(_)), inside, "{host}");
+        let place = reach(host).await;
+        assert_eq!(matches!(place, Reach::Internal(_)), inside, "{host}");
     }
     assert!(!no_route("127.0.0.1".parse().unwrap()));
 }

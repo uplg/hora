@@ -41,6 +41,7 @@ use tracing::{error, info, warn};
 use crate::alert_once;
 use crate::config::{Config, Monitor, MonitorKind, SELF_MONITOR_ID, split_host_port};
 use crate::db::{self, Store};
+use crate::http::{Reach, reach};
 use crate::notifications::Notifiers;
 use crate::probe::FailureKind;
 
@@ -121,16 +122,6 @@ impl std::fmt::Debug for Connectivity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Connectivity").finish_non_exhaustive()
     }
-}
-
-/// Where a target is, as far as this host can tell.
-#[derive(Debug, PartialEq, Eq)]
-enum Place {
-    /// On an internal address (this one).
-    Inside(IpAddr),
-    Outside,
-    /// Its name does not resolve.
-    Unknown,
 }
 
 impl Connectivity {
@@ -327,19 +318,19 @@ impl Connectivity {
             return false;
         }
         let place = if matches!(reason, Some(FailureKind::Unresolvable)) {
-            Place::Unknown
+            Reach::Unknown
         } else {
             self.place(monitor).await
         };
         match place {
-            Place::Outside | Place::Unknown => true,
-            Place::Inside(ip) if offline && no_route(ip) => {
+            Reach::Public | Reach::Unknown => true,
+            Reach::Internal(ip) if offline && no_route(ip) => {
                 if let Some(spell) = &mut self.state().offline {
                     spell.unplugged = true;
                 }
                 true
             }
-            Place::Inside(_) => overlapped.is_some_and(|last| last.spell.unplugged),
+            Reach::Internal(_) => overlapped.is_some_and(|last| last.spell.unplugged),
         }
     }
 
@@ -373,7 +364,7 @@ impl Connectivity {
                 false
             }
         };
-        if !contradicted || self.place(monitor).await != Place::Outside {
+        if !contradicted || self.place(monitor).await != Reach::Public {
             return;
         }
         let _round = self.round.lock().await;
@@ -420,7 +411,7 @@ impl Connectivity {
         (during(last.spell) && now <= until).then_some(until)
     }
 
-    async fn place(&self, monitor: &Monitor) -> Place {
+    async fn place(&self, monitor: &Monitor) -> Reach {
         let host = match &monitor.spec {
             MonitorKind::Http(_) => url_host(monitor.target()),
             MonitorKind::Tcp(_) => {
@@ -436,13 +427,15 @@ impl Connectivity {
                     .and_then(|broker| url_host(broker.url.as_ref()))
             }
             // A lookup leans on the internet, wherever the resolver is.
-            MonitorKind::Dns(_) => return Place::Outside,
+            MonitorKind::Dns(_) => return Reach::Public,
             // Not checks of a target Hora knows.
             MonitorKind::Push(_) | MonitorKind::Exec(_) => None,
         };
         match host {
-            Some(host) => locate(host.trim_matches(['[', ']'])).await,
-            None => Place::Unknown,
+            Some(host) => tokio::time::timeout(RESOLVE_WITHIN, reach(&host))
+                .await
+                .unwrap_or(Reach::Unknown),
+            None => Reach::Unknown,
         }
     }
 
@@ -548,31 +541,6 @@ fn no_answer(reason: FailureKind) -> bool {
 
 fn url_host(url: &str) -> Option<String> {
     reqwest::Url::parse(url).ok()?.host_str().map(str::to_owned)
-}
-
-async fn locate(host: &str) -> Place {
-    let of = |ip: IpAddr| {
-        if crate::http::is_internal(ip) {
-            Place::Inside(ip)
-        } else {
-            Place::Outside
-        }
-    };
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return of(ip);
-    }
-    let found = tokio::time::timeout(RESOLVE_WITHIN, tokio::net::lookup_host((host, 0u16))).await;
-    let Ok(Ok(addresses)) = found else {
-        return Place::Unknown;
-    };
-    // One internal address makes it internal: the probe may have used it.
-    addresses
-        .map(|address| of(address.ip()))
-        .reduce(|found, next| match found {
-            Place::Inside(_) => found,
-            _ => next,
-        })
-        .unwrap_or(Place::Unknown)
 }
 
 /// Whether this host has no way to `ip` at all: no interface up on its

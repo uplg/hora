@@ -285,51 +285,50 @@ pub(crate) fn is_internal(ip: IpAddr) -> bool {
     }
 }
 
-/// Where a URL's host leads, as far as this host can tell.
+/// Where a host is, as far as this one can tell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Reach {
-    /// At least one of its addresses [`is_internal`].
-    Internal,
+pub(crate) enum Reach {
+    /// At least one of its addresses (this one) [`is_internal`].
+    Internal(IpAddr),
     Public,
     /// The name does not resolve here.
     Unknown,
 }
 
-/// Classify `url`'s host: an IP literal by itself, a name by every address it
-/// resolves to - one internal address among public ones makes it internal,
-/// since the connector may pick any of them.
-async fn reach(url: &Url) -> Reach {
-    let of = |internal: bool| {
-        if internal {
-            Reach::Internal
+/// Classify `host` (an IPv6 address may be bracketed, as in a URL): an IP
+/// literal by itself, a name by every address it resolves to - one internal
+/// address among public ones makes it internal, since the connector may pick
+/// any of them.
+pub(crate) async fn reach(host: &str) -> Reach {
+    let of = |ip: IpAddr| {
+        if is_internal(ip) {
+            Reach::Internal(ip)
         } else {
             Reach::Public
         }
     };
-    let Some(host) = url.host_str() else {
-        return Reach::Unknown;
-    };
-    // An IPv6 literal comes bracketed; odd IPv4 spellings (`0x7f.1`, `2130706433`)
-    // were already normalised by the URL parser.
     let literal = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
     if let Ok(ip) = literal.unwrap_or(host).parse::<IpAddr>() {
-        return of(is_internal(ip));
+        return of(ip);
     }
-    let port = url.port_or_known_default().unwrap_or(80);
-    let Ok(addrs) = tokio::net::lookup_host((host, port)).await else {
+    let Ok(addrs) = tokio::net::lookup_host((host, 0u16)).await else {
         return Reach::Unknown;
     };
-    let mut resolved = false;
-    for addr in addrs {
-        if is_internal(addr.ip()) {
-            return Reach::Internal;
-        }
-        resolved = true;
-    }
-    if resolved {
-        Reach::Public
-    } else {
-        Reach::Unknown
+    addrs
+        .map(|addr| of(addr.ip()))
+        .reduce(|found, next| match found {
+            Reach::Internal(_) => found,
+            _ => next,
+        })
+        .unwrap_or(Reach::Unknown)
+}
+
+/// [`reach`] of a URL's host. Odd IPv4 spellings (`0x7f.1`, `2130706433`)
+/// were already normalised by the URL parser.
+async fn url_reach(url: &Url) -> Reach {
+    match url.host_str() {
+        Some(host) => reach(host).await,
+        None => Reach::Unknown,
     }
 }
 
@@ -387,8 +386,8 @@ impl RedirectGuard {
     pub(crate) async fn new(target: &Url, first: &Response, proxied: bool) -> Self {
         let open = match first.remote_addr().filter(|_| !proxied) {
             Some(peer) => is_internal(peer.ip()),
-            None => match reach(target).await {
-                Reach::Internal => true,
+            None => match url_reach(target).await {
+                Reach::Internal(_) => true,
                 Reach::Public => false,
                 Reach::Unknown => proxied,
             },
@@ -403,7 +402,7 @@ impl RedirectGuard {
     /// [`InternalRedirect`] when `next` leads to an internal address and the
     /// original target did not.
     pub(crate) async fn check_target(self, next: &Url) -> Result<(), InternalRedirect> {
-        if !self.open && reach(next).await == Reach::Internal {
+        if !self.open && matches!(url_reach(next).await, Reach::Internal(_)) {
             return Err(InternalRedirect);
         }
         Ok(())

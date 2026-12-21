@@ -390,8 +390,8 @@ fn secret_forms(secrets: &[&str]) -> Vec<String> {
     let mut forms = Vec::new();
     for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
         forms.push((*secret).to_owned());
-        forms.push(percent_encode(secret, false));
-        forms.push(percent_encode(secret, true));
+        forms.push(percent_encode(secret));
+        forms.push(percent_encode_as(secret, true));
         if let Ok(mut url) = Url::parse(secret)
             && url.has_host()
         {
@@ -454,15 +454,19 @@ fn rejection_detail(body: &str, forms: &[String]) -> String {
     snippet(&redact(body, forms))
 }
 
+/// Percent-encode `value` for a URL component (RFC 3986): every byte outside
+/// the unreserved set becomes `%XX`, uppercase hex.
+#[must_use]
+pub fn percent_encode(value: &str) -> String {
+    percent_encode_as(value, false)
+}
+
 /// Percent-encode `value` byte-wise: every byte outside the unreserved set
 /// becomes `%XX` (uppercase hex, as URL serializers emit). `form` selects
 /// `application/x-www-form-urlencoded` (reqwest's query/form serializer):
 /// space is `+` and `*` stays bare; the strict RFC 3986 variant keeps `~` bare
 /// instead.
-///
-/// The strict variant is the twin of `hora_core::fmt::percent_encode` (out of
-/// reach from this crate); keep the two byte-for-byte identical.
-fn percent_encode(value: &str, form: bool) -> String {
+fn percent_encode_as(value: &str, form: bool) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(value.len());
     for &byte in value.as_bytes() {

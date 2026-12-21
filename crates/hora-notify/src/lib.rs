@@ -46,7 +46,7 @@ pub use pushover::PushoverNotifier;
 pub use slack::SlackNotifier;
 pub use telegram::TelegramNotifier;
 #[doc(hidden)]
-pub use util::human_duration;
+pub use util::{human_duration, percent_encode};
 pub use webhook::WebhookNotifier;
 
 /// Severity of an externally-pushed alert (`POST /api/monitors/{id}/alert`),

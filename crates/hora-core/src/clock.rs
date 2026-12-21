@@ -25,6 +25,21 @@ pub fn date(at: Timestamp) -> Date {
     civil(at).date()
 }
 
+/// croner's wall clock as jiff's. `None` for a date that does not exist.
+fn wall_clock(civil: &croner::CivilDateTime) -> Option<DateTime> {
+    let part = |value: u32| i8::try_from(value).ok();
+    DateTime::new(
+        i16::try_from(civil.year()).ok()?,
+        part(civil.month())?,
+        part(civil.day())?,
+        part(civil.hour())?,
+        part(civil.minute())?,
+        part(civil.second())?,
+        0,
+    )
+    .ok()
+}
+
 /// Unix seconds of a UTC wall clock.
 #[must_use]
 pub fn unix(civil: DateTime) -> Option<i64> {
@@ -75,21 +90,8 @@ impl croner::CronDateTime for CronTime {
         &self,
         civil: croner::CivilDateTime,
     ) -> Result<croner::Resolution<Self>, croner::errors::CronError> {
-        let part = |value: u32| i8::try_from(value).ok();
-        let resolved = (|| {
-            let wall = DateTime::new(
-                i16::try_from(civil.year()).ok()?,
-                part(civil.month())?,
-                part(civil.day())?,
-                part(civil.hour())?,
-                part(civil.minute())?,
-                part(civil.second())?,
-                0,
-            )
-            .ok()?;
-            unix(wall)
-        })();
-        resolved
+        wall_clock(&civil)
+            .and_then(unix)
             .map(|seconds| croner::Resolution::Single(Self(seconds)))
             .ok_or(croner::errors::CronError::InvalidDate)
     }
@@ -154,20 +156,7 @@ impl croner::CronDateTime for LocalCronTime {
     ) -> Result<croner::Resolution<Self>, croner::errors::CronError> {
         use jiff::tz::AmbiguousOffset;
 
-        let part = |value: u32| i8::try_from(value).ok();
-        let wall = (|| {
-            DateTime::new(
-                i16::try_from(civil.year()).ok()?,
-                part(civil.month())?,
-                part(civil.day())?,
-                part(civil.hour())?,
-                part(civil.minute())?,
-                part(civil.second())?,
-                0,
-            )
-            .ok()
-        })()
-        .ok_or(croner::errors::CronError::InvalidDate)?;
+        let wall = wall_clock(&civil).ok_or(croner::errors::CronError::InvalidDate)?;
         let ambiguous = self.tz.to_ambiguous_timestamp(wall);
         let local = |at: Result<Timestamp, jiff::Error>| {
             at.map(|at| Self {
