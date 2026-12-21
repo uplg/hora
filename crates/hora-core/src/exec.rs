@@ -36,6 +36,16 @@ const MAX_MESSAGE_CHARS: usize = 300;
 /// process group still holding them.
 const OUTPUT_GRACE: Duration = Duration::from_millis(500);
 
+/// How long a killed plugin is waited for. `SIGKILL` is not acted on inside an
+/// uninterruptible wait (a dead NFS mount, a failing disk - what these plugins
+/// check): the verdict is known, so the probe gives it and leaves the process
+/// to tokio, which reaps it in the background once the kernel lets go.
+const REAP_GRACE: Duration = Duration::from_secs(1);
+
+/// What a plugin sees of the daemon's environment, which carries channel
+/// tokens (`${VAR}` interpolation): the bare POSIX minimum.
+const PASSED_ENV: [&str; 4] = ["PATH", "HOME", "LANG", "TZ"];
+
 /// Run one exec probe. Every failure mode - missing or non-executable file,
 /// an escape attempt, a timeout, a signal - is a down with a clear reason;
 /// the probe itself can never break the scheduler loop.
@@ -53,12 +63,14 @@ pub(crate) async fn run(exec_dir: &Path, monitor: &Monitor, spec: &ExecSpec) -> 
     command
         .args(&spec.args)
         .current_dir(exec_dir)
-        // A scrubbed environment: the daemon's env carries channel tokens
-        // (`${VAR}` interpolation); a plugin gets the bare POSIX minimum.
         .env_clear()
+        // Asked for by name and as the bytes they are: iterating over
+        // `std::env::vars` panics on any variable that is not UTF-8.
         .envs(
-            std::env::vars()
-                .filter(|(key, _)| matches!(key.as_str(), "PATH" | "HOME" | "LANG" | "TZ")),
+            PASSED_ENV
+                .map(|key| (key, std::env::var_os(key)))
+                .into_iter()
+                .filter_map(|(key, value)| Some((key, value?))),
         )
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -127,7 +139,8 @@ pub(crate) async fn run(exec_dir: &Path, monitor: &Monitor, spec: &ExecSpec) -> 
             // SIGKILL, not a polite signal: a stuck plugin already had the
             // monitor's whole timeout to finish.
             group.kill();
-            let _ = child.kill().await;
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(REAP_GRACE, child.wait()).await;
             Outcome::down(
                 FailureKind::Plugin,
                 format!(
@@ -142,6 +155,10 @@ pub(crate) async fn run(exec_dir: &Path, monitor: &Monitor, spec: &ExecSpec) -> 
 /// The plugin's process group (its id is the plugin's pid), sent `SIGKILL`
 /// as a whole on timeout - and on drop, should the probe be dropped mid-run -
 /// so no descendant outlives the plugin. Disarmed once the plugin is reaped.
+///
+/// A descendant that left the group on purpose (`setsid`) is out of reach: it
+/// lives on, one more per probe if the plugin starts one every time. Finding
+/// it would take a cgroup or a subreaper, which needs privileges or `unsafe`.
 struct ProcessGroup(Option<u32>);
 
 impl ProcessGroup {
@@ -480,6 +497,25 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+    }
+
+    /// Any variable of the daemon's environment may hold any bytes. (Setting
+    /// one here would be unsafe, so the scrubbing test runs again in a process
+    /// started with one.)
+    #[test]
+    fn a_variable_that_is_not_utf8_does_not_stop_the_probe() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "exec::tests::the_plugin_environment_is_scrubbed"])
+            .env(
+                "HORA_TEST_NOT_UTF8",
+                std::ffi::OsStr::from_bytes(b"caf\xe9"),
+            )
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "{text}");
     }
 
     #[tokio::test]
