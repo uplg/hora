@@ -73,6 +73,39 @@ pub fn remaining_minutes(
         - consumed_minutes(available, total, window_minutes)
 }
 
+/// Error-budget minutes left over the `window_days` calendar days ending
+/// today, from the merged daily counts ([`crate::db::daily_all`], which reach
+/// back past the raw checks' retention): the figure of the status page.
+/// Coverage counts the days with data only, so a young monitor has a mostly
+/// intact budget. Negative once overspent.
+#[must_use]
+pub fn remaining_from_days(
+    days: &[crate::db::DayRow],
+    window_days: u16,
+    slo_basis_points: u32,
+    now: i64,
+) -> i64 {
+    let first = crate::clock::at(window_start(window_days, now))
+        .map_or_default(|at| at.strftime("%Y-%m-%d").to_string());
+    let (mut available, mut total, mut covered) = (0_i64, 0_i64, 0_i64);
+    // ISO dates compare as text.
+    for row in days.iter().filter(|row| row.day >= first) {
+        available += row.up + row.degraded;
+        total += row.up + row.down + row.degraded;
+        covered += 1;
+    }
+    let covered_minutes = covered.min(i64::from(window_days)) * 1440;
+    budget_minutes(window_days, slo_basis_points)
+        - consumed_minutes(available, total, covered_minutes)
+}
+
+/// The first second of the `window_days` calendar days ending today.
+#[must_use]
+pub fn window_start(window_days: u16, now: i64) -> i64 {
+    let day = crate::SECONDS_PER_DAY;
+    (now.div_euclid(day) - (i64::from(window_days) - 1).max(0)) * day
+}
+
 /// Estimated seconds until the budget is exhausted at the current burn rate:
 /// downtime accrues at `burn × (1 - slo)` seconds per second, so the remaining
 /// budget divided by that rate. `None` when the burn is not positive (no

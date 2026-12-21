@@ -41,10 +41,11 @@ pub fn spawn(
     mut shutdown: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let mut sent = None;
         loop {
             let snapshot = config.borrow().clone();
             let sleep_secs = match &snapshot.digest {
-                Some(digest) => tick(&store, &snapshot, digest, &notifier).await,
+                Some(digest) => tick(&store, &snapshot, digest, &notifier, &mut sent).await,
                 // No [digest] yet: check back occasionally for a live reload.
                 None => 300,
             };
@@ -56,14 +57,22 @@ pub fn spawn(
     })
 }
 
+/// How long a digest that reached nobody is tried again, every hour. Past
+/// that the week's is given up: a day-old recap is stale, and a channel that
+/// is broken for good is the watchdog's business.
+const RETRY_FOR_SECS: i64 = SECONDS_PER_DAY;
+
 /// One evaluation: send if a scheduled occurrence has passed since the last
 /// send, and return how long to sleep. Sleeps are capped at an hour so a
-/// reloaded schedule applies reasonably soon.
+/// reloaded schedule applies reasonably soon. `sent` is the last send as this
+/// process knows it: with a database that cannot be written, the stored one
+/// stays in the past and the digest would go out at every look.
 async fn tick(
     store: &Store,
     config: &Config,
     digest: &crate::config::Digest,
     notifier: &Notifiers,
+    sent: &mut Option<i64>,
 ) -> u64 {
     // Validated at config load; a parse failure here is defensive only.
     let Ok(cron) = crate::config::parse_cron(&digest.schedule) else {
@@ -74,9 +83,10 @@ async fn tick(
 
     // First run ever: baseline now, so enabling the digest mid-week waits for
     // the next scheduled slot instead of firing immediately.
-    let last_sent = if let Some(last_sent) = read_last_sent(store).await {
+    let last_sent = if let Some(last_sent) = read_last_sent(store).await.max(*sent) {
         last_sent
     } else {
+        *sent = Some(now);
         store_last_sent(store, now).await;
         now
     };
@@ -94,27 +104,31 @@ async fn tick(
 
     // Due (or missed while the daemon was down): send one digest, however
     // many occurrences were missed, and move the baseline to now.
-    match build_summary(store, config, now).await {
+    let delivered = match build_summary(store, config, now).await {
         Ok((period, summary)) => {
             info!(%period, "sending digest");
-            let dispatcher = notifier.load_full();
-            let failed = dispatcher
-                .dispatch(
-                    Event::Digest {
-                        period: &period,
-                        summary: &summary,
-                    },
-                    digest.notify.as_deref(),
-                )
-                .await;
-            if !failed.is_empty() {
-                warn!("digest delivery failed on: {}", failed.join(", "));
-            }
+            crate::alert_once::dispatch(
+                notifier,
+                Event::Digest {
+                    period: &period,
+                    summary: &summary,
+                },
+                digest.notify.as_deref(),
+                "digest",
+            )
+            .await
         }
-        Err(err) => warn!("failed to build the digest: {err:#}"),
+        Err(err) => {
+            warn!("failed to build the digest: {err:#}");
+            false
+        }
+    };
+    // One that reached nobody stays due for a day: a relay down on Monday
+    // morning must not cost the week's recap.
+    if !delivered && now - due < RETRY_FOR_SECS {
+        return 3600;
     }
-    // Advance even on a failed build/delivery: the failure is logged, and
-    // retrying every minute until next week would spam a broken channel.
+    *sent = Some(now);
     store_last_sent(store, now).await;
     60
 }
@@ -170,8 +184,24 @@ pub async fn build_summary(
             .collect();
     // Incidents that overlapped the window: still open, ended inside it, or
     // started inside it. Selected in SQL, so a busy week is never truncated.
-    let incidents = db::incidents_between(store, since, now).await?;
+    // Only of the monitors listed below: one removed since keeps its incidents
+    // for a while, and a total no line explains reads as a mistake.
+    let mut incidents = db::incidents_between(store, since, now).await?;
+    incidents.retain(|incident| config.find_monitor(&incident.monitor_id).is_some());
     let ongoing = incidents.iter().filter(|i| i.ended_at.is_none()).count();
+
+    // The error budgets read the daily counts, as the page does: the raw
+    // checks may be kept for less than an SLO window.
+    let slo_days = config
+        .monitors
+        .iter()
+        .filter(|monitor| monitor.slo_uptime.is_some())
+        .map(crate::config::Monitor::slo_window_days)
+        .max();
+    let daily = match slo_days {
+        Some(days) => db::daily_all(store, slo::window_start(days, now), now).await?,
+        None => std::collections::HashMap::new(),
+    };
 
     let (mut up_sum, mut total_sum) = (0_i64, 0_i64);
     let mut lines = Vec::with_capacity(config.monitors.len());
@@ -190,7 +220,8 @@ pub async fn build_summary(
             let _ = write!(line, ", {count} incident{plural}");
         }
         if let Some(slo_bp) = monitor.slo_uptime {
-            line.push_str(&budget_phrase(store, monitor, slo_bp, now).await);
+            let days = daily.get(&monitor.id).map_or_default(Vec::as_slice);
+            line.push_str(&budget_phrase(monitor, days, slo_bp, now));
         }
         lines.push(line);
     }
@@ -218,21 +249,16 @@ pub async fn build_summary(
 }
 
 /// `", budget 18 min of 43 min left (30 d)"` for a monitor with an SLO - or how far
-/// over budget it is. An unreadable history drops the clause rather than
-/// publishing a wrong number.
-async fn budget_phrase(
-    store: &Store,
+/// over budget it is.
+fn budget_phrase(
     monitor: &crate::config::Monitor,
+    days: &[db::DayRow],
     slo_bp: u32,
     now: i64,
 ) -> String {
     let window_days = monitor.slo_window_days();
-    let since = now - i64::from(window_days) * SECONDS_PER_DAY;
-    let Ok((available, total)) = db::availability(store, &monitor.id, since).await else {
-        return String::new();
-    };
     let budget = slo::budget_minutes(window_days, slo_bp);
-    let remaining = slo::remaining_minutes(window_days, slo_bp, available, total);
+    let remaining = slo::remaining_from_days(days, window_days, slo_bp, now);
     if remaining >= 0 {
         format!(
             ", budget {} of {} left ({window_days} d)",
@@ -259,5 +285,105 @@ mod tests {
         let next = next_occurrence(&cron, sent).unwrap();
         let expected = crate::clock::parse_rfc3339("2026-06-15T08:00:00Z").unwrap();
         assert_eq!(next, expected);
+    }
+
+    fn config(url: &str) -> Config {
+        crate::config::parse(&format!(
+            r#"
+            [page]
+            [server]
+            [digest]
+            schedule = "* * * * *"
+            [[channels]]
+            name = "hook"
+            type = "webhook"
+            url = "{url}"
+            [[monitors]]
+            id = "api"
+            name = "API"
+            target = "https://example.com"
+            interval_secs = 60
+            slo_uptime = 99.0
+            slo_window_days = 2
+            "#
+        ))
+        .expect("config")
+    }
+
+    fn notifier(config: &Config) -> Notifiers {
+        crate::notifications::shared(config, &crate::http::client(None).unwrap())
+    }
+
+    /// The database takes no write any more: the digest goes out once, not at
+    /// every look.
+    #[tokio::test]
+    async fn a_read_only_database_does_not_repeat_the_digest() {
+        let (url, posts) = crate::testing::webhook_sink().await;
+        let (config, store) = (config(&url), Store::in_memory().await);
+        let notifier = notifier(&config);
+        let digest = config.digest.as_ref().expect("a digest");
+        let long_ago = jiff::Timestamp::now().as_second() - 3600;
+        store_last_sent(&store, long_ago).await;
+        sqlx::query("PRAGMA query_only = 1")
+            .execute(store.sqlx())
+            .await
+            .unwrap();
+        let mut sent = None;
+        for _ in 0..3 {
+            tick(&store, &config, digest, &notifier, &mut sent).await;
+        }
+        assert_eq!(crate::testing::events(&posts), ["digest"]);
+        assert_eq!(read_last_sent(&store).await, Some(long_ago));
+    }
+
+    /// A digest no channel took stays due, hour after hour, for a day.
+    #[tokio::test]
+    async fn a_digest_nobody_took_stays_due_for_a_day() {
+        let config = config(&crate::testing::webhook_refusing().await);
+        let store = Store::in_memory().await;
+        let notifier = notifier(&config);
+        let digest = config.digest.as_ref().expect("a digest");
+        let now = jiff::Timestamp::now().as_second();
+        let mut sent = None;
+        store_last_sent(&store, now - 7200).await;
+        assert_eq!(
+            tick(&store, &config, digest, &notifier, &mut sent).await,
+            3600
+        );
+        assert_eq!(sent, None);
+        assert_eq!(read_last_sent(&store).await, Some(now - 7200));
+
+        store_last_sent(&store, now - 2 * SECONDS_PER_DAY).await;
+        tick(&store, &config, digest, &notifier, &mut sent).await;
+        assert!(sent.is_some(), "given up after a day");
+    }
+
+    /// Incidents of a monitor no longer listed are not in the total, and the
+    /// budget counts what the raw checks no longer hold.
+    #[tokio::test]
+    async fn the_summary_counts_what_its_lines_show() {
+        let (config, store) = (config("http://127.0.0.1:1/"), Store::in_memory().await);
+        for id in ["api", "gone"] {
+            db::insert_incident_start(&store, id, None, None, None, &[], None, None)
+                .await
+                .unwrap();
+        }
+        let now = jiff::Timestamp::now().as_second();
+        // Yesterday, rolled up and pruned: half of it down.
+        let yesterday = (now / SECONDS_PER_DAY - 1) * SECONDS_PER_DAY;
+        sqlx::query(
+            "INSERT INTO checks_daily (monitor_id, day, up_count, down_count, degraded_count) \
+             VALUES ('api', ?, 720, 720, 0)",
+        )
+        .bind(yesterday)
+        .execute(store.sqlx())
+        .await
+        .unwrap();
+        let (_, summary) = build_summary(&store, &config, now + 1).await.unwrap();
+        assert!(
+            summary.contains("overall, 1 incident (1 ongoing)"),
+            "{summary}"
+        );
+        assert!(summary.contains("budget exhausted (11 h"), "{summary}");
     }
 }
