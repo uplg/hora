@@ -96,7 +96,7 @@ the [upgrade notes](UPGRADES.md).
 - **Start and stop**: a stalled client no longer holds the start of the
   monitors, and an edit made while Hora starts is applied.
 - **Probes**: a timeout above 10 s applies to connecting too, a stuck plugin
-  no longer holds its monitor, a broken body no longer hides the status, and
+  no longer holds its monitor, nor leaves behind what it detached (Linux), a broken body no longer hides the status, and
   each ping carries its own identifier.
 - **Digest**: sent once even when the database takes no write, and tried again
   for a day when no channel takes it.

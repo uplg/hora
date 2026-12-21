@@ -299,8 +299,8 @@ access on top of config access. With the variable set:
   plugin has any business reading them;
 - output is bounded and drained (a chatty plugin never deadlocks on a full
   pipe), and a stuck plugin is killed at the monitor's timeout, with
-  everything it started - except a process that moved itself to a session of
-  its own (`setsid`), which outlives it. A plugin that exits while a background child
+  everything it started, on Linux even what moved to a session of its own
+  (`setsid`). A plugin that exits while a background child
   still holds its output (`sleep 30 &`) is judged by its exit code, and the
   child is killed.
 

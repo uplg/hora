@@ -46,6 +46,11 @@ const REAP_GRACE: Duration = Duration::from_secs(1);
 /// tokens (`${VAR}` interpolation): the bare POSIX minimum.
 const PASSED_ENV: [&str; 4] = ["PATH", "HOME", "LANG", "TZ"];
 
+/// Set in a plugin's environment to a value of this run's own. Whatever the
+/// plugin starts inherits it, in any session: how a timeout finds the
+/// processes that left the plugin's group.
+const RUN_ENV: &str = "HORA_EXEC_RUN";
+
 /// Run one exec probe. Every failure mode - missing or non-executable file,
 /// an escape attempt, a timeout, a signal - is a down with a clear reason;
 /// the probe itself can never break the scheduler loop.
@@ -59,6 +64,7 @@ pub(crate) async fn run(exec_dir: &Path, monitor: &Monitor, spec: &ExecSpec) -> 
     };
 
     let start = Instant::now();
+    let run = run_id();
     let mut command = tokio::process::Command::new(&program);
     command
         .args(&spec.args)
@@ -72,6 +78,7 @@ pub(crate) async fn run(exec_dir: &Path, monitor: &Monitor, spec: &ExecSpec) -> 
                 .into_iter()
                 .filter_map(|(key, value)| Some((key, value?))),
         )
+        .env(RUN_ENV, &run)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -90,7 +97,11 @@ pub(crate) async fn run(exec_dir: &Path, monitor: &Monitor, spec: &ExecSpec) -> 
     };
     // Declared after `child`, so dropped first: the group is killed while
     // its leader is still unreaped and the id cannot have been reused.
-    let mut group = ProcessGroup(child.id());
+    let mut group = Descendants {
+        group: child.id(),
+        #[cfg(target_os = "linux")]
+        run,
+    };
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -122,7 +133,7 @@ pub(crate) async fn run(exec_dir: &Path, monitor: &Monitor, spec: &ExecSpec) -> 
             // with members, and one of them holds our pipes. A descendant
             // that closed them (a proper daemon) is left alone.
             if !drained && tokio::time::timeout(OUTPUT_GRACE, readers).await.is_err() {
-                group.kill();
+                group.kill_group();
             }
             group.disarm();
         }
@@ -152,18 +163,51 @@ pub(crate) async fn run(exec_dir: &Path, monitor: &Monitor, spec: &ExecSpec) -> 
     }
 }
 
-/// The plugin's process group (its id is the plugin's pid), sent `SIGKILL`
-/// as a whole on timeout - and on drop, should the probe be dropped mid-run -
-/// so no descendant outlives the plugin. Disarmed once the plugin is reaped.
-///
-/// A descendant that left the group on purpose (`setsid`) is out of reach: it
-/// lives on, one more per probe if the plugin starts one every time. Finding
-/// it would take a cgroup or a subreaper, which needs privileges or `unsafe`.
-struct ProcessGroup(Option<u32>);
+/// A value no other run has, in this process or an earlier one.
+fn run_id() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!(
+        "{}-{}-{}",
+        std::process::id(),
+        jiff::Timestamp::now().as_nanosecond(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
 
-impl ProcessGroup {
+/// What the plugin started, sent `SIGKILL` on timeout - and on drop, should
+/// the probe be dropped mid-run - so that nothing outlives a plugin that did
+/// not finish. Disarmed once the plugin is reaped.
+///
+/// Its process group (whose id is the plugin's pid) goes at once. A process
+/// that left it (`setsid`) is found by [`RUN_ENV`], on Linux, where another
+/// process's environment can be read. A plugin that finished may leave a daemon
+/// behind on purpose (`check_by_ssh` and its shared connection): only the group
+/// is ever killed then.
+struct Descendants {
+    group: Option<u32>,
+    #[cfg(target_os = "linux")]
+    run: String,
+}
+
+impl Descendants {
     fn kill(&mut self) {
-        let Some(id) = self.0.take() else {
+        if self.group.is_none() {
+            return;
+        }
+        self.kill_group();
+        #[cfg(target_os = "linux")]
+        {
+            // On a thread of its own, not waited for: reading the environment
+            // of a process stuck in the kernel may block.
+            let marker = format!("{RUN_ENV}={}", self.run);
+            let _ = std::thread::Builder::new()
+                .name("exec-sweep".to_owned())
+                .spawn(move || kill_marked(marker.as_bytes()));
+        }
+    }
+
+    fn kill_group(&mut self) {
+        let Some(id) = self.group.take() else {
             return;
         };
         #[cfg(unix)]
@@ -179,13 +223,47 @@ impl ProcessGroup {
     }
 
     fn disarm(&mut self) {
-        self.0 = None;
+        self.group = None;
     }
 }
 
-impl Drop for ProcessGroup {
+impl Drop for Descendants {
     fn drop(&mut self) {
         self.kill();
+    }
+}
+
+/// Kill every process with `marker` in its environment. Looked for again
+/// until none is found, as one may start another meanwhile; a few times at
+/// most, since one stuck in the kernel stays listed after its `SIGKILL`.
+#[cfg(target_os = "linux")]
+fn kill_marked(marker: &[u8]) {
+    for _ in 0..5 {
+        let mut found = false;
+        for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let Some(pid) = name.to_str().and_then(|name| name.parse::<i32>().ok()) else {
+                continue;
+            };
+            // Unreadable: another user's, or gone. A zombie's reads empty.
+            let Ok(environment) = std::fs::read(entry.path().join("environ")) else {
+                continue;
+            };
+            if environment
+                .split(|byte| *byte == 0)
+                .any(|var| var == marker)
+            {
+                found = true;
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(pid),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+            }
+        }
+        if !found {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -497,6 +575,50 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+    }
+
+    /// A process that moved to a session of its own, by itself or through a
+    /// parent that is gone, does not outlive a plugin that timed out. One left
+    /// by a plugin that finished is a daemon it wanted.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_timeout_kills_what_left_the_process_group() {
+        let fixture = Fixture::new("setsid");
+        let alive = |name: &str| {
+            let pid = std::fs::read_to_string(fixture.dir.join(name)).expect("pid written");
+            let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()));
+            // A killed orphan may wait as a zombie for whoever is pid 1.
+            stat.is_ok_and(|stat| !stat.contains(") Z "))
+        };
+        let daemon = |name: &str| {
+            format!(
+                "(setsid sh -c 'echo $$ > {}; exec sleep 60' >/dev/null 2>&1 &)\nsleep 0.3\n",
+                fixture.dir.join(name).display()
+            )
+        };
+        fixture.script("stuck", &format!("{}sleep 60", daemon("stuck.pid")));
+        fixture.script("done", &format!("{}echo ok", daemon("done.pid")));
+
+        let (stuck, done) = (exec_monitor(&["stuck"], 1), exec_monitor(&["done"], 5));
+        let (stuck, done) = tokio::join!(
+            run_exec(&fixture.dir, &stuck),
+            run_exec(&fixture.dir, &done)
+        );
+        assert!(!stuck.is_up() && done.is_up(), "{:?}", done.error);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while alive("stuck.pid") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "it outlived the probe"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(alive("done.pid"));
+        let pid = std::fs::read_to_string(fixture.dir.join("done.pid")).unwrap();
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid.trim().parse().unwrap()),
+            nix::sys::signal::Signal::SIGKILL,
+        );
     }
 
     /// Any variable of the daemon's environment may hold any bytes. (Setting
