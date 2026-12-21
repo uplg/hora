@@ -63,7 +63,7 @@ docker run --rm -v "$PWD/hora-config:/etc/hora" ghcr.io/uplg/hora:latest check
 As a rule, deploy a new binary before a config that uses its new keys: an
 older binary refuses keys it does not know.
 
-## After 0.14 (not released yet)
+## 0.15
 
 Two quick migrations; 0.14 cannot open the database afterwards. Run
 `hora check` with the new binary first: it refuses unknown channel keys, a

@@ -4,7 +4,7 @@ Version-specific notes when moving between Hora releases. The general
 procedure (pull the new image, recreate the container, history lives on the
 `hora-data` volume) is in the [upgrading guide](https://uplg.github.io/hora/upgrading/).
 
-## 0.14.0 → Unreleased
+## 0.14.0 → 0.15.0
 
 Two migrations run at the first start and take a moment only: columns on
 `incidents` (what was delivered, to whom) and an index. 0.14 cannot open the

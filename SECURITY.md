@@ -133,9 +133,9 @@ Each release image carries a SLSA provenance attestation and an SBOM. To
 read them:
 
 ```sh
-docker buildx imagetools inspect ghcr.io/uplg/hora:0.14.0 \
+docker buildx imagetools inspect ghcr.io/uplg/hora:0.15.0 \
   --format '{{ json .Provenance }}'
-docker buildx imagetools inspect ghcr.io/uplg/hora:0.14.0 \
+docker buildx imagetools inspect ghcr.io/uplg/hora:0.15.0 \
   --format '{{ json .SBOM }}'
 ```
 
