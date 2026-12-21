@@ -20,13 +20,17 @@
 //! start confirms and announces it). Only a debug build, which unwinds, sees a
 //! panicked task here.
 //!
-//! `server.bind` is read once at startup; changing it still requires a restart.
+//! Read once at startup, so that changing them still requires a restart:
+//! `server.bind`, `database_path`, `database`, `max_connections`,
+//! `max_connections_per_ip`, `allowed_origins`, `client_ip_header`,
+//! `trusted_proxies`, `rate_limit_refill_secs` and `rate_limit_burst` (and the
+//! environment: `HORA_EXEC_DIR` and the `${VAR}` values).
 //! Everything else - monitors, peers (the surveillance mesh), notification
 //! channels, intervals, thresholds, retention, the certificate window - reloads
 //! live: peer-watch tasks are reconciled like monitors, and the outbound
 //! heartbeat reads `[health]` on every cycle.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -41,6 +45,7 @@ use tracing::{error, info, warn};
 use crate::coalesce::{self, AlertMsg};
 use crate::config::{self, Config, Monitor, Peer};
 use crate::config_watch;
+use crate::connectivity::Connectivity;
 use crate::mesh::peer::spawn_watch;
 use crate::notifications::{self, Notifiers};
 use crate::scheduler::{self, AlertCell};
@@ -71,16 +76,27 @@ impl<T> Default for Fleet<T> {
 
 impl<T: PartialEq> Fleet<T> {
     /// Stop the tasks whose id left `desired` or whose spec changed, and drop
-    /// the alert state of the ids that left.
-    fn retire(&mut self, desired: &HashMap<&str, &T>) {
-        self.running
-            .retain(|id, run| match desired.get(id.as_str()) {
-                Some(spec) if **spec == run.spec => true,
-                _ => {
-                    run.task.abort();
-                    false
-                }
-            });
+    /// the alert state of the ids that left. Waits for them to be gone: an
+    /// abort takes effect at the task's next `.await`, and one confirming a
+    /// down meanwhile would alert beside the task that replaces it.
+    async fn retire(&mut self, desired: &HashMap<&str, &T>) {
+        let retired: Vec<JoinHandle<()>> = self
+            .running
+            .extract_if(|id, run| {
+                desired
+                    .get(id.as_str())
+                    .is_none_or(|spec| **spec != run.spec)
+            })
+            .map(|(_, run)| run.task)
+            .collect();
+        for task in &retired {
+            task.abort();
+        }
+        // Bounded: a task busy without an `.await` must not hold the reload.
+        let gone = futures_util::future::join_all(retired);
+        if tokio::time::timeout(RETIRE_WAIT, gone).await.is_err() {
+            warn!("some replaced tasks are still finishing their last step");
+        }
         self.alert_states
             .retain(|id, _| desired.contains_key(id.as_str()));
     }
@@ -127,20 +143,25 @@ impl<T: PartialEq> Fleet<T> {
     }
 }
 
+/// How long a reload waits for the tasks it replaces to be gone.
+const RETIRE_WAIT: Duration = Duration::from_secs(5);
+
 /// How often the supervisor checks for tasks that stopped on their own, which
 /// nothing else would notice: a monitor would silently stop being checked.
 /// (A panic is not one of them in a release build: it aborts the process.)
 const LIVENESS_CHECK: Duration = Duration::from_secs(30);
 
 /// The shared handles threaded from [`start`] through the reload loop into each
-/// spawned monitor: the database pool, the notifier client (used to rebuild
-/// channels on reload), the hot-swappable notifier set, and the scheduler
+/// spawned monitor: the database pool, the mesh client, the notifier client
+/// (used to rebuild channels on reload), the hot-swappable notifier set, and the scheduler
 /// liveness beacon.
 struct Deps {
     store: Store,
     /// The shared MQTT connections, one per used broker.
     mqtt: Arc<crate::mqtt::MqttHub>,
     client: Client,
+    /// The channels' own (see [`notify_client`](crate::http::notify_client)).
+    notify_client: Client,
     /// The monitors' probe clients, one per proxy (see [`ProbeClients`]).
     probe_clients: Mutex<ProbeClients>,
     notifier: Notifiers,
@@ -148,6 +169,8 @@ struct Deps {
     /// gets a clone.
     alerts: mpsc::UnboundedSender<AlertMsg>,
     last_tick: Arc<AtomicU64>,
+    /// Whether this host is the one that is offline.
+    connectivity: Arc<Connectivity>,
     /// Reaped tasks and a dead coalescer, for the self-check and the heartbeat.
     self_health: Arc<SelfHealth>,
 }
@@ -157,6 +180,8 @@ struct Deps {
 pub struct Handle {
     pub config: watch::Receiver<Arc<Config>>,
     pub notifier: Notifiers,
+    /// This host's view of its own network.
+    pub connectivity: Arc<Connectivity>,
     /// Reaped tasks and a dead coalescer, for the self-check and the heartbeat.
     pub self_health: Arc<SelfHealth>,
     /// The supervise task; await it on shutdown to drain the monitor tasks.
@@ -164,17 +189,26 @@ pub struct Handle {
 }
 
 /// Start supervising: build the notifier set, spawn the initial monitors and the
-/// reload loop, and return the handles every component reads.
+/// reload loop, and return the handles every component reads. `config_text` is
+/// the text `initial` was loaded from: the file is compared with it, so an edit
+/// made since is a reload.
 #[must_use]
 pub fn start(
     initial: Config,
     config_path: PathBuf,
+    config_text: String,
     store: Store,
     client: Client,
     last_tick: Arc<AtomicU64>,
     shutdown: watch::Receiver<bool>,
 ) -> Handle {
-    let notifier = notifications::shared(&initial, &client);
+    // No option of its own can make it fail where `client` was built; better
+    // a channel that follows one redirect too many than no channel.
+    let notify_client = crate::http::notify_client().unwrap_or_else(|err| {
+        error!("cannot build the notification client, using the shared one: {err:#}");
+        client.clone()
+    });
+    let notifier = notifications::shared(&initial, &notify_client);
     let (tx, rx) = watch::channel(Arc::new(initial));
     let (alerts_tx, alerts_rx) = mpsc::unbounded_channel();
     let coalescer = coalesce::spawn(
@@ -185,26 +219,31 @@ pub fn start(
         shutdown.clone(),
     );
     let (mqtt, mqtt_task) = crate::mqtt::spawn(rx.clone(), shutdown.clone());
+    let connectivity = Connectivity::new(rx.clone(), store.clone());
     let deps = Deps {
         store,
         mqtt,
         client,
+        notify_client,
         probe_clients: Mutex::default(),
         notifier: Arc::clone(&notifier),
         alerts: alerts_tx,
         last_tick,
+        connectivity: Arc::clone(&connectivity),
         self_health: Arc::default(),
     };
     let self_health = Arc::clone(&deps.self_health);
     let supervisor_rx = rx.clone();
     let task = tokio::spawn(async move {
-        supervise(tx, supervisor_rx, config_path, deps, coalescer, shutdown).await;
+        let file = (config_path, config_text);
+        supervise(tx, supervisor_rx, file, deps, coalescer, shutdown).await;
         // The connections close on the same shutdown signal.
         let _ = mqtt_task.await;
     });
     Handle {
         config: rx,
         notifier,
+        connectivity,
         self_health,
         task,
     }
@@ -213,20 +252,20 @@ pub fn start(
 async fn supervise(
     tx: watch::Sender<Arc<Config>>,
     rx: watch::Receiver<Arc<Config>>,
-    config_path: PathBuf,
+    (config_path, config_text): (PathBuf, String),
     deps: Deps,
     coalescer: JoinHandle<()>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut monitors: Fleet<Monitor> = Fleet::default();
     let mut peers: Fleet<Peer> = Fleet::default();
-    reconcile(&mut monitors, &rx, &deps, &shutdown);
-    reconcile_peers(&mut peers, &rx, &deps, &shutdown);
+    reconcile(&mut monitors, &rx, &deps, &shutdown).await;
+    reconcile_peers(&mut peers, &rx, &deps, &shutdown).await;
 
     // Everything that can ask for a reload, debounced and reduced to "the file
     // now holds a text that was not seen before"; dropped (and so stopped) when
     // this function returns.
-    let mut reloads = config_watch::start(&config_path);
+    let mut reloads = config_watch::start(&config_path, config_text);
     let mut liveness = tokio::time::interval(LIVENESS_CHECK);
     liveness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut coalescer_dead_logged = false;
@@ -239,10 +278,10 @@ async fn supervise(
                     break;
                 }
                 if monitors.reap_dead("monitor", &deps.self_health).await {
-                    reconcile(&mut monitors, &rx, &deps, &shutdown);
+                    reconcile(&mut monitors, &rx, &deps, &shutdown).await;
                 }
                 if peers.reap_dead("peer watch", &deps.self_health).await {
-                    reconcile_peers(&mut peers, &rx, &deps, &shutdown);
+                    reconcile_peers(&mut peers, &rx, &deps, &shutdown).await;
                 }
                 if coalescer.is_finished() && !coalescer_dead_logged {
                     coalescer_dead_logged = true;
@@ -257,13 +296,14 @@ async fn supervise(
             break;
         };
 
-        let Some(config) = apply_reload(&raw, &config_path, &tx, &deps.notifier, &deps.client)
+        let Some(config) =
+            apply_reload(&raw, &config_path, &tx, &deps.notifier, &deps.notify_client)
         else {
             continue;
         };
         log_issues(&config);
-        reconcile(&mut monitors, &rx, &deps, &shutdown);
-        reconcile_peers(&mut peers, &rx, &deps, &shutdown);
+        reconcile(&mut monitors, &rx, &deps, &shutdown).await;
+        reconcile_peers(&mut peers, &rx, &deps, &shutdown).await;
         info!(
             "configuration reloaded ({} monitors, {} peers, {} channels)",
             config.monitors.len(),
@@ -320,9 +360,8 @@ fn apply_reload(
             tx.send_modify(|current| {
                 let mut kept = Config::clone(current);
                 kept.issues.retain(|issue| issue.item != RELOAD_ISSUE);
-                // Not the error itself: a TOML error quotes the line it stops
-                // at, which may hold a token, and this goes out as an alert
-                // and onto the page. The log line above has it.
+                // Not the error itself: it may quote what the file holds, and
+                // this goes out as an alert and onto the page. The log line above has it.
                 kept.issues.push(config::ConfigIssue::new(
                     RELOAD_ISSUE,
                     "cannot be loaded (the log says why); the monitors keep running the \
@@ -345,7 +384,7 @@ pub fn log_issues(config: &Config) {
     }
     if config.cannot_alert {
         error!(
-            "config: no notification channel or no monitor could be loaded - Hora cannot \
+            "config: no notification channel can send, or no monitor could be loaded - Hora cannot \
              alert by itself and withholds its external heartbeat"
         );
     }
@@ -354,7 +393,7 @@ pub fn log_issues(config: &Config) {
 /// Diff running tasks against the latest config: stop removed or changed
 /// monitors, start new or changed ones, leave unchanged ones untouched. A
 /// restarted monitor resumes its alert state (see [`AlertCell`]).
-fn reconcile(
+async fn reconcile(
     fleet: &mut Fleet<Monitor>,
     rx: &watch::Receiver<Arc<Config>>,
     deps: &Deps,
@@ -364,7 +403,7 @@ fn reconcile(
 
     let desired: HashMap<&str, &Monitor> =
         config.monitors.iter().map(|m| (m.id.as_str(), m)).collect();
-    fleet.retire(&desired);
+    fleet.retire(&desired).await;
 
     let mut probe_clients = deps
         .probe_clients
@@ -374,7 +413,7 @@ fn reconcile(
     for monitor in &config.monitors {
         if !fleet.running.contains_key(&monitor.id) {
             // The proxy URL is validated at config load, so this rarely fails.
-            let client = match probe_clients.get(monitor.proxy(), monitor.ignore_tls()) {
+            let client = match probe_clients.get(monitor) {
                 Ok(client) => client,
                 Err(err) => {
                     warn!(monitor = %monitor.id, "monitor not started, bad proxy: {err:#}");
@@ -389,8 +428,8 @@ fn reconcile(
                     mqtt: Arc::clone(&deps.mqtt),
                     client,
                     confirm_client: deps.client.clone(),
-                    notifier: Arc::clone(&deps.notifier),
                     alerts: deps.alerts.clone(),
+                    connectivity: Arc::clone(&deps.connectivity),
                     last_tick: Arc::clone(&deps.last_tick),
                     alert_state: fleet.alert_state(&monitor.id),
                     reannounce_secs: scheduler::REANNOUNCE_SECS,
@@ -411,6 +450,7 @@ fn reconcile(
 /// The probe clients monitors share: one for every monitor without a proxy,
 /// one per proxy URL for the others - and apart from those, the same again
 /// for the monitors with `ignore_tls`, which never share a verifying client.
+/// A timeout past the usual connection timeout takes a client of its own too.
 /// A client carries its own TLS setup -
 /// about 45 KB - so one per monitor cost 450 MB at 10,000 monitors. Nothing
 /// about a probe client is per monitor (credentials and timeouts are set per
@@ -418,39 +458,46 @@ fn reconcile(
 /// (see [`probe_client`](crate::http::probe_client)).
 #[derive(Default)]
 struct ProbeClients {
-    /// Keyed by proxy and `ignore_tls`.
-    clients: HashMap<(Option<String>, bool), Client>,
+    clients: HashMap<ProbeClientKey, Client>,
+}
+
+/// What a probe client is built from: proxy, `ignore_tls` and the connection
+/// timeout.
+type ProbeClientKey = (Option<String>, bool, Duration);
+
+fn probe_client_key(monitor: &Monitor) -> ProbeClientKey {
+    (
+        monitor.proxy().map(str::to_owned),
+        monitor.ignore_tls(),
+        crate::http::probe_connect_timeout(monitor.timeout()),
+    )
 }
 
 impl ProbeClients {
-    /// The client for `proxy` and `ignore_tls`, built on first use.
-    fn get(&mut self, proxy: Option<&str>, ignore_tls: bool) -> reqwest::Result<Client> {
-        let key = (proxy.map(str::to_owned), ignore_tls);
+    /// The client that probes `monitor`, built on first use.
+    fn get(&mut self, monitor: &Monitor) -> reqwest::Result<Client> {
+        let key = probe_client_key(monitor);
         if let Some(client) = self.clients.get(&key) {
             return Ok(client.clone());
         }
-        let client = crate::http::probe_client(proxy, ignore_tls)?;
+        let (proxy, ignore_tls, connect) = &key;
+        let client = crate::http::probe_client_within(proxy.as_deref(), *ignore_tls, *connect)?;
         self.clients.insert(key, client.clone());
         Ok(client)
     }
 
     /// Forget the clients no monitor uses any more (running monitors keep
-    /// their own handle on theirs until they restart). The plain verifying
-    /// client stays.
+    /// their own handle on theirs until they restart).
     fn retain_used(&mut self, config: &Config) {
-        self.clients.retain(|(proxy, ignore_tls), _| {
-            (proxy.is_none() && !ignore_tls)
-                || config.monitors.iter().any(|monitor| {
-                    monitor.proxy() == proxy.as_deref() && monitor.ignore_tls() == *ignore_tls
-                })
-        });
+        let used: HashSet<ProbeClientKey> = config.monitors.iter().map(probe_client_key).collect();
+        self.clients.retain(|key, _| used.contains(key));
     }
 }
 
 /// Diff running peer-watch tasks against the latest config: stop removed or
 /// changed peers, start new or changed ones, leave unchanged ones running. Only
 /// watched peers (those with `expect_every_secs`) get a task.
-fn reconcile_peers(
+async fn reconcile_peers(
     fleet: &mut Fleet<Peer>,
     rx: &watch::Receiver<Arc<Config>>,
     deps: &Deps,
@@ -464,7 +511,7 @@ fn reconcile_peers(
         .filter(|peer| peer.is_watched())
         .map(|peer| (peer.id.as_str(), peer))
         .collect();
-    fleet.retire(&desired);
+    fleet.retire(&desired).await;
 
     for peer in config.peers.iter().filter(|peer| peer.is_watched()) {
         if !fleet.running.contains_key(&peer.id) {
@@ -475,6 +522,7 @@ fn reconcile_peers(
                 deps.client.clone(),
                 Arc::clone(&deps.notifier),
                 fleet.alert_state(&peer.id),
+                Arc::clone(&deps.connectivity),
                 shutdown.clone(),
             );
             fleet.running.insert(
@@ -508,6 +556,33 @@ mod tests {
         assert!(fleet.running.is_empty());
         assert!(!fleet.reap_dead("monitor", &health).await);
         assert!(!health.cannot_deliver(), "a task is not the coalescer");
+    }
+
+    /// A replaced task is gone before the one that replaces it starts.
+    #[tokio::test]
+    async fn a_retired_task_is_gone_when_its_replacement_starts() {
+        struct Gone(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut fleet: Fleet<u8> = Fleet::default();
+        for (id, flag) in [("api", Some(Gone(Arc::clone(&gone)))), ("web", None)] {
+            let task = tokio::spawn(async move {
+                let _held = flag;
+                std::future::pending::<()>().await;
+            });
+            fleet
+                .running
+                .insert(id.to_owned(), Running { spec: 1, task });
+        }
+        fleet
+            .retire(&HashMap::from([("api", &2), ("web", &1)]))
+            .await;
+        assert!(gone.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(fleet.running.keys().collect::<Vec<_>>(), ["web"]);
     }
 
     /// The docs of this module, of `AlertCell` and of the status refresher say
@@ -640,31 +715,37 @@ mod tests {
 
     #[test]
     fn monitors_share_a_probe_client_per_proxy() {
+        let monitor = |extra: &str| {
+            let config = config::parse(&format!(
+                "[page]\n[server]\n[[monitors]]\nid = \"a\"\nname = \"A\"\n\
+                 target = \"https://example.com\"\ninterval_secs = 60\n{extra}"
+            ))
+            .unwrap();
+            (config.monitors[0].clone(), config)
+        };
         let mut clients = ProbeClients::default();
-        clients.get(None, false).unwrap();
-        clients.get(None, false).unwrap();
-        clients
-            .get(Some("http://proxy.example:3128"), false)
-            .unwrap();
-        clients
-            .get(Some("http://proxy.example:3128"), false)
-            .unwrap();
-        clients.get(None, true).unwrap();
+        let (plain, plain_config) = monitor("");
+        let proxied = "proxy = \"http://proxy.example:3128\"";
+        for extra in [
+            "",
+            "timeout_secs = 5",
+            proxied,
+            proxied,
+            "ignore_tls = true",
+            // Waits longer for a connection than the shared client does.
+            "timeout_secs = 30",
+        ] {
+            clients.get(&monitor(extra).0).unwrap();
+        }
         assert_eq!(
             clients.clients.len(),
-            3,
-            "one client per proxy and certificate policy, not per monitor"
+            4,
+            "one client per proxy, certificate policy and connection timeout, not per monitor"
         );
 
-        // A reload that drops the proxied and the ignore_tls monitor forgets
-        // their clients.
-        let config = config::parse(
-            "[page]\n[server]\n[[monitors]]\nid = \"a\"\nname = \"A\"\n\
-             target = \"https://example.com\"\ninterval_secs = 60\n",
-        )
-        .unwrap();
-        clients.retain_used(&config);
+        // A reload that drops the other monitors forgets their clients.
+        clients.retain_used(&plain_config);
         assert_eq!(clients.clients.len(), 1);
-        assert!(clients.clients.contains_key(&(None, false)));
+        assert!(clients.clients.contains_key(&probe_client_key(&plain)));
     }
 }

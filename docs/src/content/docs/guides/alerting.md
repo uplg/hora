@@ -72,10 +72,17 @@ Telegram, Pushover, ntfy...) is cut to its limit with an ellipsis rather
 than refused. A degraded alert says why when it knows: the `msg` of a push
 with `status=degraded`, or the WARNING line of an exec plugin.
 
-Requests to notification services, webhooks and peers follow a redirect
-only within the same origin (or from http to https on the same host), so a
-token is never carried to another host. A webhook URL that redirects
-elsewhere fails delivery.
+**Which node sent it**: with several Hora nodes on one ntfy topic, the
+title starts with the sender's `[health] id`: `[hora-a] API is DOWN`. Only
+when there are several: the node has a `[health]` section and at least one
+peer that is a Hora node (one with a `ping_token`, a `witness_url` or
+`accept_maintenance_secs`). A single node's titles stay as they are, and so do
+those of a node whose only peer is a healthchecks.io URL.
+
+A channel follows a redirect only when it repeats the request as it was (307
+or 308) and stays on the same origin (or goes from http to https on the same
+host), so a token is never carried to another host and an alert is never
+turned into an empty `GET`. Any other redirect fails the delivery.
 
 **Routing**: a monitor (or a peer) selects channels with
 `notify = ["ops-telegram"]`; without it, every configured channel is used.
@@ -183,7 +190,9 @@ to set it: on that monitor.
 When a database takes ten services down with it, you get **one**
 notification - the root cause, with its blast radius - not eleven. Dependent
 monitors (via `depends_on`) confirmed down within the grouping window fold
-into their upstream's alert, and their recoveries stay silent too. A monitor
+into their upstream's alert, and their recoveries stay silent too. So does
+one confirmed down later, as long as its upstream is still down; if it
+outlives its upstream, it gets its own alert after one more check. A monitor
 that flaps entirely inside the window sends nothing at all.
 
 ```toml
@@ -228,7 +237,8 @@ is none:
 The time of the last one is kept in the database: a restart neither sends
 a reminder early nor forgets one. Separately, and with or without
 reminders, a down that no channel took (every one failed) is sent again
-after 10 minutes: that is delivery, not a reminder.
+after 10 minutes: that is delivery, not a reminder. A recovery, a degraded
+alert and a burn-rate alert are sent again too until a channel takes them.
 
 ## Maintenance windows
 
@@ -297,7 +307,9 @@ the same one again (same selector, start and end) returns the one already
 planned. With `host = "<name>"` on your monitors, `--host` covers all the
 services of a machine at once; and a node tells its
 [peers](../peers/#planned-maintenance-of-a-host) about the windows of its
-own host, so the node that watches it stays quiet too. When a window ends
+own host, so the node that watches it stays quiet too. A window cancelled while
+it runs ends there: the time already spent stays marked as maintenance. When a
+window ends
 and a monitor is still down, the down is confirmed and announced from
 there.
 
@@ -309,7 +321,7 @@ deploying":
 ```sh
 hora silence api,web 10m "deploying"   # CLI, straight into the database
 hora silence list
-hora silence clear
+hora silence clear                     # end them all now
 ```
 
 or from CI over HTTP:
@@ -326,8 +338,8 @@ or the `listen_id` of a watched [peer](../peers/) (by default its `id`), so
 `hora silence hora-b 30m "rebooting hora-b"` mutes that peer's dead-man
 alert. The HTTP endpoint **strictly requires** `server.auth_token`, sent as
 `Authorization: Bearer`; unknown ids are rejected so a typo'd hook fails
-loudly instead of silencing nothing. Expired silences are swept
-automatically.
+loudly instead of silencing nothing. Expired silences are kept a
+year, for the timeline.
 
 ## Pushed alerts (from your own jobs)
 
@@ -388,7 +400,8 @@ notify = ["ops-telegram"]  # optional; default: every configured channel
 One line per monitor: uptime, incidents in the window, and the error budget
 left when an [SLO](../slo/) is configured. The last-sent timestamp persists
 in the database, so a restart neither double-sends nor forgets - and a send
-missed while the daemon was down catches up once. Preview the exact text
+missed while the daemon was down catches up once. One that no channel took is
+tried again every hour, for a day. Preview the exact text
 anytime with `hora digest` (a dry run; it notifies no one).
 
 ## Announcements

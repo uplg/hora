@@ -4,6 +4,7 @@
 use maud::{Html, html};
 
 use crate::page::{Document, glyph, icon, raw, state};
+use crate::render::PHONE_DAYS;
 use crate::status_page::{Callout, GroupBlock, LocalNotice, Row, StatusPage};
 use crate::summary::StatusTemplate;
 
@@ -18,7 +19,7 @@ const TRAIL: &str = concat!(
 /// is, and the words.
 const LEGEND: [(&str, Option<&str>, &str, &str); 5] = [
     ("u", None, "22", "Up all day"),
-    ("d", Some("7"), "15", "Slow at times (shorter)"),
+    ("d", Some("7"), "15", "Slow or failing at times (shorter)"),
     ("x", None, "29", "Outage (drops below the line)"),
     ("m", Some("11"), "11", "Maintenance (half)"),
     ("n", Some("18"), "4", "No data"),
@@ -82,7 +83,7 @@ impl StatusTemplate<'_> {
                             p.promise-line { "Hora keeps the hours, so you can sleep." }
                         }
                     }
-                    div.content { form method="get" action="" {
+                    div.content { form method="get" {
                         p.eyebrow { (icon("lock")) " " (page.summary.title) " · status" }
                         h1 id="h" { "This page is private." }
                         p.lead { "Ask the person who runs it for a link, or paste your viewer token." }
@@ -183,7 +184,7 @@ impl StatusTemplate<'_> {
                                     tbody {
                                         @for place in &detail.places {
                                             tr {
-                                                td { (place.name) " " span.muted { "· " (place.role) } }
+                                                th scope="row" { (place.name) " " span.muted { "· " (place.role) } }
                                                 td { (state(place.state, place.word)) }
                                                 td { (place.answer) }
                                             }
@@ -353,7 +354,7 @@ impl StatusTemplate<'_> {
                                 ul.list { @for row in &group.rows { (self.full_row(row)) } }
                                 div.bar-legend aria-hidden="true" {
                                     span.dall { (page.days) " days ago" }
-                                    span.d30 { "30 days ago" }
+                                    span.d30 { (page.days.min(PHONE_DAYS)) " days ago" }
                                     span { "Today" }
                                 }
                             }
@@ -397,8 +398,7 @@ impl StatusTemplate<'_> {
                                     @if let Some(note) = &incident.note { small { (note) } }
                                 }
                                 span.r {
-                                    @if incident.resolved { (state("up", "Resolved")) }
-                                    @else { (state("down", "Ongoing")) }
+                                    (crate::history::outcome(incident.resolved, incident.local))
                                 }
                             }
                         }

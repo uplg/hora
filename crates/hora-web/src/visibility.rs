@@ -39,6 +39,9 @@ pub(crate) struct Visibility<'a> {
     /// Ids *and* display names this audience may read in an annotation
     /// (topology `cause`/`impacted` store names; older rows stored ids).
     nameable: HashSet<&'a str>,
+    /// A group token's own monitors: what a list of incidents holds for it.
+    /// `None` for the audiences whose lists hold all they may see.
+    own: Option<HashSet<&'a str>>,
     /// Monitor ids whose raw failure detail (reason, captured response) this
     /// audience may read.
     detailed: HashSet<&'a str>,
@@ -54,6 +57,7 @@ impl<'a> Visibility<'a> {
         let mut nameable = HashSet::new();
         let mut detailed = HashSet::new();
         let mut published = HashSet::new();
+        let mut own = matches!(audience, Audience::Group(_)).then(HashSet::new);
         if *audience != Audience::Operator {
             for monitor in &config.monitors {
                 let in_group = match audience {
@@ -71,6 +75,9 @@ impl<'a> Visibility<'a> {
                 if opted_in {
                     published.insert(monitor.id.as_str());
                 }
+                if in_group && let Some(own) = &mut own {
+                    own.insert(monitor.id.as_str());
+                }
                 if in_group || opted_in {
                     detailed.insert(monitor.id.as_str());
                 }
@@ -80,6 +87,7 @@ impl<'a> Visibility<'a> {
             audience,
             visible,
             nameable,
+            own,
             detailed,
             published,
         }
@@ -165,17 +173,24 @@ impl<'a> Visibility<'a> {
         }
     }
 
-    /// Keep the incidents this audience may see, sanitized.
+    /// Whether the history, its feed and the timeline list this monitor for
+    /// this audience: all it may see, except that a group token's are the
+    /// group's own, as on `/status/{group}`.
+    fn lists(&self, monitor_id: &str) -> bool {
+        self.can_see(monitor_id) && self.own.as_ref().is_none_or(|own| own.contains(monitor_id))
+    }
+
+    /// Keep the incidents this audience's lists hold, sanitized.
     pub(crate) fn filter_incidents(&self, incidents: &mut Vec<Incident>) {
-        incidents.retain(|incident| self.can_see(&incident.monitor_id));
+        incidents.retain(|incident| self.lists(&incident.monitor_id));
         for incident in incidents.iter_mut() {
             self.sanitize_incident(incident);
         }
     }
 
-    /// Keep the pushed alerts this audience may see, sanitized.
+    /// Keep the pushed alerts this audience's lists hold, sanitized.
     pub(crate) fn filter_alerts(&self, alerts: &mut Vec<PushedAlert>) {
-        alerts.retain(|alert| self.can_see(&alert.monitor_id));
+        alerts.retain(|alert| self.lists(&alert.monitor_id));
         for alert in alerts.iter_mut() {
             self.sanitize_alert(alert);
         }
@@ -241,6 +256,7 @@ mod tests {
             snapshot: Some("HTTP/2 503".to_owned()),
             event: Some("deploy api v2.3, 3 min before".to_owned()),
             vantage: Some("seen UP by Hora B".to_owned()),
+            local_only: None,
             created_at: 0,
         }
     }

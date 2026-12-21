@@ -61,6 +61,16 @@ pub(crate) async fn push(
     // an authorized peer's is, bounded, for the maintenance it announces.
     body: axum::body::Body,
 ) -> Result<Response, AppError> {
+    // axum routes HEAD to the GET handler. HEAD is safe by definition: a link
+    // preview or a checker sending one must never record a heartbeat, whatever
+    // the path holds.
+    if method == axum::http::Method::HEAD {
+        return Ok((
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(axum::http::header::ALLOW, "GET, POST")],
+        )
+            .into_response());
+    }
     let config = state.config.borrow().clone();
     // A Kuma push URL carries the monitor's token where the id goes: the
     // path itself authorizes, for the monitors that opted in (validation

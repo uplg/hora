@@ -4,7 +4,7 @@
 use anyhow::Context as _;
 use hora_core::config;
 
-use super::{CliError, find_monitor, open_database, usage};
+use super::{CliError, find_monitor, hold_writers_lock, open_database, usage};
 
 /// `hora import kuma <backup.json>`: convert an Uptime Kuma backup to Hora
 /// TOML on stdout.
@@ -66,7 +66,9 @@ fn without_issues(config: &config::Config, mut report: impl FnMut(String)) -> an
     for issue in &config.issues {
         report(issue.to_string());
     }
-    if config.cannot_alert {
+    // Without an issue, every channel is merely disabled (its variable is not
+    // set here, which may be a CI job): the loader warned about it already.
+    if config.cannot_alert && !config.issues.is_empty() {
         report(
             "no notification channel or no monitor could be loaded: Hora could not alert".into(),
         );
@@ -190,7 +192,7 @@ pub(crate) async fn test_alert(monitor_id: Option<&str>) -> Result<(), CliError>
         }
     };
 
-    let client = hora_core::http::client(None).context("building HTTP client")?;
+    let client = hora_core::http::notify_client().context("building HTTP client")?;
     let dispatcher = hora_core::notifications::build(&config, &client, None);
     let targeted: Vec<&str> = dispatcher
         .names()
@@ -248,6 +250,7 @@ pub(crate) async fn backup(dest: &str) -> Result<(), CliError> {
     let config_path = config::path();
     let config = config::load_from(&config_path).context("loading configuration")?;
     let source = &config.server.database_path;
+    hold_writers_lock(source)?;
     hora_core::db::backup_into(source, dest).await?;
     let size = std::fs::metadata(dest).map_or(0, |meta| meta.len());
     println!("Backed up {source} to {dest} ({} KiB).", size / 1024);

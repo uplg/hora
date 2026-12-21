@@ -25,6 +25,10 @@ pub struct Peer {
     /// the peer's access logs, unlike a `?token=` query).
     #[serde(default)]
     pub ping_token: Option<Secret>,
+    /// Never asked to confirm: the lenient load found its link to be
+    /// cleartext, where anyone on the path could forge the answer.
+    #[serde(skip)]
+    pub not_asked: bool,
     /// IN: the local push id the peer heartbeats (`/api/push/{listen_id}`).
     /// Defaults to `id`. Only meaningful when `expect_every_secs` is set.
     #[serde(default)]
@@ -95,8 +99,25 @@ impl Peer {
         self.expect_every_secs.map(Duration::from_secs)
     }
 
+    /// Whether this configuration proves the peer to be another Hora node, as
+    /// opposed to something that merely takes or sends a ping: a healthchecks.io
+    /// URL, an `UptimeRobot` one, a cron job. Each of these settings only makes
+    /// sense towards a Hora: the `X-Push-Token` it alone checks, its `/healthz`,
+    /// the maintenance windows it alone announces.
+    ///
+    /// A peer that is only watched (`expect_every_secs` and a `listen_token`)
+    /// is not counted: a backup script heartbeats in exactly the same way, and
+    /// nothing here tells the two apart. Setting its `witness_url` does.
+    #[must_use]
+    pub fn is_hora_node(&self) -> bool {
+        self.ping_token.is_some()
+            || self.witness_url.is_some()
+            || self.accept_maintenance_secs.is_some()
+    }
+
     /// The peer's `/healthz` URL for quorum: the explicit `witness_url`, else the
-    /// origin (`scheme://host[:port]`) of `ping_url` with `/healthz` appended.
+    /// origin (`scheme://host[:port]`) of `ping_url` with `/healthz` appended,
+    /// for a peer with a `ping_token` (see `api_origin`).
     #[must_use]
     pub fn effective_witness_url(&self) -> Option<String> {
         if let Some(url) = &self.witness_url {
@@ -115,16 +136,22 @@ impl Peer {
     }
 
     /// The peer's `/api/peer/probe` URL for multi-vantage confirmation, derived
-    /// from the origin of `ping_url`. `None` when there is no `ping_url` (an
-    /// IN-only or external peer cannot be asked to probe).
+    /// from the origin of `ping_url`. `None` without a `ping_url` and a
+    /// `ping_token` (an IN-only or external peer cannot be asked to probe).
     #[must_use]
     pub fn probe_url(&self) -> Option<String> {
         self.api_origin()
+            .filter(|_| !self.not_asked)
             .map(|origin| format!("{origin}/api/peer/probe"))
     }
 
     /// The `scheme://host[:port]` origin of the peer's API, from its `ping_url`.
+    /// Only with a `ping_token`: a Hora answers `/api/peer/*` to nobody without
+    /// one, and a `ping_url` alone is most often an external receiver, which
+    /// has no business being told which targets are down here - and whose
+    /// `/healthz`, if any, knows nothing of the mesh.
     fn api_origin(&self) -> Option<String> {
+        self.ping_token.as_ref()?;
         let ping = self.ping_url.as_ref()?;
         let url = reqwest::Url::parse(ping.as_ref()).ok()?;
         let origin = url.origin();

@@ -67,8 +67,8 @@ $ cargo run -p hora -- top              # the terminal dashboard
 ```
 
 Needs Rust 1.99.1 or later, a C toolchain and `cmake` (for aws-lc-rs).
-`just gate` runs what CI runs: fmt, clippy, cargo-deny, cargo-audit and the
-tests; `just deps` reports what is behind. The docs build with `cd docs && bun install && bun run build`.
+`just gate` runs the checks of CI that need only your machine: fmt, clippy,
+cargo-deny, cargo-audit and the tests; `just deps` reports what is behind. The docs build with `cd docs && bun install && bun run build`.
 
 ## Architecture
 

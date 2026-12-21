@@ -1068,9 +1068,16 @@ fn every_channel_type_names_its_empty_required_field() {
     for (kind, fields, empty) in cases {
         let toml =
             format!("[page]\n[server]\n[[channels]]\nname = \"c\"\ntype = \"{kind}\"\n{fields}\n");
-        let (loaded, warnings) = captured_warnings(|| load(&toml));
+        let (loaded, mut warnings) = captured_warnings(|| load(&toml));
         let loaded = loaded.expect("an empty secret does not fail the load");
         assert!(!loaded.channels[0].is_configured(), "{kind}");
+        // Being the only one, it leaves Hora mute: said as well.
+        assert!(
+            warnings
+                .pop()
+                .is_some_and(|all| all.contains("cannot alert anybody")),
+            "{kind}"
+        );
         assert_eq!(
             warnings,
             [format!(
@@ -1431,6 +1438,7 @@ fn confirm_with_peers_requires_health_and_a_probeable_peer() {
             id = "hora-b"
             name = "B"
             ping_url = "https://b.example:8443/api/push/hora-a"
+            ping_token = "tok"
             [[monitors]]
             id = "web"
             name = "Web"
@@ -1704,6 +1712,47 @@ fn out_only_peer_is_valid_without_watch() {
     );
     assert!(!config.peers[0].is_watched());
     validate(&config).expect("OUT-only peer valid");
+}
+
+/// A dead-man receiver is not a node of the mesh: nothing is derived from its
+/// URL, neither a witness nor somewhere to send this node's targets.
+#[test]
+fn an_external_receiver_is_never_asked_anything() {
+    let mesh = |peer: &str| {
+        parse(&format!(
+            "[page]\n[server]\n[health]\nid = \"hora-a\"\n\
+             [[peers]]\nid = \"p\"\nname = \"P\"\n{peer}\n"
+        ))
+    };
+    let config = mesh("ping_url = \"https://hc-ping.com/abc\"");
+    let peer = &config.peers[0];
+    assert_eq!(peer.effective_witness_url(), None);
+    assert_eq!(peer.probe_url(), None);
+    assert_eq!(peer.monitors_url(), None);
+    assert!(!peer.is_hora_node());
+    assert_eq!(config.mesh_id(), None);
+
+    // A peer that is only watched may be a cron job.
+    let config = mesh("expect_every_secs = 60\nlisten_token = \"a-long-enough-listen-token\"");
+    assert_eq!(config.mesh_id(), None);
+
+    // Each of these is only ever said of another Hora.
+    for hora in [
+        "ping_url = \"https://b.example/api/push/a\"\nping_token = \"tok\"",
+        "ping_url = \"https://b.example/api/push/a\"\nwitness_url = \"https://b.example/healthz\"",
+        "expect_every_secs = 60\nlisten_token = \"a-long-enough-listen-token\"\n\
+         accept_maintenance_secs = 900",
+    ] {
+        assert_eq!(mesh(hora).mesh_id(), Some("hora-a"), "{hora}");
+    }
+
+    // An explicit witness_url stands without a token (/healthz takes none);
+    // the authenticated API is still not asked.
+    let config = mesh(
+        "ping_url = \"https://b.example/api/push/a\"\nwitness_url = \"https://b.example/healthz\"",
+    );
+    assert!(config.peers[0].effective_witness_url().is_some());
+    assert_eq!(config.peers[0].probe_url(), None);
 }
 
 #[test]
@@ -3620,4 +3669,327 @@ fn retry_interval_secs_is_bounded_by_the_interval_and_refused_on_push() {
                 allow_unauthenticated = true\ninterval_secs = 3600\nretry_interval_secs = 60\n";
     let err = load(push).unwrap_err().to_string();
     assert!(err.contains("does not apply to a push monitor"), "{err}");
+}
+
+#[test]
+fn a_certificate_out_of_reach_behind_an_https_proxy_is_said() {
+    let warnings = |target: &str, extra: &str| {
+        let toml = format!(
+            "[page]\n[server]\n[[monitors]]\nid = \"a\"\nname = \"A\"\n\
+             target = \"{target}\"\ninterval_secs = 60\n{extra}\n"
+        );
+        let (loaded, warnings) = captured_warnings(|| load(&toml));
+        loaded.expect("config");
+        warnings
+    };
+    let proxy = "proxy = \"https://proxy.example:3129\"";
+    let said = warnings("https://example.com", proxy);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("monitor a: the certificate cannot be read"));
+    for (target, extra) in [
+        (
+            "https://example.com",
+            format!("{proxy}\ncheck_cert = false"),
+        ),
+        ("http://example.com", proxy.to_owned()),
+        (
+            "https://example.com",
+            "proxy = \"http://proxy.example:3128\"".to_owned(),
+        ),
+    ] {
+        assert_eq!(warnings(target, &extra), Vec::<String>::new());
+    }
+}
+
+/// `toml_src` loads, and these are its warnings.
+fn warnings_of(toml_src: &str) -> Vec<String> {
+    let (loaded, warnings) = captured_warnings(|| load(toml_src));
+    loaded.expect("loads");
+    warnings
+}
+
+/// A misspelt key in a channel is refused, whatever the channel: read
+/// silently, `tokne` on an ntfy topic sent without authentication.
+#[test]
+fn an_unknown_key_in_a_channel_is_refused() {
+    let ntfy = "\n[[channels]]\nname = \"c\"\ntype = \"ntfy\"\nurl = \"https://ntfy.sh/t\"\n";
+    load(&format!("{MINIMAL}{ntfy}token = \"tk_x\"\n")).expect("the right key loads");
+    let error = format!(
+        "{:#}",
+        load(&format!("{MINIMAL}{ntfy}tokne = \"tk_x\"\n")).unwrap_err()
+    );
+    assert!(error.contains("unknown field `tokne`"), "{error}");
+}
+
+/// A secret without its quotes is named by its kind, never by its value:
+/// the error goes to the log and into an alert.
+#[test]
+fn an_unquoted_secret_is_not_echoed() {
+    let channel = "[page]\n[server]\n[[channels]]\nname = \"c\"\ntype = \"gotify\"\n\
+                   url = \"https://gotify.example\"\ntoken = ";
+    for value in [
+        "1234567890",
+        "-1234567890",
+        "1234567890.5",
+        "abcdef1234567890",
+    ] {
+        for toml_src in [
+            format!("{channel}{value}\n"),
+            format!("[page]\n[server]\nauth_token = {value}\n"),
+            format!("[page]\n[server]\n[server.group_tokens]\nops = {value}\n"),
+        ] {
+            let error = format!("{:?}", load(&toml_src).unwrap_err());
+            assert!(!error.contains("1234567890"), "{error}");
+            let lenient = super::parse_lenient(&toml_src);
+            let shown = match &lenient {
+                Ok(config) => format!("{:?}", config.issues),
+                Err(err) => format!("{err:?}"),
+            };
+            assert!(!shown.contains("1234567890"), "{shown}");
+        }
+    }
+    let error = format!("{:#}", load(&format!("{channel}12\n")).unwrap_err());
+    assert!(error.contains("a string in quotes"), "{error}");
+}
+
+/// A syntax error gives its place, not the line.
+#[test]
+fn a_syntax_error_says_where_without_quoting_the_line() {
+    let error = format!(
+        "{:#}",
+        load("[page]\n[server]\nauth_token = s3cr3t\n").unwrap_err()
+    );
+    assert!(error.contains("line 3, column 14"), "{error}");
+    assert!(!error.contains("s3cr3t"), "{error}");
+}
+
+/// No token serves two roles: the holder of the weaker one would have the
+/// stronger one's access.
+#[test]
+fn one_token_never_serves_two_roles() {
+    const ONE: &str = "0123456789abcdef";
+    const TWO: &str = "fedcba9876543210";
+    let push = "[[monitors]]\nid = \"beat\"\nname = \"Beat\"\nkind = \"push\"\n\
+                interval_secs = 60\ngroup = \"B\"\npush_token = ";
+    let peer = "[health]\nid = \"a\"\n[[peers]]\nid = \"b\"\nname = \"B\"\n\
+                expect_every_secs = 60\nlisten_token = ";
+    let refused = |server: &str, rest: &str, says: &str| {
+        let error = load(&with_tokens(server, rest)).unwrap_err().to_string();
+        assert!(error.contains(says), "{error}");
+        assert!(!error.contains(ONE), "never quoted: {error}");
+    };
+    let groups = |a: &str| format!("[server.group_tokens]\nA = \"{a}\"");
+    refused(
+        &format!("auth_token = \"{ONE}\"\n{}", groups(ONE)),
+        "",
+        "server.group_tokens[\"A\"]: must differ from server.auth_token",
+    );
+    refused(
+        &format!("view_token = \"{ONE}\"\n{}", groups(ONE)),
+        "",
+        "must differ from server.view_token",
+    );
+    refused(
+        &format!("{}\nB = \"{ONE}\"", groups(ONE)),
+        &format!("{push}\"{TWO}\""),
+        "must differ from server.group_tokens[\"B\"]",
+    );
+    for (rest, label) in [
+        (push, "monitor beat: push_token"),
+        (peer, "peer b: listen_token"),
+    ] {
+        refused(
+            &format!("auth_token = \"{ONE}\""),
+            &format!("{rest}\"{ONE}\""),
+            &format!("{label} must differ from server.auth_token"),
+        );
+    }
+    // Apart, everything loads; two monitors may share a producer's token.
+    load(&with_tokens(
+        &format!("auth_token = \"{ONE}\"\n{}", groups(TWO)),
+        &format!(
+            "{push}\"abcdefabcdefabcd\"\n{}\"abcdefabcdefabcd\"",
+            push.replace("beat", "beat2")
+        ),
+    ))
+    .expect("distinct tokens");
+}
+
+#[test]
+fn peers_sharing_a_listen_token_are_warned_about() {
+    let peer = |id: &str, token: &str| {
+        format!(
+            "[[peers]]\nid = \"{id}\"\nname = \"{id}\"\nexpect_every_secs = 60\n\
+             listen_token = \"{token}\"\n"
+        )
+    };
+    let mesh = |other: &str| {
+        format!(
+            "{MINIMAL}\n[health]\nid = \"a\"\n{}{}",
+            peer("b", "0123456789abcdef"),
+            peer("c", other)
+        )
+    };
+    let warnings = warnings_of(&mesh("0123456789abcdef"));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with("peer c: its listen_token is peer b's too"),
+        "{warnings:?}"
+    );
+    assert_eq!(warnings_of(&mesh("fedcba9876543210")), [""; 0]);
+}
+
+/// A retention of 0 days erased everything at each purge.
+#[test]
+fn a_retention_of_zero_days_is_refused() {
+    let error = load(&web_with("retention_days = 0"))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(error, "monitor web: retention_days must be at least 1");
+    let error = load(&format!("[alerts]\ndefault_retention_days = 0\n{MINIMAL}"))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(error, "alerts.default_retention_days must be at least 1");
+    load(&web_with("retention_days = 1")).expect("one day is a choice");
+}
+
+/// `ping_url` is checked at load like `heartbeat_url`, and never quoted.
+#[test]
+fn a_ping_url_must_be_an_http_url() {
+    let with = |url: &str| {
+        format!(
+            "{MINIMAL}\n[health]\nid = \"a\"\n[[peers]]\nid = \"b\"\nname = \"B\"\n\
+             ping_url = \"{url}\"\n"
+        )
+    };
+    load(&with("https://b.example/api/push/a")).expect("loads");
+    for bad in ["not a url", "b.example/secret-id", "ftp://b.example/x", ""] {
+        let error = load(&with(bad)).unwrap_err().to_string();
+        assert_eq!(error, "peer b: ping_url must be an http(s) URL with a host");
+    }
+}
+
+/// A scheme is case-insensitive: `HTTP://` is as clear as `http://`.
+#[test]
+fn an_uppercase_scheme_is_cleartext_too() {
+    let mesh = |confirm: bool| {
+        format!(
+            "{MINIMAL}\n[health]\nid = \"a\"\nconfirm_with_peers = {confirm}\n[[peers]]\n\
+             id = \"b\"\nname = \"B\"\nping_url = \"HTTP://b.example/api/push/a\"\n\
+             ping_token = \"a-long-enough-ping-token\"\n"
+        )
+    };
+    let error = load(&mesh(true)).unwrap_err().to_string();
+    assert!(error.contains("requires an https ping_url"), "{error}");
+    let warnings = warnings_of(&mesh(false));
+    assert!(warnings[0].contains("cleartext"), "{warnings:?}");
+    let warnings = warnings_of(
+        "[page]\n[server]\n[[channels]]\nname = \"c\"\ntype = \"slack\"\n\
+         webhook_url = \"Http://hooks.example/x\"\n",
+    );
+    assert!(warnings[0].contains("cleartext"), "{warnings:?}");
+}
+
+/// What loads without doing what it says is warned about (and so fails
+/// `hora check --strict`).
+#[test]
+fn settings_without_effect_are_warned_about() {
+    let pin = format!("cert_pin = \"{}\"", "ab".repeat(32));
+    let http = MINIMAL.replace("https://", "http://");
+    let server = |line: &str| MINIMAL.replace("[server]", &format!("[server]\n{line}"));
+    let mqtt = "[page]\n[server]\n[health]\nid = \"a\"\n[[peers]]\nid = \"b\"\nname = \"B\"\n\
+                ping_url = \"https://b.example/api/push/a\"\nping_token = \"a-long-enough-ping-token\"\n[[brokers]]\nname = \"home\"\n\
+                url = \"mqtt://broker.example\"\n[[monitors]]\nid = \"door\"\nname = \"Door\"\n\
+                kind = \"mqtt\"\nbroker = \"home\"\ntopic = \"door\"\ninterval_secs = 60\n\
+                confirm_with_peers = true\n";
+    let window = |id: &str| {
+        format!(
+            "{MINIMAL}\n[[maintenance]]\ntitle = \"W\"\nstart = \"2026-01-01T00:00:00Z\"\n\
+             end = \"2026-01-02T00:00:00Z\"\nmonitors = [\"{id}\"]\n"
+        )
+    };
+    for (toml_src, says) in [
+        (
+            format!("{http}\n{pin}\n"),
+            "monitor web: cert_pin has no effect",
+        ),
+        (
+            web_with(&format!("check_cert = false\n{pin}")),
+            "cert_pin has no effect",
+        ),
+        (window("typo"), "\"typo\" names no monitor"),
+        (mqtt.to_owned(), "confirm_with_peers has no effect"),
+        (
+            format!("{MINIMAL}\n[health]\nid = \"a/b c\"\n"),
+            "health.id \"a/b c\"",
+        ),
+        (
+            format!("[alerts]\nfail_threshold = 0\n{MINIMAL}"),
+            "alerts.fail_threshold = 0 is read as 1",
+        ),
+        (
+            server("client_ip_header = \"not a header\""),
+            "is not a header name",
+        ),
+        (
+            server("allowed_origins = [\"https://app.example/\"]"),
+            "matches no browser's Origin",
+        ),
+        (
+            server("allowed_origins = [\"app.example\"]"),
+            "matches no browser's Origin",
+        ),
+        (server("trusted_proxies = 0"), "trusted_proxies = 0"),
+        (server("rate_limit_burst = 0"), "rate_limit_burst = 0"),
+        (
+            server("rate_limit_refill_secs = 0"),
+            "rate_limit_refill_secs = 0",
+        ),
+    ] {
+        let warnings = warnings_of(&toml_src);
+        assert_eq!(warnings.len(), 1, "{says}: {warnings:?}");
+        assert!(warnings[0].contains(says), "{says}: {warnings:?}");
+    }
+    // What does have an effect says nothing.
+    for toml_src in [
+        web_with(&pin),
+        window("web"),
+        window(super::CONFIG_MONITOR_ID),
+        server("allowed_origins = [\"https://app.example\", \"http://localhost:3000\", \"*\"]"),
+        server("client_ip_header = \"X-Forwarded-For\"\ntrusted_proxies = 2"),
+    ] {
+        assert_eq!(warnings_of(&toml_src), [""; 0], "{toml_src}");
+    }
+}
+
+/// A route whose every channel is disabled alerts nobody: said by owner.
+#[test]
+fn a_route_to_disabled_channels_only_is_warned_about() {
+    let toml_src = format!(
+        "{}[[channels]]\nname = \"ok\"\ntype = \"webhook\"\nurl = \"https://h.example/x\"\n\
+         [[channels]]\nname = \"off\"\ntype = \"webhook\"\nurl = \"\"\n",
+        web_with("notify = [\"off\"]")
+    );
+    let warnings = warnings_of(&toml_src);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w == "monitor web: every channel in notify is disabled, nobody is alerted"),
+        "{warnings:?}"
+    );
+    let both = toml_src.replace("[\"off\"]", "[\"off\", \"ok\"]");
+    assert_eq!(warnings_of(&both).len(), 1, "the channel's own only");
+}
+
+#[test]
+fn a_tcp_target_needs_a_real_port() {
+    let tcp = |port: &str| {
+        format!(
+            "[page]\n[server]\n[[monitors]]\nid = \"db\"\nname = \"DB\"\nkind = \"tcp\"\n\
+             target = \"db.lan:{port}\"\ninterval_secs = 60\n"
+        )
+    };
+    load(&tcp("5432")).expect("loads");
+    let error = load(&tcp("0")).unwrap_err().to_string();
+    assert!(error.contains("the port 1 to 65535"), "{error}");
 }

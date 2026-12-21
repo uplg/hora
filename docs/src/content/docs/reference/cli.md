@@ -9,7 +9,9 @@ subcommand that does its job and exits. Subcommands that touch the database
 `tune`, `digest`, `report`) open the daemon's SQLite file directly -
 run them on the same host, from the daemon's working directory (or with
 `HORA_CONFIG` pointing at its config). They refuse to *create* a database, so
-a wrong path fails loudly instead of operating on an empty file.
+a wrong path fails loudly instead of operating on an empty file, and they
+never migrate one: after an upgrade, restart the daemon first. Only the daemon
+and `hora compact` convert the database.
 
 ```sh
 hora                                   # run the monitor
@@ -57,7 +59,8 @@ Configuration error: 1 issue(s): Hora would start without the entries above, its
 
 What the loader only warns about - the lines the daemon would log at startup
 (a `${VAR}` that is not set, a channel disabled by an empty secret, a
-`timeout_secs` longer than its interval, a channel over cleartext http) - is
+`timeout_secs` longer than its interval, a channel over cleartext http, a
+setting that has no effect where it is written) - is
 printed on stderr,
 one `warning: ...` line each, and counted in the verdict:
 
@@ -95,7 +98,7 @@ window, made for deploy hooks:
 ```sh
 hora silence api,web 10m "deploying"   # comma-separated ids, or 'all'
 hora silence list                      # active silences, soonest-expiring first
-hora silence clear                     # remove every silence
+hora silence clear                     # end every silence now
 ```
 
 Durations look like `90s`, `10m`, `1h30m` (max 7 days). Checks keep being
@@ -116,7 +119,7 @@ window:
 hora maintenance plan --host frank --at 2026-11-13T05:00:00Z --for 10m "kernel reboot"
 hora maintenance plan --monitors api,web --for 30m "storage move"   # starts now
 hora maintenance list                  # planned and active windows, the peers' included
-hora maintenance cancel 3              # by the id `plan` and `list` print
+hora maintenance cancel 3              # by the id `plan` and `list` print; a running one ends now
 ```
 
 `--host` covers every monitor labelled `host = "<name>"`; `--monitors`
@@ -151,6 +154,7 @@ A live terminal dashboard over the JSON API: per-monitor statuses, 24 h
 uptime, p50/p95/p99, a latency sparkline for the selected monitor (arrow
 keys), and the current trouble. `--url` and `--token` point it at any Hora -
 local or remote (`HORA_TOKEN` works too, keeping the token out of `ps`);
+`--interval` is the seconds between refreshes (at most 86400);
 without `--url` the local config's bind address is used, so `hora top` just
 works on the daemon's host - including inside `docker exec -it hora hora
 top`.
@@ -302,7 +306,8 @@ file is replaced on the host, or sits on a network filesystem, where a
 change waits for the re-read every 60 s; otherwise the filesystem whose
 notifications are trusted, so that the re-read only runs while a watch is
 missing).
-Failures are judged against the config - no IPv6 route only fails when a
+Every configured channel being disabled is a failure, and so is a plugin that
+is not executable. Failures are judged against the config - no IPv6 route only fails when a
 `dual_stack` monitor needs one - and the process exits non-zero on any
 missing needed capability.
 
@@ -361,7 +366,7 @@ One chronology, newest first: downs and recoveries, event markers, pushed
 alerts, announcements and silences. Seven days by default:
 
 ```sh
-hora timeline --days 30
+hora timeline --days 30        # 1 to 36500
 ```
 
 ## `hora peers diff`
@@ -415,7 +420,12 @@ works while the daemon runs, but it reads the whole file: allow minutes on a
 database of tens of gigabytes.
 
 The rewrite needs free disk for a copy of the pages in use (it checks
-first), then swaps the copy in atomically. On a large, long-lived database,
+first), then swaps the copy in atomically. The files it works with,
+`<db>.compact` and `<db>.bak`, are beside the real file when the path is a
+symbolic link. Run it as the owner of the database, or as root. `--keep` needs
+a filesystem with hard links. If a compaction was interrupted and only one of
+these files is left, Hora refuses to start on an empty database and names the
+file to rename. On a large, long-lived database,
 expect it to reclaim about a fifth of the file. `hora top` shows the
 database size, and suggests a compaction once more than a fifth of it is
 free pages.

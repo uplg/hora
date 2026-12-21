@@ -30,7 +30,20 @@ pub struct Incident {
     /// The multi-vantage verdict recorded once the peers answered; `None` when
     /// no peers were asked.
     pub vantage: Option<String>,
+    /// How the down was routed (see [`set_incident_local_only`]); read it
+    /// through [`Self::seen_here_only`].
+    pub local_only: Option<bool>,
     pub created_at: i64,
+}
+
+impl Incident {
+    /// Whether only this node saw it: every peer that answered reached the
+    /// service, to the end. A network problem near this node, not an outage,
+    /// and worded so wherever an incident is shown.
+    #[must_use]
+    pub fn seen_here_only(&self) -> bool {
+        self.local_only == Some(true)
+    }
 }
 
 /// Record the start of an incident (monitor going down).
@@ -54,12 +67,27 @@ pub async fn insert_incident_start(
 ) -> sqlx::Result<i64> {
     let now = jiff::Timestamp::now().as_second();
     let impacted_json = serde_json::to_string(impacted).unwrap_or_else(|_| "[]".to_owned());
-    let result = sqlx::query(
-        "INSERT INTO incidents \
-            (monitor_id, started_at, error, reason, cause, impacted, snapshot, event, \
-             created_at, notified) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+    let mut tx = store.sqlx().begin().await?;
+    // An id is never given twice: SQLite alone would hand the highest one out
+    // again once its incident is purged, and `/incident/{id}` links, or the
+    // marks cache reading "ids above the last one seen", would then be wrong.
+    // The highest ever given is kept in `meta` (seeded by migration 0027).
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO meta (key, value) \
+         VALUES ('incident_last_id', COALESCE((SELECT MAX(id) FROM incidents), 0) + 1) \
+         ON CONFLICT(key) DO UPDATE SET value = \
+            MAX(CAST(value AS INTEGER), COALESCE((SELECT MAX(id) FROM incidents), 0)) + 1 \
+         RETURNING CAST(value AS INTEGER)",
     )
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO incidents \
+            (id, monitor_id, started_at, error, reason, cause, impacted, snapshot, event, \
+             created_at, notified, recovery_owed) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '[]')",
+    )
+    .bind(id)
     .bind(monitor_id)
     .bind(now)
     .bind(error)
@@ -69,9 +97,10 @@ pub async fn insert_incident_start(
     .bind(snapshot)
     .bind(event)
     .bind(now)
-    .execute(store.sqlx())
+    .execute(&mut *tx)
     .await?;
-    Ok(result.last_insert_rowid())
+    tx.commit().await?;
+    Ok(id)
 }
 
 /// Record how an incident's down was routed: `true` while it is local-only
@@ -95,8 +124,7 @@ pub async fn set_incident_local_only(
 }
 
 /// Record that an incident's down alert was announced, or settled without a
-/// notification by design (folded into its root cause, local-only with nowhere
-/// to go). Until then a daemon start that finds the incident still open
+/// notification by design (local-only with nowhere to go, no channel at all). Until then a daemon start that finds the incident still open
 /// confirms and announces the down instead of taking it for already sent.
 ///
 /// # Errors
@@ -108,6 +136,149 @@ pub async fn mark_incident_notified(store: &Store, incident_id: i64) -> sqlx::Re
         .execute(store.sqlx())
         .await?;
     Ok(())
+}
+
+/// Record that `channel` accepted an incident's down: the incident is
+/// announced (and no longer folded), and this channel is owed the recovery.
+/// An incident from before `recovery_owed` was kept stays without it.
+///
+/// # Errors
+///
+/// Returns an error if the update fails.
+pub async fn mark_incident_taken(
+    store: &Store,
+    incident_id: i64,
+    channel: &str,
+) -> sqlx::Result<()> {
+    // One statement: two channels accepting at once both end up in the list.
+    sqlx::query(
+        "UPDATE incidents SET notified = 1, folded = 0, recovery_owed = CASE \
+            WHEN EXISTS (SELECT 1 FROM json_each(recovery_owed) WHERE value = ?2) \
+            THEN recovery_owed ELSE json_insert(recovery_owed, '$[#]', ?2) END \
+         WHERE id = ?1",
+    )
+    .bind(incident_id)
+    .bind(channel)
+    .execute(store.sqlx())
+    .await?;
+    Ok(())
+}
+
+/// Record that an incident's down was folded into its root cause's alert:
+/// settled without a notification of its own, for as long as the cause lasts.
+///
+/// # Errors
+///
+/// Returns an error if the update fails.
+pub async fn mark_incident_folded(store: &Store, incident_id: i64) -> sqlx::Result<()> {
+    sqlx::query("UPDATE incidents SET notified = 1, folded = 1 WHERE id = ?")
+        .bind(incident_id)
+        .execute(store.sqlx())
+        .await?;
+    Ok(())
+}
+
+/// Record that an incident has an announcement to make (again): a folded down
+/// that outlived its cause, a local-only one the peers now confirm. It counts
+/// as unannounced until a channel takes it.
+///
+/// # Errors
+///
+/// Returns an error if the update fails.
+pub async fn mark_incident_unannounced(store: &Store, incident_id: i64) -> sqlx::Result<()> {
+    sqlx::query("UPDATE incidents SET notified = 0, folded = 0 WHERE id = ?")
+        .bind(incident_id)
+        .execute(store.sqlx())
+        .await?;
+    Ok(())
+}
+
+/// Whether an incident's down is folded into its cause's alert (see
+/// [`mark_incident_folded`]).
+///
+/// # Errors
+///
+/// Returns an error if the query fails.
+pub async fn incident_folded(store: &Store, incident_id: i64) -> sqlx::Result<bool> {
+    let folded: Option<bool> = sqlx::query_scalar("SELECT folded FROM incidents WHERE id = ?")
+        .bind(incident_id)
+        .fetch_optional(store.sqlx())
+        .await?;
+    Ok(folded.unwrap_or(false))
+}
+
+/// The channels owed an incident's recovery: they took its down and not yet
+/// its recovery. `None` when that is not known (an incident recorded before
+/// it was kept, or deleted since).
+///
+/// # Errors
+///
+/// Returns an error if the query fails.
+pub async fn recovery_owed(store: &Store, incident_id: i64) -> sqlx::Result<Option<Vec<String>>> {
+    let owed: Option<Option<String>> =
+        sqlx::query_scalar("SELECT recovery_owed FROM incidents WHERE id = ?")
+            .bind(incident_id)
+            .fetch_optional(store.sqlx())
+            .await?;
+    Ok(owed
+        .flatten()
+        .and_then(|names| serde_json::from_str(&names).ok()))
+}
+
+/// Give up on an incident's recovery: the channels still owed it refused it
+/// for so long that it is no news any more.
+///
+/// # Errors
+///
+/// Returns an error if the update fails.
+pub async fn forget_recovery(store: &Store, incident_id: i64) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE incidents SET recovery_owed = '[]' WHERE id = ? AND recovery_owed IS NOT NULL",
+    )
+    .bind(incident_id)
+    .execute(store.sqlx())
+    .await?;
+    Ok(())
+}
+
+/// Record that `channel` accepted an incident's recovery.
+///
+/// # Errors
+///
+/// Returns an error if the update fails.
+pub async fn mark_recovery_taken(
+    store: &Store,
+    incident_id: i64,
+    channel: &str,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE incidents SET recovery_owed = \
+            (SELECT json_group_array(value) FROM json_each(recovery_owed) WHERE value != ?2) \
+         WHERE id = ?1 AND recovery_owed IS NOT NULL",
+    )
+    .bind(incident_id)
+    .bind(channel)
+    .execute(store.sqlx())
+    .await?;
+    Ok(())
+}
+
+/// The monitor's latest incident, if it is over and its recovery is still
+/// owed to a channel. Only the latest: a recovery older than another outage
+/// is no news any more.
+///
+/// # Errors
+///
+/// Returns an error if the query fails.
+pub async fn incident_owing_recovery(store: &Store, monitor_id: &str) -> sqlx::Result<Option<i64>> {
+    let latest: Option<(i64, bool)> = sqlx::query_as(
+        "SELECT id, ended_at IS NOT NULL AND COALESCE(recovery_owed, '[]') != '[]' \
+         FROM incidents WHERE monitor_id = ? ORDER BY started_at DESC, id DESC LIMIT 1",
+    )
+    .bind(monitor_id)
+    .fetch_optional(store.sqlx())
+    .await?;
+    Ok(latest.and_then(|(id, owing)| owing.then_some(id)))
 }
 
 /// Whether an incident's down alert was announced (see
@@ -160,11 +331,13 @@ pub async fn update_incident_vantage(
     Ok(())
 }
 
-/// Record the end of an incident (monitor recovering).
+/// Record the end of one incident. For tests: the scheduler ends every open
+/// one at once ([`end_open_incidents`]).
 ///
 /// # Errors
 ///
 /// Returns an error if the update fails.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn update_incident_end(store: &Store, incident_id: i64) -> sqlx::Result<()> {
     let now = jiff::Timestamp::now().as_second();
     sqlx::query("UPDATE incidents SET ended_at = ?, duration_s = (? - started_at) WHERE id = ?")
@@ -233,8 +406,27 @@ pub async fn recent_incidents(store: &Store, limit: i64) -> sqlx::Result<Vec<Inc
     .await
 }
 
-/// One monitor's incidents started since `since`, newest first, at most
-/// `limit` (its own page: an indexed read of its rows only).
+/// Every incident that began or ended since `since`, newest first.
+///
+/// # Errors
+///
+/// Returns an error if the query fails.
+pub async fn incidents_since(store: &Store, since: i64, limit: i64) -> sqlx::Result<Vec<Incident>> {
+    sqlx::query_as::<_, Incident>(concat!(
+        "SELECT ",
+        incident_columns!(),
+        " FROM incidents WHERE started_at >= ?1 OR ended_at >= ?1 \
+         ORDER BY started_at DESC, id DESC LIMIT ?2"
+    ))
+    .bind(since)
+    .bind(limit)
+    .fetch_all(store.sqlx())
+    .await
+}
+
+/// One monitor's incidents still open or ended after `since` - one that began
+/// long before is part of the period too - newest first, at most `limit` (its
+/// own page: an indexed read of its rows only).
 ///
 /// # Errors
 ///
@@ -248,7 +440,7 @@ pub async fn monitor_incidents(
     sqlx::query_as::<_, Incident>(concat!(
         "SELECT ",
         incident_columns!(),
-        " FROM incidents WHERE monitor_id = ? AND started_at >= ? \
+        " FROM incidents WHERE monitor_id = ? AND (ended_at IS NULL OR ended_at > ?) \
          ORDER BY started_at DESC, id DESC LIMIT ?"
     ))
     .bind(monitor_id)
@@ -303,7 +495,7 @@ pub async fn incident_marks(store: &Store) -> sqlx::Result<HashMap<String, Incid
 /// million.
 ///
 /// The marks follow every incident the cache has seen. Retention deletes
-/// closed incidents a year after they started; one that ages out while the
+/// closed incidents a year after they ended; one that ages out while the
 /// daemon runs keeps its mark until the next restart, after which the
 /// monitor reads as having no finished incident at all. "No incident in N
 /// days" stays true either way: without a mark it counts from the oldest day

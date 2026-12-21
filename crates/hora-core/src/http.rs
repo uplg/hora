@@ -12,15 +12,19 @@ use serde::de::DeserializeOwned;
 /// own default).
 const MAX_REDIRECTS: usize = 10;
 
+/// How long the shared client waits for a connection (name resolution, TCP
+/// and TLS).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Slack on top of a request's own deadline for the outer guard in
 /// [`fetch_json_capped`]: reqwest's timeout already covers the body, this only
 /// catches a stall the per-request timer somehow missed.
 const OUTER_DEADLINE_SLACK: Duration = Duration::from_secs(2);
 
 /// Build an HTTP client with Hora's user-agent and timeout backstops, optionally
-/// routed through a `proxy` (`http(s)://…` or `socks5://…`). Used for notifiers
-/// and for the peer mesh (heartbeats, witness polls, confirmation probes, the
-/// vantage poll).
+/// routed through a `proxy` (`http(s)://…` or `socks5://…`). Used for the peer
+/// mesh (heartbeats, witness polls, confirmation probes, the vantage poll);
+/// the notifiers have [`notify_client`].
 ///
 /// Follows redirects only within the request's origin (plus an `http` to
 /// `https` upgrade on the same host): these requests carry custom secret
@@ -39,6 +43,28 @@ pub fn client(proxy: Option<&str>) -> reqwest::Result<Client> {
         None,
         Reuse::Pooled,
         Certs::Verified,
+        CONNECT_TIMEOUT,
+    )
+}
+
+/// Like [`client`], for the notification channels: of the redirects it would
+/// follow, only a 307 or a 308. On any other the request's method becomes
+/// `GET` and its body is dropped, and a server that answers that `GET` with a
+/// 200 - an `http` URL redirected to `https`, a missing trailing slash - would
+/// make a notification that never arrived count as delivered. The 3xx comes
+/// back instead, and the channel reports it with the new address.
+///
+/// # Errors
+///
+/// Returns an error if the client cannot be built.
+pub fn notify_client() -> reqwest::Result<Client> {
+    build(
+        None,
+        Policy::custom(same_request_redirect),
+        None,
+        Reuse::Pooled,
+        Certs::Verified,
+        CONNECT_TIMEOUT,
     )
 }
 
@@ -63,16 +89,42 @@ pub fn client(proxy: Option<&str>) -> reqwest::Result<Client> {
 ///
 /// Returns an error if the proxy URL is invalid or the client cannot be built.
 pub fn probe_client(proxy: Option<&str>, ignore_tls: bool) -> reqwest::Result<Client> {
+    probe_client_within(proxy, ignore_tls, CONNECT_TIMEOUT)
+}
+
+/// Like [`probe_client`], waiting up to `connect` for a connection: what
+/// [`probe_connect_timeout`] gives for the monitor it probes.
+///
+/// # Errors
+///
+/// Returns an error if the proxy URL is invalid or the client cannot be built.
+pub fn probe_client_within(
+    proxy: Option<&str>,
+    ignore_tls: bool,
+    connect: Duration,
+) -> reqwest::Result<Client> {
     build(
         proxy,
         Policy::none(),
         None,
         Reuse::Fresh,
         Certs::of(ignore_tls),
+        connect,
     )
 }
 
-/// Like [`probe_client`], but restricted to one address family by binding the
+/// The connection timeout of a probe allowed `timeout` in all. A monitor given
+/// more than the usual [`CONNECT_TIMEOUT`] may spend it connecting (a slow TLS
+/// terminator, a satellite link). A shorter timeout keeps the usual value -
+/// the request's own deadline cuts it - so those monitors share one client.
+/// It is not left unset: the connector divides it between the addresses of a
+/// name, which is what gets it past a dead one.
+#[must_use]
+pub fn probe_connect_timeout(timeout: Duration) -> Duration {
+    timeout.max(CONNECT_TIMEOUT)
+}
+
+/// Like [`probe_client_within`], but restricted to one address family by binding the
 /// local end to `local` (the family's unspecified address): the connector then
 /// only attempts resolved addresses of that family. Used by dual-stack probes;
 /// never proxied - config validation rejects the combination, since through a
@@ -81,13 +133,18 @@ pub fn probe_client(proxy: Option<&str>, ignore_tls: bool) -> reqwest::Result<Cl
 /// # Errors
 ///
 /// Returns an error if the client cannot be built.
-pub fn probe_client_family(local: std::net::IpAddr, ignore_tls: bool) -> reqwest::Result<Client> {
+pub fn probe_client_family(
+    local: std::net::IpAddr,
+    ignore_tls: bool,
+    connect: Duration,
+) -> reqwest::Result<Client> {
     build(
         None,
         Policy::none(),
         Some(local),
         Reuse::Fresh,
         Certs::of(ignore_tls),
+        connect,
     )
 }
 
@@ -124,6 +181,7 @@ fn build(
     local: Option<std::net::IpAddr>,
     reuse: Reuse,
     certs: Certs,
+    connect: Duration,
 ) -> reqwest::Result<Client> {
     let mut builder = Client::builder()
         .user_agent(concat!("hora/", env!("CARGO_PKG_VERSION")))
@@ -132,7 +190,7 @@ fn build(
         // Backstop for requests without a per-request timeout (notifiers); probes
         // override this with the monitor's own timeout.
         .timeout(Duration::from_secs(15))
-        .connect_timeout(Duration::from_secs(10))
+        .connect_timeout(connect)
         .tls_danger_accept_invalid_certs(matches!(certs, Certs::Unverified));
     if matches!(reuse, Reuse::Fresh) {
         builder = builder.pool_max_idle_per_host(0);
@@ -158,6 +216,18 @@ fn same_origin_redirect(attempt: Attempt) -> reqwest::redirect::Action {
         return attempt.error("too many redirects");
     }
     attempt.follow()
+}
+
+/// The redirect policy of [`notify_client`]: [`same_origin_redirect`], and only
+/// for the statuses that repeat the request as it was.
+fn same_request_redirect(attempt: Attempt) -> reqwest::redirect::Action {
+    use reqwest::StatusCode;
+    match attempt.status() {
+        StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT => {
+            same_origin_redirect(attempt)
+        }
+        _ => attempt.stop(),
+    }
 }
 
 /// Whether a redirect from `initial` to `next` keeps the secret headers on the
@@ -215,51 +285,50 @@ pub(crate) fn is_internal(ip: IpAddr) -> bool {
     }
 }
 
-/// Where a URL's host leads, as far as this host can tell.
+/// Where a host is, as far as this one can tell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Reach {
-    /// At least one of its addresses [`is_internal`].
-    Internal,
+pub(crate) enum Reach {
+    /// At least one of its addresses (this one) [`is_internal`].
+    Internal(IpAddr),
     Public,
     /// The name does not resolve here.
     Unknown,
 }
 
-/// Classify `url`'s host: an IP literal by itself, a name by every address it
-/// resolves to - one internal address among public ones makes it internal,
-/// since the connector may pick any of them.
-async fn reach(url: &Url) -> Reach {
-    let of = |internal: bool| {
-        if internal {
-            Reach::Internal
+/// Classify `host` (an IPv6 address may be bracketed, as in a URL): an IP
+/// literal by itself, a name by every address it resolves to - one internal
+/// address among public ones makes it internal, since the connector may pick
+/// any of them.
+pub(crate) async fn reach(host: &str) -> Reach {
+    let of = |ip: IpAddr| {
+        if is_internal(ip) {
+            Reach::Internal(ip)
         } else {
             Reach::Public
         }
     };
-    let Some(host) = url.host_str() else {
-        return Reach::Unknown;
-    };
-    // An IPv6 literal comes bracketed; odd IPv4 spellings (`0x7f.1`, `2130706433`)
-    // were already normalised by the URL parser.
     let literal = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
     if let Ok(ip) = literal.unwrap_or(host).parse::<IpAddr>() {
-        return of(is_internal(ip));
+        return of(ip);
     }
-    let port = url.port_or_known_default().unwrap_or(80);
-    let Ok(addrs) = tokio::net::lookup_host((host, port)).await else {
+    let Ok(addrs) = tokio::net::lookup_host((host, 0u16)).await else {
         return Reach::Unknown;
     };
-    let mut resolved = false;
-    for addr in addrs {
-        if is_internal(addr.ip()) {
-            return Reach::Internal;
-        }
-        resolved = true;
-    }
-    if resolved {
-        Reach::Public
-    } else {
-        Reach::Unknown
+    addrs
+        .map(|addr| of(addr.ip()))
+        .reduce(|found, next| match found {
+            Reach::Internal(_) => found,
+            _ => next,
+        })
+        .unwrap_or(Reach::Unknown)
+}
+
+/// [`reach`] of a URL's host. Odd IPv4 spellings (`0x7f.1`, `2130706433`)
+/// were already normalised by the URL parser.
+async fn url_reach(url: &Url) -> Reach {
+    match url.host_str() {
+        Some(host) => reach(host).await,
+        None => Reach::Unknown,
     }
 }
 
@@ -317,8 +386,8 @@ impl RedirectGuard {
     pub(crate) async fn new(target: &Url, first: &Response, proxied: bool) -> Self {
         let open = match first.remote_addr().filter(|_| !proxied) {
             Some(peer) => is_internal(peer.ip()),
-            None => match reach(target).await {
-                Reach::Internal => true,
+            None => match url_reach(target).await {
+                Reach::Internal(_) => true,
                 Reach::Public => false,
                 Reach::Unknown => proxied,
             },
@@ -333,7 +402,7 @@ impl RedirectGuard {
     /// [`InternalRedirect`] when `next` leads to an internal address and the
     /// original target did not.
     pub(crate) async fn check_target(self, next: &Url) -> Result<(), InternalRedirect> {
-        if !self.open && reach(next).await == Reach::Internal {
+        if !self.open && matches!(url_reach(next).await, Reach::Internal(_)) {
             return Err(InternalRedirect);
         }
         Ok(())
@@ -405,9 +474,12 @@ pub(crate) const MAX_JSON_BYTES: usize = 1 << 20;
 ///
 /// # Errors
 ///
-/// Returns an error on a transport failure or an oversized body.
+/// Returns an error on a transport failure or an oversized body; it never
+/// names the URL, whose query may hold a key.
 pub(crate) async fn read_all_capped(mut response: Response, cap: usize) -> anyhow::Result<Vec<u8>> {
-    let body = read_capped(&mut response, cap).await?;
+    let body = read_capped(&mut response, cap)
+        .await
+        .map_err(reqwest::Error::without_url)?;
     anyhow::ensure!(!body.truncated, "answer larger than {cap} bytes");
     Ok(body.bytes)
 }

@@ -10,7 +10,7 @@ use lettre::{AsyncSmtpTransport, AsyncTransport, Message as Mail, Tokio1Executor
 use tracing::warn;
 
 use crate::message::Message;
-use crate::util::Unit;
+use crate::util::{Unit, unique_id};
 use crate::{Event, Notifier};
 
 /// Header lines over 998 characters break RFC 5322; lettre folds, but a
@@ -92,6 +92,24 @@ impl EmailNotifier {
         };
         (message.tagged_headline(), body)
     }
+
+    /// The mail as it goes to the relay. Its `Message-ID` is on the sender's
+    /// own domain: a mail without one is a spam signal, and lettre's default
+    /// would sign it `@localhost`.
+    fn mail(&self, event: Event<'_>) -> Result<Mail, lettre::error::Error> {
+        let (subject, body) = Self::render(event);
+        let domain = self.from.email.domain();
+        // `None` leaves the id to lettre: a header takes no raw IDN.
+        let id = domain
+            .is_ascii()
+            .then(|| format!("<{}@{domain}>", unique_id()));
+        Mail::builder()
+            .from(self.from.clone())
+            .to(self.to.clone())
+            .message_id(id)
+            .subject(subject)
+            .body(body)
+    }
 }
 
 #[async_trait]
@@ -101,13 +119,7 @@ impl Notifier for EmailNotifier {
     }
 
     async fn notify(&self, event: Event<'_>) -> anyhow::Result<()> {
-        let (subject, body) = Self::render(event);
-        let message = match Mail::builder()
-            .from(self.from.clone())
-            .to(self.to.clone())
-            .subject(subject)
-            .body(body)
-        {
+        let message = match self.mail(event) {
             Ok(message) => message,
             Err(err) => {
                 warn!("{} message build failed: {err}", self.name());
@@ -176,6 +188,34 @@ mod tests {
         });
         assert_eq!(subject, "[ERROR] API: boom");
         assert_eq!(body, "[ERROR] API: boom\n\nstack trace");
+    }
+
+    #[tokio::test]
+    async fn every_mail_has_its_own_message_id() {
+        let notifier = EmailNotifier::new(EmailConfig {
+            host: "smtp.example.com".to_owned(),
+            port: 587,
+            username: String::new(),
+            password: String::new(),
+            from: "Hora <hora@example.com>".to_owned(),
+            to: "ops@example.com".to_owned(),
+            implicit_tls: false,
+        })
+        .unwrap();
+        let id = || {
+            let mail = notifier.mail(Event::down("API", None)).unwrap().formatted();
+            String::from_utf8(mail)
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix("Message-ID: ").map(str::to_owned))
+                .expect("a Message-ID")
+        };
+        let first = id();
+        assert!(
+            first.starts_with("<hora-") && first.ends_with("@example.com>"),
+            "{first}"
+        );
+        assert_ne!(first, id());
     }
 
     #[test]

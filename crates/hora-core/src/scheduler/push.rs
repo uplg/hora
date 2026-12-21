@@ -22,6 +22,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use crate::config::{Monitor, PushSpec};
+use crate::connectivity::Connectivity;
 use crate::db::{PushSubscription, Store};
 use crate::heartbeat::{HeartbeatWatch, heartbeat_evaluation_for};
 use crate::probe::Outcome;
@@ -46,19 +47,21 @@ pub(super) struct PushDriver {
 
 impl PushDriver {
     /// The driver of a push monitor's task, first look `offset` from now (the
-    /// task's phase, see `stagger_offset`).
+    /// task's phase, see `stagger_offset`). `already_down`: see
+    /// [`HeartbeatWatch::for_monitor`].
     pub(super) async fn new(
         store: &Store,
         monitor: &Monitor,
         push: &PushSpec,
         every: Duration,
         offset: Duration,
+        already_down: bool,
     ) -> Self {
         // Subscribed before the first read: a heartbeat stored meanwhile
         // still wakes the task.
         let changes = store.subscribe_push(&monitor.id);
         Self {
-            watch: HeartbeatWatch::for_monitor(store, monitor, push).await,
+            watch: HeartbeatWatch::for_monitor(store, monitor, push, already_down).await,
             changes,
             every,
             poll_at: Some(Instant::now() + offset),
@@ -119,7 +122,12 @@ impl PushDriver {
     /// Read the latest heartbeat and judge it, as polling did. Until
     /// [`PushDriver::plan`] says otherwise, the next look is at the deadline
     /// (or, after a read error, one polling period on).
-    pub(super) async fn evaluate(&mut self, store: &Store, monitor: &Monitor) -> Option<Outcome> {
+    pub(super) async fn evaluate(
+        &mut self,
+        store: &Store,
+        monitor: &Monitor,
+        connectivity: &Connectivity,
+    ) -> Option<Outcome> {
         // Before the read, never after: a heartbeat stored while it runs
         // must still wake the next wait.
         self.changes.mark_seen();
@@ -130,6 +138,8 @@ impl PushDriver {
             &monitor.id,
             &self.watch.cadence,
             self.watch.expected_since,
+            self.watch.grace_until,
+            Some((connectivity, self.watch.grace_secs)),
             i64::try_from(monitor.interval_secs).unwrap_or(i64::MAX),
             jiff::Timestamp::now().as_second(),
         )

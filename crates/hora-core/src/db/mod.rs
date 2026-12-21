@@ -59,31 +59,39 @@ pub use aggregates::{
     DayRow, Point, availability, availability_all, daily_all, latency_hourly,
     latency_percentiles_all, latency_series, latency_sparkline_all,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use annotations::insert_silence;
 pub(crate) use annotations::meta_delete;
 pub use annotations::{
     Announcement, EventMarker, PushedAlert, Silence, active_announcements, active_silences,
     announcements_since, clear_announcements, clear_silences, events_since, insert_announcement,
-    insert_event, insert_pushed_alert, insert_silence, insert_silences, is_silenced,
-    latest_event_before, meta_get, meta_set, recent_events, recent_pushed_alerts, silences_since,
+    insert_event, insert_pushed_alert, insert_silences, instance_id, is_silenced,
+    latest_event_before, meta_get, meta_set, pushed_alerts_since, recent_events,
+    recent_pushed_alerts, silences_since,
 };
 pub use certs::{
     cert_all, cert_pin_fingerprint, domain_expiry, upsert_cert, upsert_cert_pin,
     upsert_domain_expiry,
 };
 pub use checks::{
-    CheckSample, Heartbeat, Latest, check_samples, derive_status, derive_status_by_threshold,
-    insert_check, insert_heartbeat_miss, insert_push, last_check_time, last_check_times,
-    last_heartbeat, last_heartbeat_time, recent_checks,
+    CheckSample, Heartbeat, Latest, check_samples, derive_confirmed_status, derive_status,
+    derive_status_by_threshold, insert_check, insert_heartbeat_miss, insert_push, last_check_time,
+    last_check_times, last_heartbeat, last_heartbeat_time, recent_checks,
 };
 pub use compact::{
     Compacted, DbLock, LockError, ObjectSize, SizeReport, StoreSize, apply_retention,
-    free_disk_bytes, lock_exclusive, lock_writers, size_report, vacuum_swap,
+    check_not_lost, free_disk_bytes, lock_exclusive, lock_writers, real_path, size_report,
+    vacuum_swap,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use incidents::update_incident_end;
 pub use incidents::{
     Incident, IncidentMarks, IncidentMarksCache, end_open_incidents, find_open_incident,
-    incident_by_id, incident_local_only, incident_marks, incident_notified, incidents_between,
-    insert_incident_start, latest_incident_id, mark_incident_notified, monitor_incidents,
-    recent_incidents, set_incident_local_only, set_incident_note, update_incident_end,
+    forget_recovery, incident_by_id, incident_folded, incident_local_only, incident_marks,
+    incident_notified, incident_owing_recovery, incidents_between, incidents_since,
+    insert_incident_start, latest_incident_id, mark_incident_folded, mark_incident_notified,
+    mark_incident_taken, mark_incident_unannounced, mark_recovery_taken, monitor_incidents,
+    recent_incidents, recovery_owed, set_incident_local_only, set_incident_note,
     update_incident_vantage,
 };
 pub use maintenance::{
@@ -112,6 +120,11 @@ pub(crate) const HEARTBEAT_EXPECTED_META_PREFIX: &str = "heartbeat_expected_sinc
 /// last checked against (`cert_pin_against:<id>` = the configured pin), so a
 /// reported mismatch is not taken as reported against a *different* pin.
 pub(crate) const CERT_PIN_AGAINST_META_PREFIX: &str = "cert_pin_against:";
+/// `meta` key prefix holding a push monitor's or watched peer's latest
+/// heartbeat (`last_heartbeat:<id>` = `[time, status, latency_ms, message]`,
+/// or `null` when it is known never to have sent one). See
+/// [`last_heartbeat`].
+pub(crate) const LAST_HEARTBEAT_META_PREFIX: &str = "last_heartbeat:";
 
 /// A storage error. Today the sqlx error itself; a second backend would make
 /// this an enum over the backends' errors.
@@ -132,6 +145,8 @@ pub struct Store {
     /// Wakes a push monitor's task when one of its heartbeats is stored
     /// (see [`Store::subscribe_push`]); shared by every clone.
     push_updates: std::sync::Arc<push_updates::PushUpdates>,
+    /// When [`Store::ping`] last got the write lock; shared by every clone.
+    pinged: std::sync::Arc<tokio::sync::Mutex<Option<tokio::time::Instant>>>,
     /// How often a push monitor's latest heartbeat was read, for the tests
     /// that count what an evaluation strategy costs.
     #[cfg(test)]
@@ -144,6 +159,7 @@ impl Store {
             pool,
             pages,
             push_updates: std::sync::Arc::default(),
+            pinged: std::sync::Arc::default(),
             #[cfg(test)]
             heartbeat_reads: std::sync::Arc::default(),
         }
@@ -161,16 +177,32 @@ impl Store {
         &self.pool
     }
 
-    /// A trivial round trip, to tell a wedged or locked database from a live one.
+    /// Take the write lock and give it back, to tell a locked, read-only or
+    /// wedged database from a live one. A `SELECT 1` never touches the file,
+    /// and under WAL no read waits for a writer: both answer while not one
+    /// check can be stored.
+    ///
+    /// `/healthz` pings on every request, from anyone: a success stands for
+    /// [`PING_FRESH`], and callers take turns, so they cannot crowd the
+    /// checks out of the lock.
     ///
     /// # Errors
     ///
     /// Whatever the database returns.
     pub async fn ping(&self) -> Result<()> {
-        sqlx::query_scalar::<_, i64>("SELECT 1")
-            .fetch_one(&self.pool)
-            .await
-            .map(drop)
+        let mut pinged = self.pinged.lock().await;
+        if pinged.is_some_and(|at| at.elapsed() < PING_FRESH) {
+            return Ok(());
+        }
+        // `begin_with`, not a hand-written BEGIN: a caller that gives up
+        // waiting must not leave the transaction open on a pooled connection.
+        self.pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await?
+            .rollback()
+            .await?;
+        *pinged = Some(tokio::time::Instant::now());
+        Ok(())
     }
 
     /// The handle the status pages read through: the same database, on
@@ -187,6 +219,7 @@ impl Store {
             pool: self.pages.clone().unwrap_or_else(|| self.pool.clone()),
             pages: None,
             push_updates: std::sync::Arc::clone(&self.push_updates),
+            pinged: std::sync::Arc::clone(&self.pinged),
             #[cfg(test)]
             heartbeat_reads: std::sync::Arc::clone(&self.heartbeat_reads),
         }
@@ -237,6 +270,17 @@ impl Store {
 fn migrator() -> sqlx::migrate::Migrator {
     sqlx::migrate!("./migrations")
 }
+
+/// How long a successful [`Store::ping`] is taken as still true.
+const PING_FRESH: Duration = Duration::from_secs(1);
+
+/// Update the planner statistics (`sqlite_stat1`) of the tables that lack
+/// them or changed size tenfold since. The default mask (a bare
+/// `PRAGMA optimize`) only looks at the tables this very connection has
+/// queried, so on a pool just opened it never ran anything; `0x10000` looks
+/// at all of them, `0x10` caps what each ANALYZE reads (it stays in the
+/// milliseconds however large `checks` is), `0x02` runs them.
+pub(super) const OPTIMIZE: &str = "PRAGMA optimize = 0x10012";
 
 /// Connections of the daemon's own pool.
 const CORE_CONNECTIONS: u32 = 3;
@@ -305,16 +349,101 @@ pub async fn connect(database_path: &str) -> anyhow::Result<Store> {
 /// # Errors
 ///
 /// Returns an error if the database cannot be opened or migrations fail.
+///
+/// Refuses to create a database where an interrupted compaction left the real
+/// one under another name (see [`check_not_lost`]).
 pub async fn connect_sized(database_path: &str, sizing: PoolSizing) -> anyhow::Result<Store> {
     // The database holds failure snippets, push payloads and incident detail, so
     // create it private (0600) rather than at the process umask. SQLite then
     // mirrors that mode onto the -wal/-shm sidecars it spawns.
     let path = database_path.to_owned();
-    tokio::task::spawn_blocking(move || precreate_private(&path)).await??;
-    let options = SqliteConnectOptions::new()
+    tokio::task::spawn_blocking(move || {
+        check_not_lost(&path)?;
+        precreate_private(&path)
+    })
+    .await??;
+    let store = open_pools(
+        options(database_path, sizing).create_if_missing(true),
+        sizing,
+    )
+    .await?;
+    migrator().run(&store.pool).await?;
+    // Give the planner statistics before the first page builds. Without
+    // `sqlite_stat1` it favors a full scan of the monitor-led index for the
+    // 24h aggregates (seconds on a seasoned database); with stats it skip-scans
+    // (`ANY(monitor_id) AND time>?`), milliseconds. A no-op on most boots
+    // (see `OPTIMIZE`).
+    sqlx::query(OPTIMIZE).execute(&store.pool).await?;
+    Ok(store)
+}
+
+/// Open the database at `database_path` as it is, for a one-shot command:
+/// never creates it, never migrates it. A daemon of an older version may be
+/// running on it, and a migration would pull the schema from under its
+/// queries. Check [`schema_state`] before relying on the current schema.
+///
+/// # Errors
+///
+/// Returns an error if the database is missing or cannot be opened.
+pub async fn connect_existing(database_path: &str, sizing: PoolSizing) -> anyhow::Result<Store> {
+    // The journal mode too: setting it writes to the file.
+    let options = settings(database_path, sizing);
+    Ok(open_pools(options, sizing).await?)
+}
+
+/// How a database's schema compares with the one this build works with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemaState {
+    /// Every migration is applied, and no other.
+    Current,
+    /// Migrations are pending: an older version wrote it last.
+    Behind,
+    /// It has migrations this build does not know: a newer version's.
+    Ahead,
+}
+
+/// Compare the migrations applied to the database with this build's.
+///
+/// # Errors
+///
+/// Returns an error if a query fails.
+pub async fn schema_state(store: &Store) -> Result<SchemaState> {
+    let migrated: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = '_sqlx_migrations')",
+    )
+    .fetch_one(&store.pool)
+    .await?;
+    if !migrated {
+        return Ok(SchemaState::Behind);
+    }
+    let applied: std::collections::HashSet<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success")
+            .fetch_all(&store.pool)
+            .await?
+            .into_iter()
+            .collect();
+    let known: std::collections::HashSet<i64> = migrator()
+        .iter()
+        .map(|migration| migration.version)
+        .collect();
+    Ok(if !applied.is_subset(&known) {
+        SchemaState::Ahead
+    } else if applied.len() < known.len() {
+        SchemaState::Behind
+    } else {
+        SchemaState::Current
+    })
+}
+
+/// The settings the daemon's connections open with.
+fn options(database_path: &str, sizing: PoolSizing) -> SqliteConnectOptions {
+    settings(database_path, sizing).journal_mode(SqliteJournalMode::Wal)
+}
+
+/// The settings every connection opens with, none of which changes the file.
+fn settings(database_path: &str, sizing: PoolSizing) -> SqliteConnectOptions {
+    SqliteConnectOptions::new()
         .filename(database_path)
-        .create_if_missing(true)
-        .journal_mode(SqliteJournalMode::Wal)
         // NORMAL is the recommended durability level under WAL: writes fsync only
         // at checkpoint, not on every probe insert. Safe for this time series -
         // at worst a power loss drops the last few checks.
@@ -332,8 +461,10 @@ pub async fn connect_sized(database_path: &str, sizing: PoolSizing) -> anyhow::R
         // mark, so one burst (long reads pinning a snapshot while the prune
         // writes) kept 100 MB+ on disk. Truncate it back to 64 MiB after a
         // checkpoint instead.
-        .pragma("journal_size_limit", "67108864");
+        .pragma("journal_size_limit", "67108864")
+}
 
+async fn open_pools(options: SqliteConnectOptions, sizing: PoolSizing) -> Result<Store> {
     // Two pools on the one file (see `Store::pages`). The daemon's own:
     // one writer at a time is all SQLite allows, so a few connections cover
     // the scheduler's inserts and the reads an alert needs.
@@ -343,14 +474,6 @@ pub async fn connect_sized(database_path: &str, sizing: PoolSizing) -> anyhow::R
         .connect_with(options.clone())
         .await?;
 
-    migrator().run(&pool).await?;
-    // Give the planner statistics before the first page builds. Without
-    // `sqlite_stat1` it favors a full scan of the monitor-led index for the
-    // 24h aggregates (seconds on a seasoned database); with stats it skip-scans
-    // (`ANY(monitor_id) AND time>?`), milliseconds. `PRAGMA optimize` only
-    // re-runs ANALYZE when the shape of the data has drifted, so on most boots
-    // this is a no-op; the first one pays a sub-second full ANALYZE.
-    sqlx::query("PRAGMA optimize").execute(&pool).await?;
     // The pages': WAL lets readers run beside the writer, so a roomy pool
     // keeps the parallel summary queries from queueing. Opened lazily: a
     // one-shot command (`hora silence`, `hora tune`) never touches it.

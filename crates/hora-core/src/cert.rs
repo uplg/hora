@@ -26,6 +26,9 @@ use tokio_rustls::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
 };
 use tokio_rustls::rustls::crypto::aws_lc_rs::default_provider;
+use tokio_rustls::rustls::crypto::{
+    WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature,
+};
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio_rustls::rustls::{
     ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme,
@@ -51,9 +54,13 @@ const CERT_CONCURRENCY: usize = 8;
 const CERT_SWEEP_DEADLINE: Duration = Duration::from_mins(5);
 
 /// A verifier that accepts any certificate: we want to read the dates, not
-/// establish trust.
+/// establish trust. The handshake's signature is still verified: it proves the
+/// server holds the certificate's key, without which anyone on the path could
+/// replay the public certificate and satisfy a `cert_pin`. Except for a
+/// certificate too old for any such proof (see [`provable`]): its dates are
+/// read all the same, and its `cert_pin` is never taken for satisfied.
 #[derive(Debug)]
-struct ExtractOnly;
+struct ExtractOnly(WebPkiSupportedAlgorithms);
 
 impl ServerCertVerifier for ExtractOnly {
     fn verify_server_cert(
@@ -69,38 +76,69 @@ impl ServerCertVerifier for ExtractOnly {
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        Ok(HandshakeSignatureValid::assertion())
+        if !provable(cert) {
+            return Ok(HandshakeSignatureValid::assertion());
+        }
+        verify_tls12_signature(message, cert, dss, &self.0)
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        Ok(HandshakeSignatureValid::assertion())
+        if !provable(cert) {
+            return Ok(HandshakeSignatureValid::assertion());
+        }
+        verify_tls13_signature(message, cert, dss, &self.0)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         // Delegate to the provider so new schemes (e.g. post-quantum) are picked
         // up automatically instead of being hardcoded.
-        default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        self.0.supported_schemes()
+    }
+}
+
+/// Whether the handshake's signature by this certificate's key can be verified
+/// at all. The TLS library reads only X.509 v3, and RSA keys of 2048 to 8192
+/// bits: an old appliance's certificate (v1, RSA 1024) is neither, and would
+/// otherwise have no expiry watch. Read from the certificate alone, so a bad
+/// signature by a key that can be verified stays an error.
+fn provable(cert: &CertificateDer<'_>) -> bool {
+    use x509_parser::public_key::PublicKey;
+    if tokio_rustls::rustls::server::ParsedCertificate::try_from(cert).is_err() {
+        return false;
+    }
+    let Ok((_rest, parsed)) = x509_parser::certificate::X509Certificate::from_der(cert) else {
+        return false;
+    };
+    match parsed.public_key().parsed() {
+        Ok(PublicKey::RSA(key)) => (2048..=8192).contains(&key.key_size()),
+        _ => true,
     }
 }
 
 fn client_config() -> anyhow::Result<Arc<ClientConfig>> {
-    let config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+    let provider = default_provider();
+    let verifier = ExtractOnly(provider.signature_verification_algorithms);
+    let config = ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(ExtractOnly))
+        .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
     Ok(Arc::new(config))
+}
+
+/// Whole days from `now` until `not_after`, rounded down: 0 on the last day,
+/// and negative from the second the certificate expires.
+fn days_until(not_after: i64, now: i64) -> i64 {
+    (not_after - now).div_euclid(SECONDS_PER_DAY)
 }
 
 pub use crate::config::Starttls;
@@ -233,14 +271,11 @@ impl CertSource {
     }
 
     /// Connect (directly or through the proxy), handshake, and return the
-    /// leaf certificate's `notAfter` (unix secs) and the SHA-256 fingerprint
-    /// of its public key. With a `starttls` mode, the plaintext negotiation
-    /// runs first. Every step is bounded by `timeout`.
-    async fn read(
-        &self,
-        config: &Arc<ClientConfig>,
-        timeout: Duration,
-    ) -> anyhow::Result<(i64, String)> {
+    /// leaf certificate's `notAfter` (unix secs), the SHA-256 fingerprint of
+    /// its public key, and whether the server proved it holds that key. With a
+    /// `starttls` mode, the plaintext negotiation runs first. Every step is
+    /// bounded by `timeout`.
+    async fn read(&self, config: &Arc<ClientConfig>, timeout: Duration) -> anyhow::Result<Leaf> {
         let Self {
             host,
             port,
@@ -285,8 +320,21 @@ impl CertSource {
             .peer_certificates()
             .and_then(<[CertificateDer<'_>]>::first)
             .ok_or_else(|| anyhow::anyhow!("server presented no certificate"))?;
-        leaf_facts(leaf.as_ref())
+        let (not_after, fingerprint) = leaf_facts(leaf.as_ref())?;
+        Ok(Leaf {
+            not_after,
+            fingerprint,
+            proven: provable(leaf),
+        })
     }
+}
+
+/// A server's leaf certificate, as [`CertSource::read`] found it.
+struct Leaf {
+    not_after: i64,
+    fingerprint: String,
+    /// The handshake proved the server holds the key (see [`provable`]).
+    proven: bool,
 }
 
 /// What is read from a leaf certificate (DER): its `notAfter` (unix secs) and
@@ -309,6 +357,9 @@ pub struct CertInfo {
     pub days_left: i64,
     /// SHA-256 fingerprint of the leaf public key - the value `cert_pin` checks.
     pub fingerprint: String,
+    /// Whether the server proved it holds that key. An old certificate (v1,
+    /// RSA 1024) allows no proof, and a `cert_pin` on it is never satisfied.
+    pub proven: bool,
 }
 
 /// Read a monitor's certificate and return its expiry and public-key
@@ -326,12 +377,17 @@ pub async fn inspect_monitor(monitor: &crate::config::Monitor) -> anyhow::Result
     let source =
         CertSource::of(monitor).ok_or_else(|| anyhow::anyhow!("cannot determine host:port"))?;
     let tls = client_config()?;
-    let (not_after, fingerprint) = source.read(&tls, monitor.timeout()).await?;
+    let Leaf {
+        not_after,
+        fingerprint,
+        proven,
+    } = source.read(&tls, monitor.timeout()).await?;
     let now = jiff::Timestamp::now().as_second();
     Ok(CertInfo {
         not_after,
-        days_left: (not_after - now) / SECONDS_PER_DAY,
+        days_left: days_until(not_after, now),
         fingerprint,
+        proven,
     })
 }
 
@@ -482,10 +538,30 @@ async fn check_certs(
 
     for (index, result) in results {
         let monitor = &snapshot.monitors[index];
-        let (not_after, fingerprint) = match result {
+        let Leaf {
+            not_after,
+            fingerprint,
+            proven,
+        } = match result {
             Ok(found) => {
-                // Readable again: the next streak of failed reads alerts.
-                alert_once::rearm(store, Watch::CertUnreadable, &monitor.id).await;
+                // The right key, but only on the server's word: whoever is on
+                // the path can show the same certificate.
+                let unproven_pin = !found.proven
+                    && monitor
+                        .cert_pin
+                        .as_ref()
+                        .is_some_and(|pin| found.fingerprint.eq_ignore_ascii_case(pin));
+                if unproven_pin {
+                    let err = anyhow::anyhow!(
+                        "cert_pin cannot be checked: this certificate is too old (X.509 v1, or \
+                         an RSA key outside 2048-8192 bits) for the server to prove it holds the key"
+                    );
+                    warn!(monitor = %monitor.id, "{err}");
+                    report_unreadable(store, snapshot, notifier, monitor, &err).await;
+                } else {
+                    // Readable again: the next streak of failed reads alerts.
+                    alert_once::rearm(store, Watch::CertUnreadable, &monitor.id).await;
+                }
                 found
             }
             Err(err) => {
@@ -497,7 +573,7 @@ async fn check_certs(
         if let Err(err) = db::upsert_cert(store, &monitor.id, not_after, now).await {
             warn!(monitor = %monitor.id, "failed to store cert info: {err:#}");
         }
-        let days_left = (not_after - now) / SECONDS_PER_DAY;
+        let days_left = days_until(not_after, now);
         info!(monitor = %monitor.id, days_left, "checked TLS certificate");
 
         // Mute (and don't record the alert) during maintenance or a silence, so it can
@@ -507,7 +583,10 @@ async fn check_certs(
             alert_expiry(store, snapshot, notifier, monitor, not_after, now).await;
         }
 
-        if let Some(expected_pin) = &monitor.cert_pin {
+        // Unproven, a match counts for nothing; another key is still news.
+        if let Some(expected_pin) = &monitor.cert_pin
+            && (proven || !fingerprint.eq_ignore_ascii_case(expected_pin))
+        {
             check_pin(
                 store,
                 notifier,
@@ -535,7 +614,7 @@ async fn alert_expiry(
     not_after: i64,
     now: i64,
 ) {
-    let days_left = (not_after - now) / SECONDS_PER_DAY;
+    let days_left = days_until(not_after, now);
     if days_left > i64::from(snapshot.alerts.cert_expiry_days) {
         alert_once::rearm(store, Watch::CertExpiry, &monitor.id).await;
         return;
@@ -843,6 +922,45 @@ mod tests {
             pin_to_report(&store, "m", pin, rogue, 6).await.as_deref(),
             Some(pin)
         );
+    }
+
+    #[test]
+    fn a_certificate_that_just_expired_has_no_days_left() {
+        assert_eq!(days_until(SECONDS_PER_DAY, 0), 1);
+        assert_eq!(days_until(SECONDS_PER_DAY - 1, 0), 0);
+        assert_eq!(days_until(0, 0), 0);
+        assert_eq!(days_until(0, 1), -1);
+    }
+
+    /// Any certificate is read, but only from a server that holds its key:
+    /// a replayed one proves nothing about a pin.
+    #[tokio::test]
+    async fn a_certificate_presented_without_its_key_is_refused() {
+        use tokio_rustls::rustls::version::{TLS12, TLS13};
+        let own: &[u8] = include_bytes!("../testdata/localhost.key.der");
+        let other: &[u8] = include_bytes!("../testdata/other.key.der");
+        for version in [&TLS12, &TLS13] {
+            for (key, read) in [(own, true), (other, false)] {
+                let port = crate::testing::tls_server_with_key(key, version).await;
+                let config = monitor_config(&format!("https://localhost:{port}/"), "");
+                let result = inspect_monitor(&config.monitors[0]).await;
+                assert_eq!(result.is_ok(), read, "{version:?}: {result:?}");
+            }
+        }
+    }
+
+    /// An old appliance's certificate is read without the proof its server
+    /// cannot give; any other one still needs it.
+    #[test]
+    fn only_a_certificate_too_old_is_read_without_proof() {
+        for (der, expected) in [
+            (&include_bytes!("../testdata/localhost.cert.der")[..], true),
+            (&include_bytes!("../testdata/rsa1024.cert.der")[..], false),
+            (&include_bytes!("../testdata/x509v1.cert.der")[..], false),
+        ] {
+            assert_eq!(provable(&CertificateDer::from(der)), expected);
+            assert!(leaf_facts(der).is_ok(), "its dates are read all the same");
+        }
     }
 
     #[test]

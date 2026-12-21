@@ -1,12 +1,12 @@
 //! Hora's own updates ("Hora v0.12.0 is out (running 0.11.0)").
 //!
 //! The release watch of the monitors ([`crate::release`]), pointed at Hora
-//! itself: GitHub is asked for Hora's latest release at most every
-//! [`CHECK_SECS`], and one newer than this build is told to the operator
+//! itself: GitHub is asked for Hora's latest release every [`CHECK_SECS`] once
+//! it has answered (every hour until then), and one newer than this build is told to the operator
 //! twice over - a banner on their status page (read from the [`UpdateSlot`])
 //! for as long as it is newer, and one message through the channels, once
-//! per release (the release told is stored, so a restart does not repeat
-//! it). `[updates] check = false` asks nothing.
+//! per release (the release told is stored once a channel accepted the
+//! message, so a restart does not repeat it and a failed one is sent again). `[updates] check = false` asks nothing.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,11 +27,13 @@ pub const PROJECT: &str = "uplg/hora";
 /// This build's version.
 pub const RUNNING: &str = env!("CARGO_PKG_VERSION");
 
-/// Ask GitHub at most this often - across restarts too, the time of the last
-/// answer being stored.
+/// How long an answer from GitHub is good for - across restarts too, its time
+/// being stored. A failed request leaves no answer: it is made again at the
+/// next wake-up.
 const CHECK_SECS: i64 = 24 * 3600;
 
-/// How often the task wakes: a reloaded `[updates]` applies within the hour.
+/// How often the task wakes: a reloaded `[updates]` applies within the hour,
+/// and what failed (the request, the message) is tried again.
 const WAKE_EVERY: Duration = Duration::from_hours(1);
 
 /// The latest release seen, as stored (JSON).
@@ -166,21 +168,18 @@ async fn tell(
         return;
     }
     info!(latest = %latest.version, running, "a new Hora release is out");
-    notifier
-        .load_full()
-        .dispatch(
-            Event::ReleaseAvailable(hora_notify::Release {
-                monitor: "Hora",
-                project: PROJECT,
-                current: running,
-                latest: &latest.version,
-                url: &latest.url,
-                notes: (!latest.summary.is_empty()).then_some(latest.summary.as_str()),
-            }),
-            config.updates.notify.as_deref(),
-        )
-        .await;
-    if let Err(err) = db::meta_set(store, META_TOLD, &latest.version).await {
+    let event = Event::ReleaseAvailable(hora_notify::Release {
+        monitor: "Hora",
+        project: PROJECT,
+        current: running,
+        latest: &latest.version,
+        url: &latest.url,
+        notes: (!latest.summary.is_empty()).then_some(latest.summary.as_str()),
+    });
+    let only = config.updates.notify.as_deref();
+    if crate::alert_once::dispatch(notifier, event, only, "hora").await
+        && let Err(err) = db::meta_set(store, META_TOLD, &latest.version).await
+    {
         warn!("failed to record the Hora release told: {err:#}");
     }
 }
@@ -379,6 +378,29 @@ mod tests {
         .await;
         assert!(slot.load_full().is_none());
         assert_eq!(posts.lock().unwrap().len(), 1);
+    }
+
+    /// A message no channel accepted is sent again at the next pass.
+    #[tokio::test]
+    async fn a_message_that_failed_everywhere_is_retried() {
+        let config = |url: &str| {
+            crate::config::parse(&format!(
+                "[page]\n[server]\n[[channels]]\nname = \"ops\"\ntype = \"webhook\"\nurl = \"{url}\""
+            ))
+            .expect("config")
+        };
+        let store = Store::in_memory().await;
+        let client = crate::http::client(None).expect("client");
+        let slot = new_slot();
+        let refusing = config(&crate::testing::webhook_refusing().await);
+        let (url, posts) = crate::testing::webhook_sink().await;
+        let working = config(&url);
+        for config in [&refusing, &working, &working] {
+            let notifier = crate::notifications::shared(config, &client);
+            let latest = update("v0.12.0");
+            tell(&store, config, &notifier, &slot, latest, "0.11.0").await;
+        }
+        assert_eq!(crate::testing::events(&posts), ["release_available"]);
     }
 
     /// `notify = []` keeps the banner but sends nothing; `check = false`

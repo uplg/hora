@@ -1,6 +1,8 @@
 //! ICMP echo (ping) checks.
 
 use super::FailureKind;
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use socket2::Type;
 use surge_ping::{
     Client as PingClient, Config as PingConfig, ICMP, IcmpPacket, PingIdentifier, PingSequence,
@@ -10,6 +12,10 @@ use surge_ping::{
 use super::family::Family;
 use super::{Outcome, millis, over_threshold, resolve};
 use crate::config::{IcmpSpec, Monitor};
+
+/// How the reason of a ping that could not even open its socket starts (see
+/// [`Outcome::could_not_ping`]).
+pub(super) const SOCKET_UNAVAILABLE: &str = "icmp socket unavailable";
 
 /// ICMP echo (ping). Uses a per-probe unprivileged datagram socket (no
 /// `CAP_NET_RAW`), so it works in rootless Docker; one socket per probe avoids
@@ -25,9 +31,10 @@ pub(super) async fn icmp_family(
     spec: &IcmpSpec,
     family: Option<Family>,
 ) -> Outcome {
-    // Resolution counts against the monitor's timeout, like the probe: a
+    // Resolution counts against the monitor's timeout, with the probe: a
     // resolver that never answers must not park this monitor's loop.
-    let resolved = tokio::time::timeout(monitor.timeout(), resolve(&spec.target, family));
+    let deadline = tokio::time::Instant::now() + monitor.timeout();
+    let resolved = tokio::time::timeout_at(deadline, resolve(&spec.target, family));
     let Some(addr) = resolved.await.ok().flatten() else {
         return match family {
             Some(family) => Outcome::down(
@@ -51,18 +58,14 @@ pub(super) async fn icmp_family(
         // Usually a missing privilege: no unprivileged-ping permission and no
         // CAP_NET_RAW. Surface it clearly rather than as a generic failure.
         Err(err) => {
-            return Outcome::down(
-                FailureKind::Ping,
-                format!(
-                    "icmp socket unavailable ({err}); needs net.ipv4.ping_group_range or CAP_NET_RAW"
-                ),
-            );
+            return socket_unavailable(&err);
         }
     };
 
-    let mut pinger = client.pinger(addr, PingIdentifier(0)).await;
-    pinger.timeout(monitor.timeout());
-    match pinger.ping(PingSequence(0), &[0u8; 16]).await {
+    let (identifier, sequence) = next_echo();
+    let mut pinger = client.pinger(addr, identifier).await;
+    pinger.timeout(deadline.saturating_duration_since(tokio::time::Instant::now()));
+    match pinger.ping(sequence, &[0u8; 16]).await {
         // surge-ping also hands back the ICMP *errors* that quote our request
         // (destination unreachable, time exceeded...) as a "reply": only an
         // echo reply means the host answered.
@@ -82,6 +85,31 @@ pub(super) async fn icmp_family(
         }
         Err(err) => Outcome::down(FailureKind::Ping, format!("icmp error: {err}")),
     }
+}
+
+fn socket_unavailable(err: &std::io::Error) -> Outcome {
+    Outcome::down(
+        FailureKind::Ping,
+        format!("{SOCKET_UNAVAILABLE} ({err}); needs net.ipv4.ping_group_range or CAP_NET_RAW"),
+    )
+}
+
+/// The identifier and sequence number of the next echo request, unlike those
+/// of the requests before it. With a constant pair, wherever the socket sees
+/// every echo reply the host receives (a raw socket, macOS), the late answer
+/// to a probe that timed out would pass for the answer to the next one, or
+/// for that of another monitor on the same address. (Over a Linux datagram
+/// socket the kernel picks the identifier; the sequence is still ours.)
+fn next_echo() -> (PingIdentifier, PingSequence) {
+    static SENT: AtomicU32 = AtomicU32::new(0);
+    let sent = SENT.fetch_add(1, Ordering::Relaxed);
+    // The process id tells apart two instances counting from zero.
+    let [high, low, ..] = std::process::id().to_le_bytes();
+    let [a, b, c, d] = sent.to_be_bytes();
+    (
+        PingIdentifier(u16::from_be_bytes([a, b]) ^ u16::from_be_bytes([high, low])),
+        PingSequence(u16::from_be_bytes([c, d])),
+    )
 }
 
 /// Whether a packet matched to our request is an echo reply (type 0 over
@@ -144,6 +172,29 @@ mod tests {
         buf.extend_from_slice(&TARGET.octets());
         buf.extend_from_slice(&ECHO_REQUEST);
         IcmpPacket::V6(Icmpv6Packet::decode(&buf, TARGET).expect("decodes"))
+    }
+
+    /// A host that may not ping has nothing to say about the target, on
+    /// either family; one that pinged in vain does.
+    #[test]
+    fn a_refused_socket_is_no_testimony() {
+        let refused = || socket_unavailable(&std::io::ErrorKind::PermissionDenied.into());
+        let unanswered = || Outcome::down(FailureKind::Timeout, "request timed out".to_owned());
+        assert!(refused().could_not_ping());
+        assert!(!unanswered().could_not_ping());
+        assert!(super::super::family::combine(&unanswered(), &refused()).could_not_ping());
+        assert!(!super::super::family::combine(&unanswered(), &unanswered()).could_not_ping());
+    }
+
+    #[test]
+    fn no_two_probes_send_the_same_echo() {
+        let sent: std::collections::HashSet<_> = (0..1000)
+            .map(|_| {
+                let (identifier, sequence) = next_echo();
+                (identifier.0, sequence.0)
+            })
+            .collect();
+        assert_eq!(sent.len(), 1000);
     }
 
     #[test]

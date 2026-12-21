@@ -363,10 +363,6 @@ fn maintenance_banners_name_only_what_the_audience_may_see() {
     assert_eq!(seen[0].monitors, "Site");
 }
 
-/// Windows planned at runtime reach each audience like the config's: the
-/// reason and the hours to whoever sees a covered monitor, the names of the
-/// monitors it may see, and the host and the announcing peer to the
-/// operator alone.
 /// Node `yuki` with a trusted peer on host `frank`, a public and a private
 /// monitor there (group `Web`) and a blog elsewhere (group `Other`); the
 /// peer's announced reboot under way, and two windows planned here for
@@ -451,6 +447,10 @@ async fn planned_fixture() -> (Store, Config, i64) {
     (store, config, now)
 }
 
+/// Windows planned at runtime reach each audience like the config's: the
+/// reason and the hours to whoever sees a covered monitor, the names of the
+/// monitors it may see, and the host and the announcing peer to the
+/// operator alone.
 #[tokio::test]
 async fn planned_windows_reach_each_audience_without_naming_what_it_may_not_see() {
     let (store, config, now) = planned_fixture().await;

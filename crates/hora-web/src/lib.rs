@@ -24,12 +24,12 @@ mod text;
 mod visibility;
 mod watchers;
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
-use axum::http::{HeaderName, Request};
+use axum::http::{HeaderMap, HeaderName, Request};
 use hora_core::config::Config;
 use hora_core::db::Store;
 use hora_core::notifications::Notifiers;
@@ -86,6 +86,9 @@ pub struct AppState {
     /// Rendered heatmaps by monitor id (the image does not depend on the
     /// audience; visibility is checked before the lookup).
     heatmaps: Arc<Memo<String, String>>,
+    /// The latency series by monitor id and hours, serialized (visibility is
+    /// checked before the lookup): 30 days of checks are averaged for each.
+    latencies: Arc<Memo<(String, i64), axum::body::Bytes>>,
     /// Built monthly reports by month (audience-independent: rows are
     /// filtered per request).
     reports: Arc<Memo<String, hora_core::report::MonthReport>>,
@@ -111,6 +114,9 @@ pub struct AppState {
     /// A newer Hora than this build, written by the daemon's update task and
     /// shown on the operator's status page. Empty when there is none.
     updates: hora_core::updates::UpdateSlot,
+    /// Whether this host is the one that is offline: a peer asking for a check
+    /// then gets no verdict. `None` without the daemon.
+    connectivity: Option<Arc<hora_core::connectivity::Connectivity>>,
 }
 
 impl AppState {
@@ -127,6 +133,7 @@ impl AppState {
             config,
             refresher: Arc::new(Refresher::default()),
             heatmaps: Arc::new(Memo::new(VIEW_CACHE_TTL)),
+            latencies: Arc::new(Memo::new(VIEW_CACHE_TTL)),
             reports: Arc::new(Memo::new(VIEW_CACHE_TTL)),
             report_pages: Arc::default(),
             probe_clients: Arc::new(ProbeClients::default()),
@@ -135,6 +142,7 @@ impl AppState {
             flood: Arc::new(flood::Flood::default()),
             vantage: hora_core::mesh::vantage::new_map(),
             updates: hora_core::updates::new_slot(),
+            connectivity: None,
         }
     }
 
@@ -143,6 +151,16 @@ impl AppState {
     #[must_use]
     pub fn with_vantage(mut self, vantage: hora_core::mesh::vantage::VantageMap) -> Self {
         self.vantage = vantage;
+        self
+    }
+
+    /// Attach the daemon's view of this host's network.
+    #[must_use]
+    pub fn with_connectivity(
+        mut self,
+        connectivity: Arc<hora_core::connectivity::Connectivity>,
+    ) -> Self {
+        self.connectivity = Some(connectivity);
         self
     }
 
@@ -209,10 +227,9 @@ impl KeyExtractor for ConfiguredIp {
         if let Some(header) = &self.header
             && let Some(ip) = req
                 .headers()
-                .get(header)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|raw| client_entry(raw, self.trusted_proxies))
-                .and_then(|entry| entry.trim().parse::<IpAddr>().ok())
+                .contains_key(header)
+                .then(|| forwarded_list(req.headers(), header))
+                .and_then(|list| parse_client(client_entry(&list, self.trusted_proxies)?))
         {
             return Ok(bucket(ip));
         }
@@ -221,6 +238,33 @@ impl KeyExtractor for ConfiguredIp {
         }
         PeerIpKeyExtractor.extract(req).map(bucket)
     }
+}
+
+/// Every line of a header as one list, in order. A proxy may append its entry
+/// as a line of its own rather than to the existing one, and the two mean the
+/// same (RFC 9110, 5.3): reading the first line alone read what the client
+/// sent. Lossy, so that a client's odd bytes spoil its own entry only.
+fn forwarded_list(headers: &HeaderMap, name: &HeaderName) -> String {
+    let lines: Vec<_> = headers
+        .get_all(name)
+        .iter()
+        .map(|value| String::from_utf8_lossy(value.as_bytes()))
+        .collect();
+    lines.join(",")
+}
+
+/// The address of a forwarding entry: `ip`, `ip:port` (Azure's gateways write
+/// that), `[ipv6]` or `[ipv6]:port`.
+fn parse_client(entry: &str) -> Option<IpAddr> {
+    let entry = entry.trim();
+    entry
+        .parse()
+        .or_else(|_| entry.parse::<SocketAddr>().map(|addr| addr.ip()))
+        .ok()
+        .or_else(|| {
+            let inner = entry.strip_prefix('[')?.strip_suffix(']')?;
+            inner.parse::<Ipv6Addr>().ok().map(IpAddr::V6)
+        })
 }
 
 /// The client's entry in a forwarding header's value. A single-valued header
@@ -253,9 +297,7 @@ pub fn bucket(ip: IpAddr) -> IpAddr {
         IpAddr::V4(_) => ip,
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
             Some(v4) => IpAddr::V4(v4),
-            None => IpAddr::V6(std::net::Ipv6Addr::from(
-                u128::from(v6) & !u128::from(u64::MAX),
-            )),
+            None => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & !u128::from(u64::MAX))),
         },
     }
 }
@@ -314,7 +356,6 @@ mod tests {
     #[test]
     fn configured_ip_prefers_header_then_falls_back_to_peer() {
         use axum::extract::ConnectInfo;
-        use std::net::SocketAddr;
 
         let extractor = ConfiguredIp::from_config(Some("cf-connecting-ip"));
         let peer = SocketAddr::from(([198, 51, 100, 9], 4444));
@@ -368,6 +409,47 @@ mod tests {
         // A shorter list than proxies configured: its first entry.
         assert_eq!(key(2, "203.0.113.7"), ip("203.0.113.7"));
         assert_eq!(key(0, "10.9.9.9, 203.0.113.7"), ip("203.0.113.7"));
+    }
+
+    /// A proxy that adds its own header line instead of extending the
+    /// client's: the lines are one list.
+    #[test]
+    fn several_forwarding_lines_are_one_list() {
+        let key = |proxies: u8, lines: &[&[u8]]| {
+            let mut request = Request::builder();
+            for line in lines {
+                request = request.header("x-forwarded-for", *line);
+            }
+            ConfiguredIp::from_config(Some("x-forwarded-for"))
+                .trusting(proxies)
+                .extract(&request.body(()).expect("request"))
+                .unwrap()
+        };
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        assert_eq!(key(1, &[b"10.9.9.9", b"203.0.113.7"]), ip("203.0.113.7"));
+        assert_eq!(
+            key(2, &[b"10.9.9.9, 1.1.1.1", b"203.0.113.7", b"198.51.100.1"]),
+            ip("203.0.113.7")
+        );
+        // The client's garbage does not hide what our proxy wrote.
+        assert_eq!(key(1, &[b"\xff", b"203.0.113.7"]), ip("203.0.113.7"));
+    }
+
+    #[test]
+    fn a_forwarded_entry_may_carry_a_port() {
+        let ip = |text: &str| text.parse::<IpAddr>().ok();
+        for (entry, address) in [
+            (" 203.0.113.7 ", "203.0.113.7"),
+            ("203.0.113.7:4711", "203.0.113.7"),
+            ("2001:db8::1", "2001:db8::1"),
+            ("[2001:db8::1]", "2001:db8::1"),
+            ("[2001:db8::1]:4711", "2001:db8::1"),
+        ] {
+            assert_eq!(parse_client(entry), ip(address), "{entry}");
+        }
+        for entry in ["", "unknown", "[203.0.113.7]", "203.0.113.7:", "[::1"] {
+            assert_eq!(parse_client(entry), None, "{entry}");
+        }
     }
 
     #[test]

@@ -61,6 +61,22 @@ pub(crate) use http::{check_jq, check_json, check_keyword};
 use icmp::icmp;
 use tcp::tcp;
 
+/// The most characters of a failure's reason that are kept. It is stored with
+/// every failed check and copied into alerts and logs, and parts of it can
+/// come from the monitored server (what a regex matched, the names in a
+/// certificate) or from a long setting. Above the bounds of the texts that
+/// have their own (a body snippet, a plugin's first line).
+const MAX_ERROR_CHARS: usize = 500;
+
+/// `error` cut to [`MAX_ERROR_CHARS`], with an ellipsis where it was cut.
+fn clipped(mut error: String) -> String {
+    if let Some((cut, _)) = error.char_indices().nth(MAX_ERROR_CHARS) {
+        error.truncate(cut);
+        error.push('…');
+    }
+    error
+}
+
 /// Result of a single probe.
 #[derive(Debug)]
 pub struct Outcome {
@@ -97,6 +113,18 @@ impl Outcome {
         self.reason == Some(FailureKind::Local)
     }
 
+    /// Whether a failed *ICMP* check could not open its socket here (no
+    /// permission to ping, no IPv6 on this host): recorded like any failure of
+    /// this node's own monitor, which is misconfigured, but no testimony about
+    /// the target for a peer that asks. Read from the wording, which the
+    /// target has no part in for this kind.
+    #[must_use]
+    pub fn could_not_ping(&self) -> bool {
+        self.error
+            .as_deref()
+            .is_some_and(|error| error.contains(icmp::SOCKET_UNAVAILABLE))
+    }
+
     /// A failed check that is this host's own exhaustion becomes a local
     /// fault: by the cause its error names when it names one, else by asking
     /// whether a socket can still be opened at all.
@@ -115,7 +143,7 @@ impl Outcome {
             status: CheckStatus::Down,
             latency_ms: None,
             status_code: None,
-            error: Some(error),
+            error: Some(clipped(error)),
             reason: Some(kind),
             snapshot: None,
         }
@@ -136,7 +164,7 @@ impl Outcome {
 
 /// Pause before a retry, long enough for a micro-blip (packet loss, a
 /// connection reset mid-deploy) to pass, short next to any real interval.
-const RETRY_DELAY: Duration = Duration::from_secs(1);
+pub(crate) const RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// Probe a monitor according to its kind, re-trying failures up to the
 /// monitor's `probe_retries` (default 1). Only the final attempt is reported:

@@ -5,6 +5,7 @@
 //! Built from the monitor's summary view (no extra summary work) plus its
 //! recent incidents.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -16,7 +17,8 @@ use crate::display::DisplayState;
 use crate::layout::{Chrome, join_and, minutes, ms, pct};
 use crate::page::{Document, glyph, raw, state};
 use crate::render::{Chart, meter, owls, sparkline};
-use crate::summary::{BudgetState, CertState, MonitorView};
+use crate::summary::{BudgetState, CertState, DayCell, MonitorView};
+use crate::visibility::Visibility;
 use maud::{Html, html};
 
 pub(crate) struct MonitorTemplate {
@@ -30,7 +32,7 @@ impl MonitorTemplate {
         let (page, q) = (&self.page, raw(self.chrome.q()));
         html! {
             nav.crumbs aria-label="Breadcrumb" {
-                a href={ "/" (q) } { "Status" }
+                a href={ (self.chrome.home()) (q) } { "Status" }
                 span.sep aria-hidden="true" { "/" }
                 @if let Some((name, href)) = &page.group {
                     a href={ (href) (q) } { (name) }
@@ -340,8 +342,9 @@ pub(crate) struct IncidentLine {
 }
 
 /// Build the page. `events` are the markers this audience sees on the chart
-/// (the operator's only); `detailed` reveals the operator's details (the
-/// probe, the percentiles, the topology); `show_target` the probed address.
+/// (the operator's only); `visibility` says whether it gets the details (the
+/// probe, the percentiles, the topology) and which monitors they may name;
+/// `show_target` reveals the probed address.
 // The page's inputs, each from its own source; a struct would only rename them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build(
@@ -351,7 +354,7 @@ pub(crate) fn build(
     incidents: &[Incident],
     events: &[EventMarker],
     heatmap: Option<String>,
-    detailed: bool,
+    visibility: &Visibility<'_>,
     show_target: bool,
 ) -> MonitorPage {
     let now = jiff::Timestamp::now().as_second();
@@ -366,14 +369,14 @@ pub(crate) fn build(
         format!("checked every {every}")
     };
 
-    let days = days(&m, incidents);
+    let days = days(&m, incidents, now);
     let first_day = m.bar.first().map_or_default(|cell| short_date(&cell.date));
     let day30 = m
         .bar
         .len()
         .checked_sub(30)
         .and_then(|index| m.bar.get(index))
-        .map_or_default(|cell| short_date(&cell.date));
+        .map_or_else(|| first_day.clone(), |cell| short_date(&cell.date));
 
     let (places, places_owls, places_state, places_word) = places(&m);
     let incident_lines = incidents
@@ -381,14 +384,24 @@ pub(crate) fn build(
         .take(8)
         .map(|incident| {
             let ongoing = incident.ended_at.is_none();
+            let local = incident.seen_here_only();
+            let what = if local {
+                "Unreachable from one checkpoint"
+            } else {
+                "Down"
+            };
             IncidentLine {
                 id: incident.id,
-                state: if ongoing { "down" } else { "up" },
+                state: match (ongoing, local) {
+                    (false, _) => "up",
+                    (true, true) => "degraded",
+                    (true, false) => "down",
+                },
                 title: match incident.duration_s {
                     Some(secs) if !ongoing => {
-                        format!("Down for {}", hora_core::fmt::duration(secs))
+                        format!("{what} for {}", hora_core::fmt::duration(secs))
                     }
-                    _ => "Down, ongoing".to_owned(),
+                    _ => format!("{what}, ongoing"),
                 },
                 small: incident
                     .cause
@@ -428,7 +441,7 @@ pub(crate) fn build(
         target: (show_target && !monitor.target().is_empty())
             .then(|| hora_core::config::redact_url_secrets(monitor.target()).into_owned()),
         why: why_line(&m, now),
-        tiles: tiles(&m, monitor, incidents),
+        tiles: tiles(&m, monitor, incidents, now),
         chart,
         days,
         first_day,
@@ -439,8 +452,8 @@ pub(crate) fn build(
         places_state,
         places_word,
         incidents: incident_lines,
-        details: if detailed {
-            details(&m, config, monitor, show_target)
+        details: if visibility.detailed(&m.id) {
+            details(&m, config, monitor, visibility, show_target)
         } else {
             Vec::new()
         },
@@ -509,7 +522,7 @@ fn why_line(m: &MonitorView, now: i64) -> Option<String> {
     }
 }
 
-fn tiles(m: &MonitorView, monitor: &Monitor, incidents: &[Incident]) -> Vec<Tile> {
+fn tiles(m: &MonitorView, monitor: &Monitor, incidents: &[Incident], now: i64) -> Vec<Tile> {
     let mut tiles = Vec::new();
     let days = m.bar.len();
     // Over the bar's days when there is data for them, else the 24 h.
@@ -522,7 +535,7 @@ fn tiles(m: &MonitorView, monitor: &Monitor, incidents: &[Incident]) -> Vec<Tile
             key,
             value: pct(permille),
             unit: String::new(),
-            note: outage_note(m, incidents),
+            note: outage_note(m, incidents, now),
             meter: Html::default(),
         });
     }
@@ -591,19 +604,22 @@ fn cert_left(secs_left: i64) -> (i64, &'static str) {
 
 /// The outages over the bar's days, in words: "One outage, 41 min, on 18
 /// Sep", "3 outages, 2 h 5 min in all", "No outage in 90 days". Counted
-/// from the incidents when they reach back that far, else from the days.
-fn outage_note(m: &MonitorView, incidents: &[Incident]) -> String {
+/// from the incidents when they reach back that far, else from the days. A
+/// down only this node saw is not one; an open one counts up to `now`.
+fn outage_note(m: &MonitorView, incidents: &[Incident], now: i64) -> String {
     let days = m.bar.len();
-    let first = m.bar.first().map_or_default(|cell| cell.date.as_str());
-    let within: Vec<&Incident> = incidents
+    let first = m
+        .bar
+        .first()
+        .and_then(|cell| day_start(&cell.date))
+        .unwrap_or(i64::MIN);
+    let (local, within): (Vec<&Incident>, Vec<&Incident>) = incidents
         .iter()
-        .filter(|incident| {
-            hora_core::clock::at(incident.started_at)
-                .is_some_and(|at| at.strftime("%Y-%m-%d").to_string().as_str() >= first)
-        })
-        .collect();
+        .filter(|incident| incident.ended_at.is_none_or(|ended| ended > first))
+        .partition(|incident| incident.seen_here_only());
     let minutes_of = |incident: &Incident| incident.duration_s.map(|secs| (secs + 59) / 60);
     match within.as_slice() {
+        [] if !local.is_empty() => format!("No confirmed outage in {days} days"),
         [] => {
             let outage_days = m.bar.iter().filter(|cell| cell.state == "down").count();
             if outage_days == 0 {
@@ -626,9 +642,16 @@ fn outage_note(m: &MonitorView, incidents: &[Incident]) -> String {
         many => {
             let total: i64 = many
                 .iter()
-                .filter_map(|incident| minutes_of(incident))
+                .map(|incident| {
+                    minutes_of(incident).unwrap_or_else(|| (now - incident.started_at).max(0) / 60)
+                })
                 .sum();
-            format!("{} outages, {} in all", many.len(), minutes(total))
+            let so_far = if many.iter().any(|incident| incident.ended_at.is_none()) {
+                " so far"
+            } else {
+                ""
+            };
+            format!("{} outages, {} in all{so_far}", many.len(), minutes(total))
         }
     }
 }
@@ -648,15 +671,68 @@ fn short_date(date: &str) -> String {
     )
 }
 
-/// The bar's days, each with its words and the incidents that started then.
-fn days(m: &MonitorView, incidents: &[Incident]) -> Vec<Day> {
+/// Midnight UTC of an ISO date, in unix seconds.
+fn day_start(date: &str) -> Option<i64> {
+    let date: jiff::civil::Date = date.parse().ok()?;
+    clock::unix(date.at(0, 0, 0, 0))
+}
+
+/// The incidents by the index of the bar's days they touched, each in words:
+/// on the day it began "Down at 12:04 UTC, 41 min", on the days after "Down
+/// since 18 Sep, 3 d". One pass over the incidents, not one per day.
+fn incidents_by_day(
+    bar: &[DayCell],
+    incidents: &[Incident],
+    now: i64,
+) -> HashMap<usize, Vec<(i64, String)>> {
+    let mut by_day: HashMap<usize, Vec<(i64, String)>> = HashMap::new();
+    let Some(first) = bar.first().and_then(|cell| day_start(&cell.date)) else {
+        return by_day;
+    };
+    let day_of = |at: i64| (at - first).div_euclid(hora_core::SECONDS_PER_DAY);
+    let last = i64::try_from(bar.len()).unwrap_or(i64::MAX) - 1;
+    for incident in incidents {
+        let Some(started) = clock::at(incident.started_at) else {
+            continue;
+        };
+        let what = if incident.seen_here_only() {
+            "Unreachable from one checkpoint"
+        } else {
+            "Down"
+        };
+        let length = incident
+            .duration_s
+            .map_or_else(|| "ongoing".to_owned(), hora_core::fmt::duration);
+        // Its end is the instant it was over: ending at midnight, it does
+        // not touch the day that begins.
+        let over = incident.ended_at.unwrap_or(now) - 1;
+        let from = day_of(incident.started_at);
+        let to = day_of(over).max(from);
+        for index in from.max(0)..=to.min(last) {
+            let text = if index == from {
+                format!("{what} at {}, {length}", started.strftime("%H:%M UTC"))
+            } else {
+                format!("{what} since {}, {length}", started.strftime("%-d %b"))
+            };
+            by_day
+                .entry(usize::try_from(index).unwrap_or_default())
+                .or_default()
+                .push((incident.id, text));
+        }
+    }
+    by_day
+}
+
+/// The bar's days, each with its words and the incidents that touched it.
+fn days(m: &MonitorView, incidents: &[Incident], now: i64) -> Vec<Day> {
     let last = m.bar.len().saturating_sub(1);
+    let mut by_day = incidents_by_day(&m.bar, incidents, now);
     m.bar
         .iter()
         .enumerate()
         .map(|(index, cell)| {
-            let now = index == last && m.maintenance.is_some();
-            let class = crate::summary::bar_class(cell.state, cell.maint, now);
+            let open = index == last && m.maintenance.is_some();
+            let class = crate::summary::bar_class(cell.state, cell.maint, open);
             // `day_class` gives these five letters only; anything else
             // would be a day without data.
             let state = match class {
@@ -667,11 +743,18 @@ fn days(m: &MonitorView, incidents: &[Incident]) -> Vec<Day> {
                 _ => DisplayState::None,
             };
             let figure = cell.permille.map(hora_core::fmt::permille);
+            // An amber day with failed checks was more than slow.
+            let failing = state == DisplayState::Degraded && cell.failed;
+            let word = if failing {
+                "Some failures"
+            } else {
+                state.word()
+            };
             let date = cell.date.parse::<jiff::civil::Date>().ok();
             let short = short_date(&cell.date);
             let tip = match &figure {
-                Some(figure) => format!("{short}: {} · {figure} up", state.word()),
-                None => format!("{short}: {}", state.word()),
+                Some(figure) => format!("{short}: {word} · {figure} up"),
+                None => format!("{short}: {word}"),
             };
             let text = match (state, figure) {
                 (DisplayState::Up, _) => "Up all day.".to_owned(),
@@ -683,33 +766,21 @@ fn days(m: &MonitorView, incidents: &[Incident]) -> Vec<Day> {
                 (DisplayState::Down, Some(figure)) => {
                     format!("Outage: answered as expected in {figure} of the day's checks.")
                 }
+                (DisplayState::Degraded, Some(figure)) if failing => {
+                    format!("Some checks failed: {figure} of the day's checks were answered.")
+                }
                 (DisplayState::Degraded, Some(figure)) => {
                     format!("Slow at times: answered as expected in {figure} of the day's checks.")
                 }
                 (DisplayState::Down | DisplayState::Degraded, None) => state.word().to_owned(),
             };
-            let started: Vec<(i64, String)> = incidents
-                .iter()
-                .filter(|incident| {
-                    hora_core::clock::at(incident.started_at)
-                        .is_some_and(|at| at.strftime("%Y-%m-%d").to_string() == cell.date)
-                })
-                .map(|incident| {
-                    let at = hora_core::clock::at(incident.started_at)
-                        .map_or_default(|at| at.strftime("%H:%M UTC").to_string());
-                    let length = incident
-                        .duration_s
-                        .map_or_else(|| "ongoing".to_owned(), hora_core::fmt::duration);
-                    (incident.id, format!("Down at {at}, {length}"))
-                })
-                .collect();
             Day {
                 anchor: format!("day-{}", cell.date),
                 class: char::from(class),
                 state: state.class(),
                 tip,
                 short,
-                word: state.word(),
+                word,
                 notable: state.notable(),
                 recent: index + 30 >= m.bar.len(),
                 title: date.map_or_else(
@@ -717,7 +788,7 @@ fn days(m: &MonitorView, incidents: &[Incident]) -> Vec<Day> {
                     |day| day.strftime("%A %-d %B").to_string(),
                 ),
                 text,
-                incidents: started,
+                incidents: by_day.remove(&index).unwrap_or_default(),
             }
         })
         .collect()
@@ -808,6 +879,7 @@ fn details(
     m: &MonitorView,
     config: &Config,
     monitor: &Monitor,
+    visibility: &Visibility<'_>,
     show_target: bool,
 ) -> Vec<(String, String)> {
     let mut rows = Vec::new();
@@ -858,7 +930,12 @@ fn details(
         ));
     }
     if let Some(depends) = &monitor.depends_on {
-        let names: Vec<&str> = depends.iter().map(|id| config.monitor_name(id)).collect();
+        // A private monitor's name stays private here as in every annotation.
+        let names: Vec<&str> = depends
+            .iter()
+            .filter(|id| visibility.can_name(id))
+            .map(|id| config.monitor_name(id))
+            .collect();
         if !names.is_empty() {
             rows.push(("Depends on".to_owned(), join_and(&names)));
         }
@@ -899,6 +976,75 @@ mod tests {
         assert_eq!(cert_left(3600), (1, "h left"));
         assert_eq!(cert_left(12 * 60), (12, "min left"));
         assert_eq!(cert_left(-23 * 3600), (0, "d left"));
+    }
+
+    /// An incident shows on every day it ran through, not on the day it began
+    /// alone; one that began before the bar, on the bar's days.
+    #[test]
+    fn a_long_outage_is_told_on_each_of_its_days() {
+        let bar: Vec<DayCell> = ["2026-05-01", "2026-05-02", "2026-05-03", "2026-05-04"]
+            .map(|date| DayCell {
+                date: date.to_owned(),
+                state: "up",
+                permille: None,
+                failed: false,
+                maint: false,
+            })
+            .into();
+        let at = |text: &str| text.parse::<jiff::Timestamp>().expect("time").as_second();
+        let incident = |id, from: &str, to: Option<&str>, local_only| Incident {
+            id,
+            monitor_id: "web".to_owned(),
+            started_at: at(from),
+            ended_at: to.map(at),
+            duration_s: to.map(|to| at(to) - at(from)),
+            error: None,
+            cause: None,
+            impacted: None,
+            reason: None,
+            note: None,
+            snapshot: None,
+            event: None,
+            vantage: None,
+            local_only,
+            created_at: 0,
+        };
+        let told = incidents_by_day(
+            &bar,
+            &[
+                // Over at midnight: the 3rd is not one of its days.
+                incident(
+                    1,
+                    "2026-05-01T12:00:00Z",
+                    Some("2026-05-03T00:00:00Z"),
+                    None,
+                ),
+                incident(
+                    2,
+                    "2026-04-20T00:00:00Z",
+                    Some("2026-05-01T01:00:00Z"),
+                    None,
+                ),
+                incident(3, "2026-05-04T08:30:00Z", None, Some(true)),
+            ],
+            at("2026-05-04T09:00:00Z"),
+        );
+        let day = |index: usize| -> Vec<&str> {
+            told.get(&index)
+                .into_iter()
+                .flatten()
+                .map(|(_, text)| text.as_str())
+                .collect()
+        };
+        assert_eq!(day(0).len(), 2);
+        assert!(day(0)[0].starts_with("Down at 12:00 UTC, "), "{told:?}");
+        assert!(day(0)[1].starts_with("Down since 20 Apr, "), "{told:?}");
+        assert!(day(1)[0].starts_with("Down since 1 May, "), "{told:?}");
+        assert!(day(2).is_empty(), "{told:?}");
+        assert_eq!(
+            day(3),
+            ["Unreachable from one checkpoint at 08:30 UTC, ongoing"]
+        );
     }
 
     #[test]

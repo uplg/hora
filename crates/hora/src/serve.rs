@@ -2,6 +2,7 @@
 //! the HTTP server, until a shutdown signal.
 
 use std::io::IsTerminal as _;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
@@ -17,7 +18,13 @@ use tracing_subscriber::EnvFilter;
 #[allow(clippy::too_many_lines)] // one background task after another
 pub(crate) async fn serve() -> anyhow::Result<()> {
     let config_path = config::path();
-    let Some(initial) = load_initial(&config_path).await else {
+    // One for the whole run: a signal that arrives between two waits (while
+    // the database is being migrated) is still there for the next one.
+    let signal = shutdown_signal();
+    tokio::pin!(signal);
+    let bind = error_page_bind();
+    let loaded = load_initial(&config_path, &bind, CONFIG_RETRY, signal.as_mut()).await;
+    let Some((initial, config_text)) = loaded else {
         return Ok(()); // Shut down while waiting for a file that loads.
     };
     // Held until the process ends: `hora compact` rewrites the file and must
@@ -47,6 +54,7 @@ pub(crate) async fn serve() -> anyhow::Result<()> {
     let handle = hora_core::supervisor::start(
         initial,
         config_path,
+        config_text,
         store.clone(),
         client.clone(),
         Arc::clone(&last_tick),
@@ -113,6 +121,14 @@ pub(crate) async fn serve() -> anyhow::Result<()> {
         store.clone(),
         handle.config.clone(),
         Arc::clone(&handle.self_health),
+        Arc::clone(&handle.connectivity),
+        shutdown_rx.clone(),
+    );
+
+    // Whether this host itself is offline, and telling so afterwards.
+    let connectivity_task = hora_core::connectivity::spawn(
+        Arc::clone(&handle.connectivity),
+        handle.notifier.clone(),
         shutdown_rx.clone(),
     );
 
@@ -128,7 +144,8 @@ pub(crate) async fn serve() -> anyhow::Result<()> {
         handle.notifier.clone(),
     )
     .with_vantage(vantage_map)
-    .with_updates(updates);
+    .with_updates(updates)
+    .with_connectivity(Arc::clone(&handle.connectivity));
     // Build the status summary while the server comes up, so the first page
     // view finds it ready instead of waiting for it.
     state.start_refresher();
@@ -148,6 +165,7 @@ pub(crate) async fn serve() -> anyhow::Result<()> {
             updates_task,
             config_task,
             self_task,
+            connectivity_task,
         ],
     );
     serve_until_stopped(
@@ -155,7 +173,7 @@ pub(crate) async fn serve() -> anyhow::Result<()> {
         (connections, per_address),
         app,
         &shutdown_tx,
-        shutdown_signal(),
+        signal,
         background,
         HTTP_DRAIN,
     )
@@ -171,19 +189,33 @@ const CONFIG_RETRY: Duration = Duration::from_secs(5);
 /// end the process - a container would only restart it in a loop: Hora
 /// answers every request with 503 (the reason is in the log, never in the
 /// answer: it quotes the file), and reads the file again
-/// every [`CONFIG_RETRY`] until it loads. `None`: shut down while waiting.
-async fn load_initial(path: &std::path::Path) -> Option<config::Config> {
-    let shutdown = shutdown_signal();
-    tokio::pin!(shutdown);
+/// every `retry` (or at once on SIGHUP) until it loads. Returns the text with
+/// the configuration: the live reload compares the file with it. `None`: shut
+/// down while waiting.
+async fn load_initial(
+    path: &std::path::Path,
+    bind: &str,
+    retry: Duration,
+    mut shutdown: Pin<&mut impl Future<Output = ()>>,
+) -> Option<(config::Config, String)> {
+    // From here on SIGHUP asks for a read, as it does once Hora runs; left
+    // alone it would end the process.
+    let mut hangup = Hangup::listen();
     // The reason last logged: said once, however often the file fails.
     let mut logged = String::new();
     let mut error_page = None;
     loop {
-        match config::load_lenient_from(path) {
-            Ok(config) => {
-                stop_error_page(error_page.take()).await;
+        let loaded = std::fs::read_to_string(path)
+            .with_context(|| format!("reading config {}", path.display()))
+            .and_then(|text| Ok((config::parse_lenient_at(&text, path)?, text)));
+        match loaded {
+            Ok((config, text)) => {
+                tokio::select! {
+                    () = stop_error_page(error_page.take()) => {}
+                    () = &mut shutdown => return None,
+                }
                 hora_core::supervisor::log_issues(&config);
-                return Some(config);
+                return Some((config, text));
             }
             Err(err) => {
                 let message = format!("{err:#}");
@@ -191,17 +223,18 @@ async fn load_initial(path: &std::path::Path) -> Option<config::Config> {
                     tracing::error!(
                         "configuration cannot be loaded, reading it again every {} s until it \
                          loads: {message}",
-                        CONFIG_RETRY.as_secs()
+                        retry.as_secs()
                     );
                     logged = message;
                 }
                 if error_page.is_none() {
-                    error_page = serve_config_error().await;
+                    error_page = serve_config_error(bind).await;
                 }
             }
         }
         tokio::select! {
-            () = tokio::time::sleep(CONFIG_RETRY) => {}
+            () = tokio::time::sleep(retry) => {}
+            () = hangup.received() => {}
             () = &mut shutdown => {
                 stop_error_page(error_page.take()).await;
                 return None;
@@ -210,21 +243,63 @@ async fn load_initial(path: &std::path::Path) -> Option<config::Config> {
     }
 }
 
+/// SIGHUP, while no configuration is in force yet ([`hora_core::supervisor`]
+/// listens for it afterwards).
+struct Hangup {
+    #[cfg(unix)]
+    signal: Option<tokio::signal::unix::Signal>,
+}
+
+impl Hangup {
+    fn listen() -> Self {
+        Self {
+            #[cfg(unix)]
+            signal: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+                .inspect_err(|err| tracing::warn!("cannot listen for SIGHUP: {err}"))
+                .ok(),
+        }
+    }
+
+    /// Resolves at the next SIGHUP; never, where there is none.
+    async fn received(&mut self) {
+        #[cfg(unix)]
+        if let Some(signal) = &mut self.signal
+            && signal.recv().await.is_some()
+        {
+            return;
+        }
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Where the daemon will listen, as far as is known without a configuration:
+/// `HORA_BIND` unless empty, else the default.
+fn error_page_bind() -> String {
+    std::env::var("HORA_BIND")
+        .ok()
+        .filter(|bind| !bind.is_empty())
+        .unwrap_or_else(|| "127.0.0.1:8787".to_owned())
+}
+
 type ErrorPage = (
     tokio::task::JoinHandle<()>,
     tokio::sync::oneshot::Sender<()>,
 );
 
 /// While waiting for a configuration that loads: 503 on every
-/// path (so `/healthz` and the container health check fail visibly), bound
-/// where the daemon will listen (`HORA_BIND` unless empty, else its default).
-async fn serve_config_error() -> Option<ErrorPage> {
-    let bind = std::env::var("HORA_BIND")
-        .ok()
-        .filter(|bind| !bind.is_empty())
-        .unwrap_or_else(|| "127.0.0.1:8787".to_owned());
-    let listener = match tokio::net::TcpListener::bind(&bind).await {
-        Ok(listener) => listener,
+/// path (so `/healthz` and the container health check fail visibly), at
+/// `bind`, through the same guarded listener as the real pages: a client that
+/// stalls is given up on here too.
+async fn serve_config_error(bind: &str) -> Option<ErrorPage> {
+    let listener = match crate::listener::bind(bind).await {
+        Ok(listener) => {
+            let connections = crate::listener::connection_limit(
+                None,
+                crate::listener::open_files_limit(),
+                crate::listener::memory_limit(),
+            );
+            crate::listener::Guarded::new(listener, connections, None)
+        }
         Err(err) => {
             tracing::warn!("cannot serve the configuration error page on {bind}: {err}");
             return None;
@@ -243,9 +318,8 @@ async fn serve_config_error() -> Option<ErrorPage> {
 }
 
 /// The answer to every request while the configuration cannot be loaded.
-/// It does not say why: a TOML error quotes the line it stops at, which may
-/// hold a token, and this page answers anyone who can reach the port. The
-/// reason is in the log.
+/// It does not say why: the reason may quote what the file holds, and this
+/// page answers anyone who can reach the port. It is in the log.
 fn config_error_answer() -> (axum::http::StatusCode, String) {
     (
         axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -257,10 +331,22 @@ fn config_error_answer() -> (axum::http::StatusCode, String) {
     )
 }
 
+/// How long the error page's open requests get once a configuration loads.
+/// Its answer is one line from memory: whoever has not taken it by then is
+/// slow or silent, and must not keep the monitoring from starting.
+const ERROR_PAGE_STOP: Duration = Duration::from_secs(2);
+
 /// Stop the error page and release its port before the real server binds.
 async fn stop_error_page(page: Option<ErrorPage>) {
-    if let Some((task, stop)) = page {
-        let _ = stop.send(());
+    let Some((mut task, stop)) = page else { return };
+    // The listener is closed at once; the wait is for the open connections.
+    let _ = stop.send(());
+    if tokio::time::timeout(ERROR_PAGE_STOP, &mut task)
+        .await
+        .is_err()
+    {
+        // What is left of them ends on the listener's own deadlines.
+        task.abort();
         let _ = task.await;
     }
 }
@@ -305,7 +391,9 @@ const TASKS_STOP: Duration = Duration::from_secs(5);
 /// coalescer, which may hold its inbox open 15 s and gives its delivery lanes
 /// 30 s to empty (`hora_core::coalesce`). Nothing waits that long when no
 /// alert is on its way out; cutting it shorter (it was 5 s, with everything
-/// else) lost the alerts of a stop during an outage.
+/// else) lost the alerts of a stop during an outage. Docker kills after 10 s
+/// unless told otherwise (`stop_grace_period`, in the deployment docs): the
+/// alert then goes out at the next start.
 const SUPERVISOR_STOP: Duration = Duration::from_mins(1);
 
 /// Bind the listening socket, and settle how many connections it serves at
@@ -422,39 +510,49 @@ fn colours_logs(stdout_is_terminal: bool, no_color: Option<&std::ffi::OsStr>) ->
     stdout_is_terminal && no_color.is_none_or(std::ffi::OsStr::is_empty)
 }
 
-/// Resolve when the process receives a shutdown signal. Listens for Ctrl-C on
-/// every platform and, on Unix, also `SIGTERM` - the signal `docker stop` and
-/// most init systems send - so the server drains in-flight requests cleanly
-/// instead of being killed after the grace period.
-async fn shutdown_signal() {
-    let ctrl_c = async {
+/// Resolves when the process receives a shutdown signal: Ctrl-C on every
+/// platform and, on Unix, also `SIGTERM` - the signal `docker stop` and most
+/// init systems send - so the server drains in-flight requests cleanly instead
+/// of being killed after the grace period.
+///
+/// Listens from the call on, not from the first `await`: a signal that comes
+/// before anybody waits (while the database is migrated) is kept, where it
+/// would have ended the process on the spot.
+pub(crate) fn shutdown_signal() -> impl Future<Output = ()> {
+    #[cfg(unix)]
+    let (interrupt, terminate) = {
+        use tokio::signal::unix::{SignalKind, signal};
+        let listen = |kind, name| {
+            signal(kind)
+                .inspect_err(|err| tracing::error!("failed to listen for {name}: {err}"))
+                .ok()
+        };
+        (
+            listen(SignalKind::interrupt(), "Ctrl-C"),
+            listen(SignalKind::terminate(), "SIGTERM"),
+        )
+    };
+    async move {
+        #[cfg(unix)]
+        {
+            let received = async |listener: Option<tokio::signal::unix::Signal>| match listener {
+                Some(mut listener) => {
+                    listener.recv().await;
+                }
+                None => std::future::pending().await,
+            };
+            tokio::select! {
+                () = received(interrupt) => {}
+                () = received(terminate) => {}
+            }
+        }
+        #[cfg(not(unix))]
         if let Err(err) = tokio::signal::ctrl_c().await {
             tracing::error!("failed to listen for Ctrl-C: {err}");
             std::future::pending::<()>().await;
         }
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut sigterm) => {
-                sigterm.recv().await;
-            }
-            Err(err) => {
-                tracing::error!("failed to listen for SIGTERM: {err}");
-                std::future::pending::<()>().await;
-            }
-        }
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        () = ctrl_c => {}
-        () = terminate => {}
+        tracing::info!("shutting down");
     }
-    tracing::info!("shutting down");
 }
 
 #[cfg(test)]
@@ -465,7 +563,162 @@ mod tests {
 
     use tokio::sync::{Notify, oneshot, watch};
 
-    use super::{colours_logs, serve_until_stopped};
+    use super::{colours_logs, load_initial, serve_until_stopped};
+
+    /// A config file of its own, removed on drop.
+    struct ConfigFile(std::path::PathBuf);
+
+    impl ConfigFile {
+        fn new(label: &str, text: &str) -> Self {
+            let name = format!("hora-serve-{label}-{}.toml", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            std::fs::write(&path, text).expect("write");
+            Self(path)
+        }
+    }
+
+    impl Drop for ConfigFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// An address nobody listens on.
+    fn free_address() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.local_addr().expect("address").to_string()
+    }
+
+    /// Connect once the error page is up, and send half a request.
+    async fn stalled_client(bind: &str) -> std::net::TcpStream {
+        for _ in 0..200 {
+            if let Ok(mut client) = std::net::TcpStream::connect(bind) {
+                client.write_all(b"GET / HTTP/1.1\r\nhost:").expect("send");
+                // Long enough for the server to have read it.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                return client;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the error page never came up on {bind}");
+    }
+
+    /// A client that never finishes its request used to hold the error page,
+    /// and with it the start of every monitor, for as long as it liked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stalled_client_does_not_hold_the_recovery_from_a_broken_config() {
+        let file = ConfigFile::new("recovers", "[page");
+        let (bind, path) = (free_address(), file.0.clone());
+        let waiting = tokio::spawn({
+            let bind = bind.clone();
+            async move {
+                let never = std::pin::pin!(std::future::pending::<()>());
+                load_initial(&path, &bind, Duration::from_millis(50), never).await
+            }
+        });
+        let client = stalled_client(&bind).await;
+        std::fs::write(&file.0, "[page]\n[server]\n").expect("write");
+        let (_, text) = tokio::time::timeout(Duration::from_secs(20), waiting)
+            .await
+            .expect("the client holds nothing")
+            .expect("no panic")
+            .expect("loaded");
+        assert_eq!(text, "[page]\n[server]\n");
+        // The port is free for the real server, the client still there.
+        crate::listener::bind(&bind)
+            .await
+            .expect("the port is released");
+        drop(client);
+    }
+
+    /// Nor does it hold a stop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stalled_client_does_not_hold_a_stop_without_a_config() {
+        let file = ConfigFile::new("stops", "[page");
+        let (bind, path) = (free_address(), file.0.clone());
+        let (signal, signalled) = oneshot::channel::<()>();
+        let waiting = tokio::spawn({
+            let bind = bind.clone();
+            async move {
+                let stop = std::pin::pin!(async {
+                    let _ = signalled.await;
+                });
+                load_initial(&path, &bind, Duration::from_hours(1), stop).await
+            }
+        });
+        let client = stalled_client(&bind).await;
+        signal.send(()).expect("waiting");
+        let loaded = tokio::time::timeout(Duration::from_secs(20), waiting)
+            .await
+            .expect("the client holds nothing")
+            .expect("no panic");
+        assert!(loaded.is_none());
+        drop(client);
+    }
+
+    /// Send `request` whole and read until the server closes.
+    async fn exchange(address: std::net::SocketAddr, request: &'static [u8]) -> Vec<u8> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let mut client = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect");
+        client.write_all(request).await.expect("send");
+        let mut answer = Vec::new();
+        // Closing on bytes it has not read, the server may reset instead.
+        let read = client.read_to_end(&mut answer);
+        let _ = tokio::time::timeout(Duration::from_secs(10), read)
+            .await
+            .expect("the server closes the connection");
+        answer
+    }
+
+    /// HTTP/2 in clear text is refused through the whole stack: axum would
+    /// speak it (reqwest's `http2` feature turns it on for the binary), and
+    /// its control frames keep a connection past every deadline. HTTP/1 is
+    /// served as before.
+    #[tokio::test]
+    async fn an_http2_client_is_closed_and_http1_served() {
+        let app = axum::Router::new()
+            .route("/", axum::routing::get(|| async { "hello" }))
+            .into_make_service_with_connect_info::<std::net::SocketAddr>();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let (shutdown, _stopping) = watch::channel(false);
+        let (signal, signalled) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let signal = async {
+                let _ = signalled.await;
+            };
+            let drain = Duration::from_secs(5);
+            serve_until_stopped(
+                listener,
+                (64, None),
+                app,
+                &shutdown,
+                signal,
+                std::future::ready(()),
+                drain,
+            )
+            .await
+        });
+
+        // The preface and an empty SETTINGS frame.
+        let http2 = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0";
+        let answer = exchange(address, http2).await;
+        assert!(answer.is_empty(), "spoke HTTP/2: {answer:?}");
+
+        let http1 = b"GET / HTTP/1.1\r\nhost: hora\r\nconnection: close\r\n\r\n";
+        let answer = String::from_utf8(exchange(address, http1).await).expect("text");
+        assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
+        assert!(answer.ends_with("hello"), "{answer}");
+
+        signal.send(()).expect("the server is running");
+        let result = tokio::time::timeout(Duration::from_secs(10), server).await;
+        assert!(result.expect("stops").expect("no panic").is_ok());
+    }
 
     /// A pipe (`docker logs`, journald) gets plain lines; so does a terminal
     /// whose user set `NO_COLOR`.

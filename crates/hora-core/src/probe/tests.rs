@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use super::dns::{record_type, resolver_for};
 use super::family::combine;
 use super::http::{
-    check_assertions, check_jq, check_json, check_number, same_origin, with_headers,
+    check_assertions, check_jq, check_json, check_number, judge, same_origin, with_headers,
 };
 use super::snapshot::{
     MAX_SNAPSHOT_BODY_CHARS, MAX_SNAPSHOT_HEADER_CHARS, MAX_SNAPSHOT_HEADERS, render_head,
@@ -498,6 +498,95 @@ async fn an_assertion_on_a_cut_body_says_so() {
         outcome.error.as_deref(),
         Some("keyword missing: operational (body cut at 1.0 KiB)")
     );
+}
+
+/// The keyword may sit in the part that was not read: absent from a cut body
+/// is not absent.
+#[tokio::test]
+async fn an_inverted_keyword_cannot_pass_on_a_cut_body() {
+    let body: &'static str = Box::leak(
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: 2048\r\nConnection: close\r\n\r\n{}",
+            "x".repeat(2048)
+        )
+        .into_boxed_str(),
+    );
+    let (url, _hits) = serve(body).await;
+    let client = crate::http::probe_client(None, false).unwrap();
+    let mut monitor = http_monitor(&url);
+    spec_mut(&mut monitor).keyword = Some(KeywordAssert {
+        text: "error".to_owned(),
+        invert: true,
+    });
+    spec_mut(&mut monitor).max_body_kb = Some(1);
+    let outcome = http(&client, &monitor, spec(&monitor)).await;
+    assert_eq!(
+        outcome.error.as_deref(),
+        Some("keyword not proven absent: error (body cut at 1.0 KiB)")
+    );
+    assert_eq!(outcome.reason, Some(FailureKind::Content));
+
+    // Read whole, it is.
+    spec_mut(&mut monitor).max_body_kb = Some(2);
+    let outcome = http(&client, &monitor, spec(&monitor)).await;
+    assert!(outcome.is_up(), "{:?}", outcome.error);
+}
+
+/// A refused status is the verdict, whatever happens to the body after it.
+#[tokio::test]
+async fn a_broken_body_does_not_hide_the_status() {
+    let (url, _hits) = serve(
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 100\r\nConnection: close\r\n\r\npartial",
+    )
+    .await;
+    let client = crate::http::probe_client(None, false).unwrap();
+    let monitor = http_monitor(&url);
+    let outcome = http(&client, &monitor, spec(&monitor)).await;
+    assert_eq!(outcome.error.as_deref(), Some("HTTP 503"));
+    assert_eq!(outcome.status_code, Some(503));
+    assert_eq!(outcome.reason, Some(FailureKind::Http));
+}
+
+/// An evaluation still running at the deadline is a failure of the check, not
+/// a wait, and never a pass.
+#[tokio::test]
+async fn a_jq_evaluation_does_not_outlive_the_deadline() {
+    let mut monitor = http_monitor("https://example.com");
+    spec_mut(&mut monitor).jq = Some(JqAssert {
+        query: Compiled::parse("map(tostring) | sort | length > 0").unwrap(),
+        expected: None,
+        operator: JqOperator::Eq,
+    });
+    let body = format!("[{}0]", "1,".repeat(200_000)).into_bytes();
+    let now = tokio::time::Instant::now();
+    let (_, judged) = judge(spec(&monitor), body.clone(), now).await;
+    assert_eq!(judged, Err(()));
+    let (_, judged) = judge(spec(&monitor), body, now + Duration::from_secs(60)).await;
+    assert_eq!(judged, Ok(None));
+}
+
+#[test]
+fn a_reason_is_bounded() {
+    let long = "é".repeat(100_000);
+    let error = Outcome::down(FailureKind::Other, long.clone())
+        .error
+        .unwrap();
+    assert_eq!(error.chars().count(), 501);
+    assert!(error.ends_with('…'));
+    // What a regex matched is the monitored server's text.
+    let error = number("(é+)", None, None, &long).unwrap();
+    assert!(error.chars().count() < 400, "{}", error.len());
+}
+
+#[test]
+fn a_number_is_finite() {
+    for body in ["nan", "NaN", "inf", "-infinity", "1e999"] {
+        let error = number("(.+)", Some(1), Some(10), body);
+        assert_eq!(
+            error,
+            Some(format!("number_regex match is not a number: {body}"))
+        );
+    }
 }
 
 #[tokio::test]

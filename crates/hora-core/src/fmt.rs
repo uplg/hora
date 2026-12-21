@@ -82,11 +82,12 @@ fn format_timestamp(timestamp: i64, pattern: &str) -> String {
     )
 }
 
-/// The share `part / total` in basis points (9 997 = 99.97 %), rounded to the
-/// nearest one, in integer math so the result is exact. `None` without data.
+/// The share `part / total` in basis points (9 997 = 99.97 %), rounded down
+/// like [`permille_of`]: an uptime never reads better than it was, and
+/// `100.00 %` means all of it. `None` without data.
 #[must_use]
 pub fn basis_points(part: i64, total: i64) -> Option<i64> {
-    (total > 0).then(|| (part * 10_000 + total / 2) / total)
+    (total > 0).then(|| part.saturating_mul(10_000) / total)
 }
 
 /// `"99.97 %"` from basis points: the space before the sign, as SI writes it.
@@ -158,6 +159,9 @@ pub fn bytes(bytes: u64) -> String {
 }
 
 /// Escape the five XML metacharacters, for text embedded in SVG, Atom or HTML.
+/// A character XML 1.0 has no way to write, even escaped (most controls, the
+/// two noncharacters), becomes U+FFFD: one of them in a failure reason made
+/// the whole feed unreadable.
 #[must_use]
 pub fn xml_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -168,6 +172,8 @@ pub fn xml_escape(text: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            '\t' | '\n' | '\r' => out.push(character),
+            '\0'..='\u{1F}' | '\u{FFFE}' | '\u{FFFF}' => out.push('\u{FFFD}'),
             other => out.push(other),
         }
     }
@@ -196,27 +202,19 @@ fn is_unprintable(c: char) -> bool {
     c.is_control() && c != '\n' && c != '\t'
 }
 
-/// Percent-encode `value` for a URL component (RFC 3986): every byte outside
-/// the unreserved set becomes `%XX`, uppercase hex.
-#[must_use]
-pub fn percent_encode(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for &byte in value.as_bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                out.push(char::from(byte));
-            }
-            _ => {
-                let _ = write!(out, "%{byte:02X}");
-            }
-        }
-    }
-    out
-}
+pub use hora_notify::percent_encode;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xml_escape_leaves_no_character_xml_forbids() {
+        assert_eq!(
+            xml_escape("a\u{1b}[31m\0\u{FFFE}<b>\n\té"),
+            "a\u{FFFD}[31m\u{FFFD}\u{FFFD}&lt;b&gt;\n\té"
+        );
+    }
 
     #[test]
     fn printable_neutralises_terminal_escapes() {
@@ -303,7 +301,7 @@ mod tests {
         assert_eq!(permille_of(0, 0), None);
         assert_eq!(permille_of(5, -1), None);
         assert_eq!(basis_points(1, 3), Some(3333));
-        assert_eq!(basis_points(2, 3), Some(6667));
+        assert_eq!(basis_points(2, 3), Some(6666));
     }
 
     #[test]
@@ -331,9 +329,11 @@ mod tests {
     fn percentages_use_integer_math() {
         assert_eq!(basis_points(0, 0), None);
         assert_eq!(basis_points(1, 3), Some(3333));
-        assert_eq!(basis_points(2, 3), Some(6667));
-        // Rounded to the nearest, on an even total too (16.666… %).
-        assert_eq!(basis_points(1, 6), Some(1667));
+        assert_eq!(basis_points(2, 3), Some(6666));
+        // Rounded down, on an even total too (16.666… %).
+        assert_eq!(basis_points(1, 6), Some(1666));
+        // One failed check in 30 001 is not "100.00 %".
+        assert_eq!(basis_points(30_000, 30_001), Some(9999));
         assert_eq!(pct_bp(10_000), "100.00 %");
         assert_eq!(pct_bp(9_997), "99.97 %");
         assert_eq!(pct_bp(5), "0.05 %");

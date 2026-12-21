@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::hash::Hash;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -40,10 +40,11 @@ impl<V> Cached<V> {
 pub(crate) struct Memo<K, V> {
     ttl: Duration,
     entries: ArcSwap<HashMap<K, Arc<Cached<V>>>>,
-    /// Held while a missing entry is built, so a burst of requests hitting
-    /// an expired entry builds it once (the rest wait and reuse it) instead
-    /// of each running the same multi-week scan.
-    build: tokio::sync::Mutex<()>,
+    /// One lock per key, held while its missing entry is built, so a burst of
+    /// requests hitting an expired entry builds it once (the rest wait and
+    /// reuse it) instead of each running the same multi-week scan. Another
+    /// key's build is not waited for. Gone once nobody holds them.
+    builds: Mutex<HashMap<K, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 impl<K: Eq + Hash + Clone, V> Memo<K, V> {
@@ -51,7 +52,7 @@ impl<K: Eq + Hash + Clone, V> Memo<K, V> {
         Self {
             ttl,
             entries: ArcSwap::from_pointee(HashMap::new()),
-            build: tokio::sync::Mutex::new(()),
+            builds: Mutex::default(),
         }
     }
 
@@ -66,13 +67,25 @@ impl<K: Eq + Hash + Clone, V> Memo<K, V> {
         if let Some(value) = self.get(key, config) {
             return Ok(value);
         }
-        let _building = self.build.lock().await;
+        let lock = self.build_lock(key);
+        let _building = lock.lock().await;
         if let Some(value) = self.get(key, config) {
             return Ok(value);
         }
         let value = Arc::new(build.await?);
         self.insert(key, config, Arc::clone(&value));
         Ok(value)
+    }
+
+    fn build_lock(&self, key: &K) -> Arc<tokio::sync::Mutex<()>> {
+        let mut builds = self.builds.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(lock) = builds.get(key).and_then(Weak::upgrade) {
+            return lock;
+        }
+        builds.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::default();
+        builds.insert(key.clone(), Arc::downgrade(&lock));
+        lock
     }
 
     pub(crate) fn get(&self, key: &K, config: &Arc<Config>) -> Option<Arc<V>> {
@@ -195,6 +208,20 @@ mod tests {
             .await;
         assert_eq!(failed.unwrap_err(), "no");
         assert!(memo.get(&"x", &config).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_build_does_not_wait_for_another_keys() {
+        let memo: Memo<&str, u32> = Memo::new(Duration::from_mins(1));
+        let config = config();
+        let stuck = memo.get_or_build(&"slow", &config, std::future::pending::<Result<u32, ()>>());
+        tokio::select! {
+            biased;
+            _ = stuck => unreachable!("never ends"),
+            built = memo.get_or_build(&"k", &config, async { Ok::<_, ()>(7) }) => {
+                assert_eq!(*built.unwrap(), 7);
+            }
+        }
     }
 
     #[test]

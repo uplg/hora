@@ -14,10 +14,79 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context as _;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqliteLockingMode, SqlitePoolOptions,
+};
+use sqlx::{ConnectOptions as _, Connection as _};
 
 use super::Store;
 use crate::config::Config;
+
+/// The file `database_path` names, symbolic links followed: what the locks
+/// and a compaction's files sit beside, so that every spelling of the path
+/// agrees on them. Works for a database that does not exist yet.
+#[must_use]
+pub fn real_path(database_path: &str) -> PathBuf {
+    let mut path = PathBuf::from(database_path);
+    // As many links as the kernel follows.
+    for _ in 0..40 {
+        if let Ok(real) = path.canonicalize() {
+            return real;
+        }
+        // A link to a file that is missing: go on from its target.
+        let Ok(target) = std::fs::read_link(&path) else {
+            break;
+        };
+        path = path.parent().unwrap_or(Path::new("")).join(target);
+    }
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    match (dir.canonicalize(), path.file_name()) {
+        (Ok(dir), Some(name)) => dir.join(name),
+        _ => path,
+    }
+}
+
+/// Refuse a database that is missing while a compaction's `.bak` or
+/// `.compact` sits beside its path: the history is in one of them, and
+/// creating an empty database at the path would hide that. (A compaction no
+/// longer leaves this behind; one of an older version could, and so can a
+/// file moved by hand.)
+///
+/// # Errors
+///
+/// When the database is missing and one of the two exists.
+pub fn check_not_lost(database_path: &str) -> anyhow::Result<()> {
+    if in_memory_or_uri(database_path) {
+        return Ok(());
+    }
+    let path = real_path(database_path);
+    if path.exists() {
+        return Ok(());
+    }
+    for (suffix, what) in [
+        ("bak", "the original an interrupted hora compact set aside"),
+        ("compact", "the copy an interrupted hora compact wrote"),
+    ] {
+        let left = sibling(&path, suffix);
+        anyhow::ensure!(
+            !left.exists(),
+            "{} is missing, but {} is there: {what}. Rename it to {} to get the history back, \
+             or move it elsewhere to start with an empty database",
+            path.display(),
+            left.display(),
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// A database no path on disk stands for, or none Hora can tell.
+fn in_memory_or_uri(database_path: &str) -> bool {
+    database_path == ":memory:" || database_path.starts_with("file:")
+}
 
 /// The exclusive advisory lock on `<db>.lock`: held by the daemon for its
 /// whole life and by `hora compact` while it rewrites the file. Released when
@@ -93,10 +162,11 @@ fn take_lock(
     suffix: &str,
     exclusive: bool,
 ) -> Result<Option<DbLock>, LockError> {
-    if database_path == ":memory:" || database_path.starts_with("file:") {
+    if in_memory_or_uri(database_path) {
         return Ok(None);
     }
-    let path = PathBuf::from(format!("{database_path}.{suffix}"));
+    let database = real_path(database_path);
+    let path = sibling(&database, suffix);
     let mut options = std::fs::OpenOptions::new();
     // Never truncated nor removed: deleting a lock file another process has
     // open is how two holders end up locking two different files.
@@ -106,9 +176,27 @@ fn take_lock(
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    let file = options
-        .open(&path)
-        .map_err(|err| LockError::Io(path.clone(), err))?;
+    let file = match options.open(&path) {
+        Ok(file) => file,
+        // A read-only mount (a backup container): a shared lock only needs
+        // the file open, and without one to open no compaction has run here,
+        // nor could.
+        Err(err)
+            if !exclusive
+                && matches!(
+                    err.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+                ) =>
+        {
+            match std::fs::File::open(&path) {
+                Ok(file) => file,
+                Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(_) => return Err(LockError::Io(path, err)),
+            }
+        }
+        Err(err) => return Err(LockError::Io(path, err)),
+    };
+    share_ownership(&file, &database);
     let taken = if exclusive {
         file.try_lock()
     } else {
@@ -119,6 +207,24 @@ fn take_lock(
         Err(std::fs::TryLockError::WouldBlock) => Err(LockError::Busy(path)),
         Err(std::fs::TryLockError::Error(err)) => Err(LockError::Io(path, err)),
     }
+}
+
+/// Give a lock file the database's owner: created by a command run with
+/// `sudo`, it was root's alone (0600), and the daemon could not open it at its
+/// next start. Best effort: only root can, and only root needs to.
+fn share_ownership(lock: &std::fs::File, database: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let (Ok(ours), Ok(theirs)) = (lock.metadata(), std::fs::metadata(database)) else {
+            return;
+        };
+        if (ours.uid(), ours.gid()) != (theirs.uid(), theirs.gid()) {
+            let _ = std::os::unix::fs::fchown(lock, Some(theirs.uid()), Some(theirs.gid()));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (lock, database);
 }
 
 /// The database's size from its header counters: O(1), cheap enough for an
@@ -272,7 +378,8 @@ pub fn free_disk_bytes(path: &Path) -> Option<u64> {
 /// Apply the retention now instead of at the next maintenance tick: roll the
 /// ended hours and days up, prune every table to its window, and sweep the
 /// rows of monitors removed from the config - after their 7-day grace, or
-/// right away with `purge_removed`.
+/// right away with `purge_removed`. Returns the roll-up and clean-up steps that
+/// failed; the raw checks a failed roll-up left out are kept.
 ///
 /// # Errors
 ///
@@ -281,7 +388,7 @@ pub async fn apply_retention(
     store: &Store,
     config: &Config,
     purge_removed: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<String>> {
     // Offline (the daemon is stopped): nothing waits on the write lock, so
     // the delete slices run back to back.
     super::retention::prune_with(
@@ -307,15 +414,19 @@ pub struct Compacted {
 /// place of the original (an atomic rename), keeping the original as
 /// `<db>.bak` when `keep` is set. The caller must hold the [`DbLock`] (proof
 /// that no daemon has the file open) and hands over the store, which is
-/// closed before the swap.
+/// closed first.
 ///
-/// The original stays untouched until the rename: a failure (a full disk, a
-/// crash) leaves it as it was, plus at worst a stale `<db>.compact` that the
-/// next run removes.
+/// The database's path names a complete database at every step: a failure (a
+/// full disk, a crash) leaves the original there as it was, plus at worst a
+/// stale `<db>.compact` that the next run removes. A symbolic link is
+/// followed, the file it points to replaced. The new file has the owner and
+/// the mode of the old one.
 ///
 /// # Errors
 ///
-/// When `<db>.bak` already exists with `keep`, or a step fails.
+/// When `<db>.bak` already exists with `keep`, another process has the
+/// database open, the new file cannot be given the original's owner, or a
+/// step fails.
 pub async fn vacuum_swap(
     _lock: &DbLock,
     store: Store,
@@ -323,65 +434,194 @@ pub async fn vacuum_swap(
     keep: bool,
 ) -> anyhow::Result<Compacted> {
     let started = std::time::Instant::now();
-    let path = PathBuf::from(database_path);
-    let tmp = PathBuf::from(format!("{database_path}.compact"));
-    let backup = PathBuf::from(format!("{database_path}.bak"));
-    anyhow::ensure!(
-        !keep || !backup.exists(),
-        "{} already exists; move it away first",
-        backup.display()
-    );
-    let bytes_before = store.size().await?.db_bytes;
-
-    // Ours: a previous run that died mid-copy (the lock proves none runs now).
-    if tmp.exists() {
-        std::fs::remove_file(&tmp).with_context(|| format!("removing stale {}", tmp.display()))?;
+    let path = real_path(database_path);
+    let tmp = sibling(&path, "compact");
+    let backup = keep.then(|| sibling(&path, "bak"));
+    if let Some(backup) = &backup {
+        // A second name of the database itself: a run that stopped between
+        // its two last steps. Nothing is lost with it.
+        if same_file(&path, backup) {
+            std::fs::remove_file(backup)
+                .with_context(|| format!("removing stale {}", backup.display()))?;
+        }
+        anyhow::ensure!(
+            backup.symlink_metadata().is_err(),
+            "{} already exists; move it away first",
+            backup.display()
+        );
     }
-    let tmp_text = tmp.to_string_lossy().into_owned();
-    super::create_private(&tmp_text).with_context(|| format!("creating {}", tmp.display()))?;
-    // Everything in the WAL goes into the main file first, so the copy and
-    // the file it replaces agree, and no WAL is left to pair with the wrong
-    // file after the swap.
-    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-        .execute(store.sqlx())
-        .await?;
-    let copied = sqlx::query("VACUUM INTO ?")
-        .bind(&tmp_text)
-        .execute(store.sqlx())
-        .await
-        .with_context(|| format!("copying into {}", tmp.display()));
+    let bytes_before = store.size().await?.db_bytes;
     store.close().await;
-    if let Err(err) = copied {
+
+    // Held until the swap is done: nobody writes to the original once it is
+    // being copied.
+    let mut original = open_alone(&path).await?;
+    let swapped = match write_copy(&mut original, &path, &tmp).await {
+        Ok(()) => swap(&path, &tmp, backup.as_deref()),
+        Err(err) => Err(err),
+    };
+    let _ = original.close().await;
+    if let Err(err) = swapped {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
     }
-    check_copy(&tmp_text).await?;
-    std::fs::File::open(&tmp)
-        .and_then(|file| file.sync_all())
-        .with_context(|| format!("syncing {}", tmp.display()))?;
-
-    if keep {
-        std::fs::rename(&path, &backup)
-            .with_context(|| format!("keeping the original as {}", backup.display()))?;
-    }
-    std::fs::rename(&tmp, &path).with_context(|| format!("replacing {database_path}"))?;
-    // The closed store checkpointed and removed its WAL; anything left
-    // belongs to the old file and must not be replayed into the new one.
-    for suffix in ["-wal", "-shm"] {
-        let sidecar = PathBuf::from(format!("{database_path}{suffix}"));
-        if sidecar.exists() {
-            std::fs::remove_file(&sidecar)
-                .with_context(|| format!("removing {}", sidecar.display()))?;
-        }
-    }
-    sync_dir(&path);
     let bytes_after = std::fs::metadata(&path).map_or(0, |meta| meta.len());
     Ok(Compacted {
         bytes_before,
         bytes_after,
-        backup: keep.then_some(backup),
+        backup,
         elapsed: started.elapsed(),
     })
+}
+
+/// `<path>.<suffix>`, next to the database.
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".");
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Whether both paths are names (hard links) of one file.
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let id = |path: &Path| {
+            path.symlink_metadata()
+                .ok()
+                .map(|meta| (meta.dev(), meta.ino()))
+        };
+        id(a).is_some_and(|a| id(b) == Some(a))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
+/// Open the database on one connection that has it to itself. Leaving the
+/// WAL mode does both things the swap needs, or fails: it takes the
+/// exclusive lock, which any other open connection refuses (a daemon started
+/// through another path, a `sqlite3` shell), and it moves the whole WAL into
+/// the main file and deletes it - one left beside the new file would be
+/// replayed into it. The daemon sets the mode again when it opens the file.
+async fn open_alone(path: &Path) -> anyhow::Result<SqliteConnection> {
+    let in_use = || {
+        format!(
+            "{} cannot be opened exclusively (is another process using it?)",
+            path.display()
+        )
+    };
+    let mut conn = SqliteConnectOptions::new()
+        .filename(path)
+        .locking_mode(SqliteLockingMode::Exclusive)
+        .journal_mode(SqliteJournalMode::Delete)
+        .busy_timeout(Duration::from_secs(5))
+        .connect()
+        .await
+        .with_context(in_use)?;
+    // In the exclusive locking mode the lock outlives the transaction.
+    sqlx::raw_sql("BEGIN EXCLUSIVE; COMMIT;")
+        .execute(&mut conn)
+        .await
+        .with_context(in_use)?;
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+        .fetch_one(&mut conn)
+        .await?;
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    anyhow::ensure!(
+        mode == "delete" && !Path::new(&wal).exists(),
+        "{} still has a write-ahead log; the database is untouched",
+        path.display()
+    );
+    Ok(conn)
+}
+
+/// Copy the database `original` is open on into `tmp`, complete, checked, on
+/// disk, and with the owner and mode of `path`.
+async fn write_copy(
+    original: &mut SqliteConnection,
+    path: &Path,
+    tmp: &Path,
+) -> anyhow::Result<()> {
+    // Ours: a previous run that died mid-copy (the lock proves none runs now).
+    if tmp.symlink_metadata().is_ok() {
+        std::fs::remove_file(tmp).with_context(|| format!("removing stale {}", tmp.display()))?;
+    }
+    let tmp_text = tmp
+        .to_str()
+        .with_context(|| format!("{} is not valid UTF-8", tmp.display()))?;
+    let meta = std::fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
+    super::create_private(tmp_text).with_context(|| format!("creating {}", tmp.display()))?;
+    // Before the copy, which can take long: this is the step that depends on
+    // who runs the command.
+    match_owner(&meta, path, tmp)?;
+    sqlx::query("VACUUM INTO ?")
+        .bind(tmp_text)
+        .execute(original)
+        .await
+        .with_context(|| format!("copying into {}", tmp.display()))?;
+    check_copy(tmp_text).await?;
+    std::fs::set_permissions(tmp, meta.permissions())
+        .with_context(|| format!("setting the mode of {}", tmp.display()))?;
+    std::fs::File::open(tmp)
+        .and_then(|file| file.sync_all())
+        .with_context(|| format!("syncing {}", tmp.display()))
+}
+
+/// Give `tmp` the owner and group of the database: a compaction run with
+/// `sudo` otherwise left a file the daemon could no longer open.
+fn match_owner(meta: &std::fs::Metadata, path: &Path, tmp: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let (uid, gid) = (meta.uid(), meta.gid());
+        let ours = std::fs::metadata(tmp)?;
+        if (ours.uid(), ours.gid()) != (uid, gid) {
+            std::os::unix::fs::chown(tmp, Some(uid), Some(gid)).with_context(|| {
+                format!(
+                    "{} belongs to user {uid}, group {gid}, and the rewritten file cannot be \
+                     given to them: run hora compact as that user, or as root. The database is \
+                     untouched",
+                    path.display()
+                )
+            })?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (meta, path, tmp);
+    Ok(())
+}
+
+/// Put `tmp` in place of `path`, keeping the original as `backup` if asked.
+/// The backup is a second name for the original, made first: between the two
+/// steps the database's path still names the original. (Renaming it away
+/// left an instant without a database at the path, and a daemon started then
+/// created an empty one.)
+fn swap(path: &Path, tmp: &Path, backup: Option<&Path>) -> anyhow::Result<()> {
+    // The copy's own directory entry, before anything relies on it.
+    sync_dir(path);
+    if let Some(backup) = backup {
+        std::fs::hard_link(path, backup).with_context(|| {
+            format!(
+                "keeping the original as {} (a filesystem without hard links cannot: run hora \
+                 backup, then hora compact without --keep). The database is untouched",
+                backup.display()
+            )
+        })?;
+        sync_dir(path);
+    }
+    if let Err(err) = std::fs::rename(tmp, path) {
+        if let Some(backup) = backup {
+            let _ = std::fs::remove_file(backup);
+        }
+        return Err(err).with_context(|| format!("replacing {}", path.display()));
+    }
+    sync_dir(path);
+    Ok(())
 }
 
 /// A cheap sanity check of the copy before it replaces the original: it
@@ -526,6 +766,136 @@ mod tests {
         let again = super::super::connect(&path).await.unwrap();
         let error = vacuum_swap(&lock, again, &path, true).await.unwrap_err();
         assert!(error.to_string().contains("already exists"), "{error}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    async fn database(path: &str) {
+        let store = super::super::connect(path).await.unwrap();
+        store.close().await;
+    }
+
+    /// The original gets a second name before the new file takes its path:
+    /// whichever step fails, the path names a whole database.
+    #[test]
+    fn the_path_names_a_database_at_every_step_of_the_swap() {
+        let (dir, path) = temp_db("steps");
+        let path = PathBuf::from(path);
+        let (tmp, backup) = (sibling(&path, "compact"), sibling(&path, "bak"));
+        std::fs::write(&path, "original").unwrap();
+
+        // No copy to put in place: the backup's name goes again.
+        assert!(swap(&path, &tmp, Some(&backup)).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        assert!(!backup.exists());
+
+        // A backup already there is never overwritten.
+        std::fs::write(&tmp, "copy").unwrap();
+        std::fs::write(&backup, "older").unwrap();
+        assert!(swap(&path, &tmp, Some(&backup)).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"older");
+
+        std::fs::remove_file(&backup).unwrap();
+        swap(&path, &tmp, Some(&backup)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"copy");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"original");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An older version could stop between its two renames; the daemon then
+    /// started on an empty database.
+    #[tokio::test]
+    async fn a_missing_database_with_its_backup_beside_it_is_not_created_anew() {
+        let (dir, path) = temp_db("lost");
+        database(&path).await;
+        for left in ["bak", "compact"] {
+            let left = format!("{path}.{left}");
+            std::fs::rename(&path, &left).unwrap();
+            let error = super::super::connect(&path).await.unwrap_err();
+            assert!(error.to_string().contains(&*left), "{error}");
+            assert!(!Path::new(&path).exists());
+            std::fs::rename(&left, &path).unwrap();
+        }
+        // The database there, a kept backup is no trouble.
+        std::fs::copy(&path, format!("{path}.bak")).unwrap();
+        database(&path).await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn compaction_follows_a_link_and_keeps_the_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (dir, path) = temp_db("link");
+        let link = dir.join("elsewhere").join("link.db");
+        std::fs::create_dir(dir.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink("../hora.db", &link).unwrap();
+        let link = link.to_str().unwrap();
+        // Dangling still: both spellings already agree.
+        assert_eq!(real_path(link), real_path(&path));
+        database(&path).await;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+        // One lock, whichever way the path is written.
+        let lock = lock_exclusive(link).unwrap().unwrap();
+        assert!(matches!(lock_exclusive(&path), Err(LockError::Busy(_))));
+        let store = super::super::connect(link).await.unwrap();
+        let done = vacuum_swap(&lock, store, link, true).await.unwrap();
+        assert!(Path::new(link).symlink_metadata().unwrap().is_symlink());
+        assert!(Path::new(&path).symlink_metadata().unwrap().is_file());
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640, "{mode:o}");
+        assert_eq!(done.backup, Some(sibling(&real_path(&path), "bak")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Whoever has the file open without the lock (a `sqlite3` shell, a
+    /// daemon that knows it under another name) would go on writing into the
+    /// replaced file.
+    #[tokio::test]
+    async fn compaction_refuses_a_database_open_elsewhere() {
+        let (dir, path) = temp_db("open");
+        let store = super::super::connect(&path).await.unwrap();
+        let other = super::super::connect(&path).await.unwrap();
+        let lock = lock_exclusive(&path).unwrap().unwrap();
+        let error = vacuum_swap(&lock, store, &path, true).await.unwrap_err();
+        assert!(error.to_string().contains("exclusively"), "{error:#}");
+        assert!(!sibling(&real_path(&path), "bak").exists());
+        assert!(!sibling(&real_path(&path), "compact").exists());
+
+        other.close().await;
+        let store = super::super::connect(&path).await.unwrap();
+        vacuum_swap(&lock, store, &path, false).await.unwrap();
+        // Nothing left over, and the daemon opens it in WAL mode as before.
+        let store = super::super::connect(&path).await.unwrap();
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(store.sqlx())
+            .await
+            .unwrap();
+        assert_eq!(mode, "wal");
+        store.close().await;
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["hora.db", "hora.db.lock"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A crash between the last two steps leaves the backup as a second name
+    /// of the database: the next run is not stopped by it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_backup_that_is_the_database_itself_is_made_again() {
+        let (dir, path) = temp_db("again");
+        let store = super::super::connect(&path).await.unwrap();
+        std::fs::hard_link(&path, format!("{path}.bak")).unwrap();
+        std::fs::write(format!("{path}.compact"), "half a copy").unwrap();
+        let lock = lock_exclusive(&path).unwrap().unwrap();
+        let done = vacuum_swap(&lock, store, &path, true).await.unwrap();
+        let backup = done.backup.unwrap();
+        assert!(backup.exists() && !same_file(&real_path(&path), &backup));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

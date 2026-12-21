@@ -73,6 +73,79 @@ pub fn remaining_minutes(
         - consumed_minutes(available, total, window_minutes)
 }
 
+/// Seconds of downtime spent over the `window_days` calendar days ending
+/// today, from the merged daily counts ([`crate::db::daily_all`], which reach
+/// back past the raw checks' retention). Each day spends its share of failed
+/// checks over the time it was watched: the whole day, except today (the part
+/// gone by) and the first day with data (what its checks amount to). Counted
+/// whole, a first failed check on a new monitor spent hours of budget nobody
+/// was down. The one computation behind the status page, the digest and the
+/// burn alert.
+#[must_use]
+pub fn spent_secs(
+    days: &[crate::db::DayRow],
+    window_days: u16,
+    interval_secs: u64,
+    now: i64,
+) -> i64 {
+    let day_of =
+        |secs| crate::clock::at(secs).map_or_default(|at| at.strftime("%Y-%m-%d").to_string());
+    let (cutoff, today) = (day_of(window_start(window_days, now)), day_of(now));
+    let interval = i64::try_from(interval_secs).unwrap_or(i64::MAX);
+    // ISO dates compare as text.
+    let in_window = || days.iter().filter(|row| row.day >= cutoff);
+    let first = in_window().map(|row| row.day.as_str()).min();
+    let mut spent = 0_i64;
+    for row in in_window() {
+        let total = row.up + row.down + row.degraded;
+        if total <= 0 {
+            continue;
+        }
+        let mut watched = if row.day == today {
+            now.rem_euclid(crate::SECONDS_PER_DAY)
+        } else {
+            crate::SECONDS_PER_DAY
+        };
+        if first == Some(row.day.as_str()) {
+            watched = watched.min(total.saturating_mul(interval));
+        }
+        spent += row.down.saturating_mul(watched) / total;
+    }
+    spent
+}
+
+/// Seconds of allowed downtime over the whole window: [`budget_minutes`] to
+/// the second, as a tight target over a short window allows less than a minute.
+#[must_use]
+pub fn allowed_secs(window_days: u16, slo_basis_points: u32) -> i64 {
+    i64::from(window_days)
+        * crate::SECONDS_PER_DAY
+        * i64::from(10_000 - slo_basis_points.min(9_999))
+        / 10_000
+}
+
+/// Error-budget minutes left, [`allowed_secs`] minus [`spent_secs`]: the figure
+/// of the status page. Negative once overspent.
+#[must_use]
+pub fn remaining_from_days(
+    days: &[crate::db::DayRow],
+    window_days: u16,
+    slo_basis_points: u32,
+    interval_secs: u64,
+    now: i64,
+) -> i64 {
+    (allowed_secs(window_days, slo_basis_points)
+        - spent_secs(days, window_days, interval_secs, now))
+    .div_euclid(60)
+}
+
+/// The first second of the `window_days` calendar days ending today.
+#[must_use]
+pub fn window_start(window_days: u16, now: i64) -> i64 {
+    let day = crate::SECONDS_PER_DAY;
+    (now.div_euclid(day) - (i64::from(window_days) - 1).max(0)) * day
+}
+
 /// Estimated seconds until the budget is exhausted at the current burn rate:
 /// downtime accrues at `burn × (1 - slo)` seconds per second, so the remaining
 /// budget divided by that rate. `None` when the burn is not positive (no
@@ -147,6 +220,32 @@ mod tests {
         assert_eq!(remaining_minutes(30, 9900, 9950, 10_000), 216);
         // 2% down is 864 minutes: 432 over.
         assert_eq!(remaining_minutes(30, 9900, 9800, 10_000), -432);
+    }
+
+    /// Two hours old, a check a minute, twelve of them failed: twelve minutes
+    /// spent out of 43, not a tenth of a day.
+    #[test]
+    fn a_young_monitor_spends_the_time_it_was_down() {
+        let now = 20_000 * crate::SECONDS_PER_DAY + 7_200;
+        let row = |secs: i64, up, down| crate::db::DayRow {
+            day: crate::clock::at(secs)
+                .unwrap()
+                .strftime("%Y-%m-%d")
+                .to_string(),
+            up,
+            down,
+            degraded: 0,
+        };
+        let days = [row(now, 108, 12)];
+        assert_eq!(spent_secs(&days, 30, 60, now), 720);
+        assert_eq!(remaining_from_days(&days, 30, 9990, 60, now), 31);
+        // An older day counts whole, one before the window not at all.
+        let days = [
+            row(now - 40 * crate::SECONDS_PER_DAY, 0, 1440),
+            row(now - 2 * crate::SECONDS_PER_DAY, 1440, 0),
+            row(now - crate::SECONDS_PER_DAY, 1430, 10),
+        ];
+        assert_eq!(spent_secs(&days, 30, 60, now), 600);
     }
 
     #[test]

@@ -124,7 +124,7 @@ carries the exact hour and average latency.
 
 ## Retention
 
-Closed incidents age out after a year, alongside the daily aggregates. Open
+Closed incidents age out a year after their end, alongside the daily aggregates. Open
 incidents are never pruned: they are still being displayed, and close on the
 next healthy tick. The incidents of a monitor removed from the config are
 kept for 7 days, in case it comes back (see

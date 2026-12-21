@@ -4,6 +4,73 @@ Version-specific notes when moving between Hora releases. The general
 procedure (pull the new image, recreate the container, history lives on the
 `hora-data` volume) is in the [upgrading guide](https://uplg.github.io/hora/upgrading/).
 
+## 0.14.0 → 0.15.0
+
+Two migrations run at the first start and take a moment only: columns on
+`incidents` (what was delivered, to whom) and an index. 0.14 cannot open the
+database afterwards: `hora backup` first if you may need to roll back. No
+recovery is sent for the outages that ended before the upgrade. One still going
+on during it is announced when it ends, except when it named a cause: it is
+then taken for folded into that cause's alert, so its end stays silent, and it
+is announced again if the cause is already back.
+
+**Before**, run `hora check` with the new binary. These are refused by it; the
+daemon starts anyway, with `hora-config` down and the entry handled as said:
+
+- an unknown key in a `[[channels]]` entry: the channel is not loaded, and a
+  monitor left without any alerts through the channels no monitor names (every
+  channel if there are none);
+- the same token for two roles: a group's is ignored, a `push_token` or
+  `listen_token` still works until you change it;
+- `retention_days = 0`: the default is used;
+- a `ping_url` that is not an http(s) URL: the peer is not pinged;
+- a `tcp` target on port 0: not loaded.
+
+`[monitors]`, `[channels]` or `[maintenance]` in single brackets instead of
+double refuse the whole file. `hora check --strict` has new warnings, about
+settings without effect.
+
+**The order**: restart the daemon on the new version before running the other
+`hora` commands, which no longer convert the database and say so. `hora
+compact` is the exception: it converts the database too (`--dry-run` does not),
+after which 0.14 cannot open it. If the
+database path is a symbolic link, stop the old daemon before `hora compact`:
+the lock is now beside the real file. On a database of tens of gigabytes, give
+the container's health check a generous start period.
+
+What changes without a key being set:
+
+- **Hora connects to a few public addresses** (1.1.1.1, 8.8.8.8, 86.54.11.100
+  and 2606:4700:4700::1111, port 443, nothing sent) once at start and after a
+  failed check, to tell its own loss of network from an outage. Without
+  internet access nothing else changes; `[connectivity] check = false` makes no
+  attempt at all. Deploy the binary before a config with that section.
+- **ntfy titles start with `[<health id>] `** on a node with Hora peers.
+  Update any filter that matched the start of the title.
+- **`witness_url` has a default only next to a `ping_token`.** Set it for a
+  peer without one that must still count in the quorum.
+- **Clear-text HTTP/2 (`h2c`) is refused.** Only a reverse proxy explicitly set
+  to it towards Hora is concerned (`reverse_proxy h2c://...` in Caddy,
+  `scheme=h2c` in Traefik): by default they use HTTP/1.1 there, and visitors
+  keep HTTP/2 or HTTP/3 with the proxy.
+- **DNS monitors no longer read `/etc/hosts` nor the search domains.** Write
+  the full name; watch a name of `/etc/hosts` with another kind.
+- **Certificates are read with proof of the key.** One too old for that (X.509
+  v1, RSA under 2048 bits) keeps its expiry watch, but a `cert_pin` on it is
+  reported as impossible to check.
+- **A stop may take up to a minute** while an alert is on its way out. Docker
+  kills after 10 s: `docker run --stop-timeout 60` or `stop_grace_period: 60s`
+  lets it leave; otherwise it goes out at the next start.
+- **`keyword_invert` fails on a body larger than `max_body_kb`**, and a `jq`
+  that multiplies a string fails the check.
+- **The heartbeat to peers and `heartbeat_url` stops when every channel is
+  disabled**: such a node cannot alert.
+- **A channel URL that answers 301, 302 or 303 fails.** Give its final
+  address.
+- **`peers` in `/api/summary` is empty without the operator token**, and feed
+  readers show the incidents once more: the entries' ids no longer depend on
+  the host name, and are this Hora's own.
+
 ## 0.13.1 → 0.14.0
 
 No migration. Two new optional keys, `gitea` and `forgejo` in a monitor's

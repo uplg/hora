@@ -49,9 +49,14 @@ impl Drop for Scratch {
 fn follow(path: &Path, how: Follow) -> Reloader {
     let (tx, rx) = mpsc::channel(8);
     let follower = Follower::new(path, tx, how);
-    let reloader = quick(Reloader::new(path, rx));
+    let reloader = quick(Reloader::new(path, rx, now(path)));
     tokio::spawn(follower.run());
     reloader
+}
+
+/// The text a daemon that just started runs on.
+fn now(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
 }
 
 fn quick(mut reloader: Reloader) -> Reloader {
@@ -92,6 +97,26 @@ async fn a_file_replaced_by_rename_is_reloaded_every_time() {
     // And the file that came by rename is followed when written in place.
     std::fs::write(&path, "five").unwrap();
     assert_eq!(change(&mut reloader).await, "five");
+}
+
+/// Edited between the load and the watches (a migration can take minutes):
+/// no notification ever comes for it, yet it is applied. A file left alone is
+/// not reported as changed.
+#[tokio::test]
+async fn an_edit_made_during_the_start_is_applied() {
+    let dir = Scratch::new("startup");
+    let path = dir.path("config.toml");
+    std::fs::write(&path, "one").unwrap();
+    let loaded = now(&path);
+    std::fs::write(&path, "two").unwrap();
+    let mut reloader = quick(start(&path, loaded));
+    assert_eq!(change(&mut reloader).await, "two");
+
+    let mut unchanged = quick(start(&path, "two".to_owned()));
+    // Long next to the wait of this very reloader, whatever it becomes.
+    let wait = unchanged.quiet * 8;
+    let quiet = tokio::time::timeout(wait, unchanged.next_change()).await;
+    assert!(quiet.is_err(), "nothing changed, nothing to apply");
 }
 
 /// Truncate-then-write, which is what `fs::write` (and `>` in a shell) does.
@@ -138,7 +163,7 @@ async fn a_sibling_files_writes_do_not_trigger_a_read() {
             let _ = seen_tx.send((event.paths.clone(), concerned));
         }
     });
-    let mut reloader = quick(Reloader::new(&path, rx));
+    let mut reloader = quick(Reloader::new(&path, rx, now(&path)));
     tokio::spawn(follower.run());
 
     for round in 0..20 {
@@ -240,7 +265,7 @@ async fn the_periodic_reread_finds_a_change_nothing_announced() {
         },
     );
     assert!(follower.watcher.is_none() && follower.watched.is_empty());
-    let mut reloader = quick(Reloader::new(&path, rx));
+    let mut reloader = quick(Reloader::new(&path, rx, now(&path)));
     tokio::spawn(follower.run());
 
     replace_by_rename(&path, "two");
@@ -262,14 +287,28 @@ fn ticking(path: &Path, trusted: bool) -> (Follower, mpsc::Receiver<()>) {
     (Follower::new(path, tx, how), rx)
 }
 
-/// How many requests arrive within `window`.
-async fn requests_within(rx: &mut mpsc::Receiver<()>, window: Duration) -> usize {
-    let deadline = Instant::now() + window;
-    let mut count = 0;
-    while let Ok(Some(())) = tokio::time::timeout_at(deadline, rx.recv()).await {
-        count += 1;
+/// Waits for more requests than one change's events make: it ticks.
+async fn ticks(rx: &mut mpsc::Receiver<()>) {
+    for _ in 0..12 {
+        tokio::time::timeout(PATIENCE, rx.recv())
+            .await
+            .expect("it ticks")
+            .expect("the follower runs");
     }
-    count
+}
+
+/// Waits until nothing was requested for a dozen ticks. However long the
+/// backend takes to deliver what happened before, that drains first; a
+/// follower that ticks never gets there.
+async fn goes_quiet(rx: &mut mpsc::Receiver<()>) {
+    let quiet = async {
+        while let Ok(request) = tokio::time::timeout(Duration::from_millis(600), rx.recv()).await {
+            request.expect("the follower runs");
+        }
+    };
+    tokio::time::timeout(PATIENCE, quiet)
+        .await
+        .expect("the ticks stop");
 }
 
 /// On a trusted filesystem with every watch in place, nothing ticks: an idle
@@ -284,13 +323,7 @@ async fn trusted_notifications_leave_the_periodic_reread_off() {
     let (follower, mut rx) = ticking(&path, true);
     assert!(!follower.rechecks());
     tokio::spawn(follower.run());
-    // A backend may still deliver the write that created the file (`FSEvents`
-    // replays it as several events): that drains first, then nothing ticks.
-    let _ = requests_within(&mut rx, Duration::from_millis(600)).await;
-    assert_eq!(
-        requests_within(&mut rx, Duration::from_millis(600)).await,
-        0
-    );
+    goes_quiet(&mut rx).await;
     std::fs::write(&path, "two").unwrap();
     tokio::time::timeout(PATIENCE, rx.recv())
         .await
@@ -299,7 +332,7 @@ async fn trusted_notifications_leave_the_periodic_reread_off() {
     let (follower, mut rx) = ticking(&path, false);
     assert!(follower.rechecks());
     tokio::spawn(follower.run());
-    assert!(requests_within(&mut rx, Duration::from_millis(600)).await >= 4);
+    ticks(&mut rx).await;
 }
 
 /// A directory that does not exist yet cannot be watched: until it does, the
@@ -314,13 +347,12 @@ async fn a_missing_watch_keeps_the_periodic_reread_on() {
     let (follower, mut rx) = ticking(&path, true);
     assert!(follower.incomplete && follower.rechecks());
     tokio::spawn(follower.run());
-    assert!(requests_within(&mut rx, Duration::from_millis(600)).await >= 4);
+    ticks(&mut rx).await;
 
     std::fs::create_dir(&sub).unwrap();
     std::fs::write(&path, "one").unwrap();
-    // The next tick places the watch; what was announced meanwhile drains.
-    let _ = requests_within(&mut rx, Duration::from_millis(600)).await;
-    assert!(requests_within(&mut rx, Duration::from_millis(600)).await <= 2);
+    // The next tick places the watch.
+    goes_quiet(&mut rx).await;
     std::fs::write(&path, "two").unwrap();
     tokio::time::timeout(PATIENCE, rx.recv())
         .await
@@ -337,7 +369,7 @@ async fn a_backend_error_turns_the_periodic_reread_on() {
     follower.failed.store(true, Ordering::Relaxed);
     assert!(follower.rechecks());
     tokio::spawn(follower.run());
-    assert!(requests_within(&mut rx, Duration::from_millis(600)).await >= 4);
+    ticks(&mut rx).await;
 }
 
 /// The follower stops, and its watcher with it, when the supervisor drops
@@ -359,7 +391,7 @@ async fn dropping_the_reloader_stops_the_follower() {
 /// A reloader fed by hand: the requests are the test's.
 fn by_hand(path: &Path) -> (mpsc::Sender<()>, Reloader) {
     let (tx, rx) = mpsc::channel(8);
-    (tx, quick(Reloader::new(path, rx)))
+    (tx, quick(Reloader::new(path, rx, now(path))))
 }
 
 #[tokio::test]
@@ -601,7 +633,7 @@ async fn a_release_swapped_above_the_config_is_announced_without_the_reread() {
     let (follower, mut rx) = ticking(&path, true);
     assert!(!follower.rechecks());
     tokio::spawn(follower.run());
-    let _ = requests_within(&mut rx, Duration::from_millis(600)).await;
+    goes_quiet(&mut rx).await;
 
     symlink("releases/2", real.join("current.next")).unwrap();
     std::fs::rename(real.join("current.next"), real.join("current")).unwrap();
@@ -611,7 +643,7 @@ async fn a_release_swapped_above_the_config_is_announced_without_the_reread() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "2");
 
     // The watch moved to the new release's directory.
-    let _ = requests_within(&mut rx, Duration::from_millis(600)).await;
+    goes_quiet(&mut rx).await;
     std::fs::write(real.join("releases/2/conf/config.toml"), "two").unwrap();
     tokio::time::timeout(PATIENCE, rx.recv())
         .await

@@ -20,6 +20,13 @@
 //!   when it has taken nothing of an answer for [`STALL`] - a client that
 //!   stopped reading - and when nothing has moved for [`IDLE`] after an
 //!   answer: an idle keep-alive connection.
+//! - **HTTP/1 only.** The deadlines read an answer into every write, which
+//!   HTTP/2 breaks: its PINGs and SETTINGS are answered whether or not a
+//!   request ever ends. `axum::serve` offers it in clear text as soon as any
+//!   dependency turns the feature on, with no way to say no; a connection
+//!   that opens with the HTTP/2 preface is therefore ended here
+//!   ([`Preface`]). Nothing Hora is made for speaks it: browsers use HTTP/2
+//!   over TLS only, which is the reverse proxy's side.
 
 use std::collections::HashMap;
 use std::io;
@@ -41,6 +48,8 @@ const FRESH: Duration = Duration::from_secs(30);
 /// the handlers' deadline (`hora_web`'s 30 s), which must answer first.
 const REQUEST: Duration = Duration::from_secs(60);
 const _: () = assert!(REQUEST.as_secs() > hora_web::REQUEST_TIMEOUT.as_secs());
+/// How soon after an answer the rest of its request's body is read.
+const LATE_BODY: Duration = Duration::from_millis(100);
 /// An answer the client takes no byte of: each one holds its buffers, the
 /// kernel's and ours, for as long as it is kept.
 const STALL: Duration = Duration::from_secs(30);
@@ -343,6 +352,44 @@ impl Listener for Guarded {
     }
 }
 
+/// How an HTTP/2 connection in clear text begins. Its first line is enough:
+/// no HTTP/1 request has that version, nor `PRI` for a method.
+const HTTP2_PREFACE: &[u8] = b"PRI * HTTP/2.0";
+
+/// The first bytes of a connection, held against [`HTTP2_PREFACE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Preface {
+    /// As many bytes of it as this have arrived, and nothing else.
+    Matching(usize),
+    /// It began otherwise: HTTP/1.
+    Absent,
+    /// It is one.
+    Http2,
+}
+
+impl Preface {
+    /// The verdict once `bytes` have arrived too.
+    fn after(self, bytes: &[u8]) -> Self {
+        let mut state = self;
+        for &byte in bytes {
+            state = match state {
+                // The HTTP parser skips blank lines before a request, and
+                // would find the preface behind them.
+                Self::Matching(0) if matches!(byte, b'\r' | b'\n') => state,
+                Self::Matching(seen) if HTTP2_PREFACE.get(seen) == Some(&byte) => {
+                    if seen + 1 == HTTP2_PREFACE.len() {
+                        return Self::Http2;
+                    }
+                    Self::Matching(seen + 1)
+                }
+                Self::Matching(_) => return Self::Absent,
+                Self::Absent | Self::Http2 => return state,
+            };
+        }
+        state
+    }
+}
+
 /// One accepted connection: its slot, held until it closes, and the deadline
 /// of whatever it is doing now.
 pub(crate) struct Connection<S> {
@@ -358,8 +405,12 @@ pub(crate) struct Connection<S> {
     timer: Pin<Box<Sleep>>,
     /// A request has begun arriving and its answer has not begun leaving.
     receiving: bool,
+    /// When the last answer went out, until something is read after it.
+    answered: Option<Instant>,
     /// A write is waiting for the client to read.
     stalled: bool,
+    /// Whether it opened with the HTTP/2 preface.
+    preface: Preface,
 }
 
 impl<S> Connection<S> {
@@ -372,13 +423,22 @@ impl<S> Connection<S> {
             deadline,
             timer: Box::pin(tokio::time::sleep_until(deadline)),
             receiving: false,
+            answered: None,
             stalled: false,
+            preface: Preface::Matching(0),
         }
     }
 
     /// Bytes arrived: a request is on its way in, and has [`REQUEST`] to be
-    /// answered. More bytes of the same request do not extend it.
+    /// answered. More bytes of the same request do not extend it. The first ones
+    /// right after an answer may be the rest of the request it was for (a body
+    /// nobody read): they start nothing, and the connection keeps the [`IDLE`]
+    /// the answer bought.
     fn received(&mut self) {
+        let answered = self.answered.take();
+        if answered.is_some_and(|at| at.elapsed() < LATE_BODY) {
+            return;
+        }
         if !self.receiving {
             self.receiving = true;
             self.deadline = Instant::now() + REQUEST;
@@ -388,6 +448,7 @@ impl<S> Connection<S> {
     /// Bytes left: the answer is under way, and each write buys [`IDLE`].
     fn sent(&mut self) {
         self.receiving = false;
+        self.answered = Some(Instant::now());
         self.stalled = false;
         self.deadline = Instant::now() + IDLE;
     }
@@ -423,11 +484,20 @@ impl<S: AsyncRead + Unpin> AsyncRead for Connection<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if self.preface == Preface::Http2 {
+            return Poll::Ready(Ok(()));
+        }
         let before = buf.filled().len();
         match Pin::new(&mut self.stream).poll_read(cx, buf) {
             Poll::Ready(Ok(())) => {
                 if buf.filled().len() > before {
                     self.received();
+                    self.preface = self.preface.after(&buf.filled()[before..]);
+                    if self.preface == Preface::Http2 {
+                        // Read as the end of the stream: hyper never sees the
+                        // preface, and closes.
+                        buf.set_filled(before);
+                    }
                 }
                 Poll::Ready(Ok(()))
             }
@@ -728,6 +798,39 @@ mod tests {
         (Connection::new(server, None), client)
     }
 
+    /// The preface ends the connection however it is cut up, and nothing
+    /// that is not one is mistaken for it.
+    #[tokio::test]
+    async fn the_http2_preface_reads_as_the_end_of_the_stream() {
+        for opening in [
+            &[&b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..]][..],
+            &[b"PRI * HT", b"TP/2.0\r\n\r\nSM\r\n\r\n"],
+            &[b"\r\n\r\nPRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"],
+        ] {
+            let (mut connection, mut client) = piped();
+            let mut read = Vec::new();
+            for part in opening {
+                client.write_all(part).await.expect("write");
+                connection.read_buf(&mut read).await.expect("read");
+            }
+            assert!(!read.ends_with(b"\r\n\r\n"), "{read:?}");
+            // And it stays ended, whatever else arrives.
+            client.write_all(b"more").await.expect("write");
+            assert_eq!(connection.read_buf(&mut read).await.expect("read"), 0);
+        }
+        for request in [
+            &b"GET / HTTP/1.1\r\n\r\n"[..],
+            b"PRI /x HTTP/1.1\r\n\r\n",
+            b"POST /PRI HTTP/1.1\r\n\r\nPRI * HTTP/2.0\r\n",
+        ] {
+            let (mut connection, mut client) = piped();
+            client.write_all(request).await.expect("write");
+            let mut read = Vec::new();
+            connection.read_buf(&mut read).await.expect("read");
+            assert_eq!(read, request);
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_silent_connection_is_closed() {
         let (mut connection, _client) = piped();
@@ -793,6 +896,30 @@ mod tests {
             .await
             .expect_err("an unanswered request stalls");
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(started.elapsed(), REQUEST);
+    }
+
+    /// The end of a body nobody read is not the next request: that one has its
+    /// own deadline, and the connection its idle time until then.
+    #[tokio::test(start_paused = true)]
+    async fn the_rest_of_an_answered_request_starts_no_deadline() {
+        let (mut connection, mut client) = piped();
+        let mut buffer = [0u8; 4];
+        client.write_all(b"head").await.expect("write");
+        connection.read_exact(&mut buffer).await.expect("read");
+        connection.write_all(b"401 ").await.expect("answer");
+        client.write_all(b"body").await.expect("write");
+        connection.read_exact(&mut buffer).await.expect("read");
+
+        let quiet = tokio::time::timeout(REQUEST + Duration::from_secs(30), async {
+            connection.read(&mut buffer).await
+        })
+        .await;
+        assert!(quiet.is_err(), "closed on the late body's account");
+        client.write_all(b"next").await.expect("write");
+        connection.read_exact(&mut buffer).await.expect("read");
+        let started = Instant::now();
+        connection.read(&mut buffer).await.expect_err("stalls");
         assert_eq!(started.elapsed(), REQUEST);
     }
 

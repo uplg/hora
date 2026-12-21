@@ -31,7 +31,8 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::warn;
 
-use crate::config::{Config, MonitorKind, SELF_MONITOR_ID};
+use crate::config::{Config, Monitor, MonitorKind, SELF_MONITOR_ID};
+use crate::connectivity::{self, Connectivity};
 use crate::db::{self, Store};
 use crate::status::CheckStatus;
 
@@ -121,12 +122,29 @@ pub(crate) struct Observed {
     pub(crate) coalescer_dead: bool,
     /// Checks were skipped lately for lack of descriptors or memory.
     pub(crate) probes_starved: bool,
+    /// Since when this host has been offline.
+    pub(crate) offline_since: Option<i64>,
 }
 
 /// Whether the self-check watches `monitor`'s checks: push monitors (the
 /// built-ins among them) watch their own deadline.
-fn watched(monitor: &crate::config::Monitor) -> bool {
+fn watched(monitor: &Monitor) -> bool {
     !matches!(monitor.spec, MonitorKind::Push(_))
+}
+
+/// The longest one check of `monitor` may take: every attempt running into
+/// its timeout (on both address families when it probes both), with the pause
+/// between attempts.
+pub(crate) fn longest_check_secs(monitor: &Monitor) -> u64 {
+    let retries = match &monitor.spec {
+        MonitorKind::Push(_) | MonitorKind::Mqtt(_) => return 0,
+        MonitorKind::Exec(_) => 0,
+        _ => u64::from(monitor.probe_retries()),
+    };
+    let attempt = monitor
+        .timeout_secs
+        .saturating_mul(1 + u64::from(monitor.dual_stack()));
+    attempt.saturating_mul(retries + 1).saturating_add(retries)
 }
 
 /// Everything wrong right now, in a fixed order.
@@ -144,13 +162,20 @@ pub(crate) fn findings(config: &Config, seen: &Observed, now: i64) -> Vec<String
             "checks are being skipped: this host is out of file descriptors or memory".to_owned(),
         );
     }
+    if let Some(since) = seen.offline_since {
+        found.push(format!(
+            "this host has been offline since {}: checks of what is on the internet are skipped",
+            crate::fmt::utc(since)
+        ));
+    }
     for task in &seen.deaths {
         found.push(format!(
             "{task} task stopped within the last hour (restarted)"
         ));
     }
     for monitor in config.monitors.iter().filter(|monitor| watched(monitor)) {
-        let period = monitor.interval_secs.max(monitor.timeout_secs);
+        // Nothing is recorded before the last retry is over.
+        let period = monitor.interval_secs.max(longest_check_secs(monitor));
         let allowed = i64::try_from(period.saturating_mul(STALE_PERIODS) + STALE_SLACK_SECS)
             .unwrap_or(i64::MAX);
         let since = seen
@@ -197,23 +222,33 @@ pub fn spawn(
     store: Store,
     config: watch::Receiver<Arc<Config>>,
     health: Arc<SelfHealth>,
+    connectivity: Arc<Connectivity>,
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut first_seen: HashMap<String, i64> = HashMap::new();
         let mut recorded: Option<(CheckStatus, String, i64)> = None;
         let mut looked: Option<i64> = None;
+        // At once when the network returns too: read a minute late, "this host is
+        // offline" would be sent once it no longer is.
+        let mut flips = connectivity.flips();
         loop {
             let snapshot = config.borrow().clone();
             let now = jiff::Timestamp::now().as_second();
-            // Late itself: every monitor gets the grace of a new one again,
-            // instead of an alert for each on waking up.
-            if slept(looked.replace(now), now) {
+            // Late itself, or offline since the last look (checks are skipped
+            // then): every monitor gets the grace of a new one again, instead
+            // of an alert for each on waking up.
+            let previous = looked.replace(now);
+            if slept(previous, now) || connectivity.offline_after(previous.unwrap_or(now)) {
                 for seen in first_seen.values_mut() {
                     *seen = now;
                 }
             }
-            let seen = observe(&store, &snapshot, &health, &mut first_seen, now).await;
+            let mut seen = observe(&store, &snapshot, &health, &mut first_seen, now).await;
+            // A blip is no news.
+            seen.offline_since = connectivity
+                .offline_since()
+                .filter(|since| now.saturating_sub(*since) >= connectivity::TOLD_FROM_SECS);
             let (status, message) = state(&findings(&snapshot, &seen, now));
             let due = recorded.as_ref().is_none_or(|(was, said, at)| {
                 *was != status || *said != message || now - at >= REFRESH_SECS
@@ -226,6 +261,7 @@ pub fn spawn(
             }
             tokio::select! {
                 () = tokio::time::sleep(CHECK_EVERY) => {}
+                _ = flips.changed() => {}
                 _ = shutdown.changed() => break,
             }
         }
@@ -266,6 +302,7 @@ async fn observe(
         deaths: health.recent_deaths(now),
         coalescer_dead: health.cannot_deliver(),
         probes_starved: crate::probe::local::recent(now),
+        offline_since: None,
     }
 }
 
@@ -311,6 +348,15 @@ mod tests {
     }
 
     #[test]
+    fn an_offline_host_is_a_finding() {
+        let mut seen = seen(&[("web", NOW)], NOW);
+        seen.offline_since = Some(NOW - 600);
+        let found = findings(&config(), &seen, NOW);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].starts_with("this host has been offline since"));
+    }
+
+    #[test]
     fn a_healthy_node_has_no_findings() {
         let observed = seen(&[("web", NOW - 30)], NOW - 3600);
         let found = findings(&config(), &observed, NOW);
@@ -330,6 +376,31 @@ mod tests {
         assert_eq!(state(&found).0, CheckStatus::Down);
         let found = findings(&config(), &seen(&[("web", NOW - 240)], NOW - 3600), NOW);
         assert_eq!(found, Vec::<String>::new(), "on the bound is in time");
+    }
+
+    /// A failing target is probed through every retry before its check is
+    /// recorded: slow, not stopped.
+    #[test]
+    fn a_monitor_still_retrying_is_not_reported() {
+        let config = crate::config::parse(
+            r#"
+            [page]
+            [server]
+            [[monitors]]
+            id = "slow"
+            name = "Slow"
+            target = "https://example.com"
+            interval_secs = 10
+            timeout_secs = 30
+            probe_retries = 5
+            "#,
+        )
+        .unwrap();
+        // Six attempts of 30 s and five pauses.
+        assert_eq!(longest_check_secs(&config.monitors[0]), 185);
+        let stale = |ago| findings(&config, &seen(&[("slow", NOW - ago)], NOW - 7200), NOW);
+        assert_eq!(stale(3 * 185 + 60), Vec::<String>::new());
+        assert_eq!(stale(3 * 185 + 61).len(), 1);
     }
 
     #[test]
@@ -427,7 +498,13 @@ mod spawn_tests {
         health.coalescer_died();
         let (_tx, rx) = watch::channel(config);
         let (stop, stopped) = watch::channel(false);
-        let task = spawn(store.clone(), rx, health, stopped);
+        let task = spawn(
+            store.clone(),
+            rx.clone(),
+            health,
+            Connectivity::online(rx, store.clone()),
+            stopped,
+        );
         let beat = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let Some(beat) = db::last_heartbeat(&store, SELF_MONITOR_ID).await.unwrap() {

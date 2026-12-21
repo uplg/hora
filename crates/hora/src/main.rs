@@ -6,11 +6,26 @@
 //! Plain `hora` runs the monitor ([`serve()`]); anything else is a one-shot
 //! subcommand (the [`cli`] module), dispatched here.
 
+/// `println!` for the subcommands, in place of the standard one, which panics
+/// when the reader is gone (`hora incidents | head -1`): see [`cli::print`].
+/// Declared before the modules, whose every `println!` is then this one.
+macro_rules! println {
+    () => { $crate::cli::print(std::format_args!("\n")) };
+    ($($arg:tt)*) => {
+        $crate::cli::print(std::format_args!("{}\n", std::format_args!($($arg)*)))
+    };
+}
+/// `print!`, the same way.
+macro_rules! print {
+    ($($arg:tt)*) => { $crate::cli::print(std::format_args!($($arg)*)) };
+}
+
 mod cli;
 mod listener;
 mod serve;
 mod top;
 
+use std::ffi::OsString;
 use std::process::ExitCode;
 
 use cli::{CliError, usage};
@@ -18,7 +33,10 @@ use serve::{init_tracing, serve};
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().collect();
+    let args = match arguments(std::env::args_os()) {
+        Ok(args) => args,
+        Err(err) => return err.report(),
+    };
     // Plain `hora` (no arguments) starts the monitor; anything else is a
     // one-shot subcommand. Either way the outcome comes back here instead of a
     // `process::exit` deep inside, so destructors run (the SQLite pool closes,
@@ -33,6 +51,16 @@ async fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => err.report(),
     }
+}
+
+/// The arguments as text. `std::env::args` panics on one that is not Unicode;
+/// here it is an error like any other bad argument.
+fn arguments(raw: impl Iterator<Item = OsString>) -> Result<Vec<String>, CliError> {
+    raw.map(|arg| {
+        arg.into_string()
+            .map_err(|arg| usage(format!("Argument {} is not valid UTF-8.", arg.display())))
+    })
+    .collect()
 }
 
 /// Dispatch a CLI subcommand (`args[1]`; the caller checked it exists).
@@ -96,5 +124,22 @@ async fn run_subcommand(args: &[String]) -> Result<(), CliError> {
         unknown => Err(usage(format!(
             "Unknown command: {unknown}\nRun 'hora --help' for usage information."
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn an_argument_that_is_not_unicode_is_a_usage_error() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let bad = OsString::from_vec(vec![b'a', 0xff]);
+        let result = arguments(["hora".into(), bad].into_iter());
+        assert!(matches!(result, Err(CliError::Usage(_))), "{result:?}");
+        let fine = arguments(["hora".into(), "check".into()].into_iter());
+        assert_eq!(fine.expect("text"), ["hora", "check"]);
     }
 }

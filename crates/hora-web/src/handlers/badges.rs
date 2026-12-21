@@ -2,6 +2,7 @@
 
 use crate::badge::{Style, badge};
 use axum::extract::{Path, Query, State};
+use axum::http::header;
 use axum::response::IntoResponse;
 use serde::Deserialize;
 
@@ -47,7 +48,15 @@ pub(crate) async fn heatmap_svg(
             Ok::<_, hora_core::db::Error>(crate::heatmap::render(&cells, now, &monitor.name, true))
         })
         .await?;
-    Ok(svg_response(svg.as_ref().clone()))
+    // Opened on its own, the image is a document: under the pages' policy its
+    // dark theme (its own `<style>`) was refused. Nothing else may load.
+    Ok((
+        [(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+        )],
+        svg_response(svg.as_ref().clone()),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -79,14 +88,15 @@ pub(crate) async fn status_badge(
     Query(params): Query<BadgeParams>,
 ) -> Result<impl IntoResponse, AppError> {
     // Badges are embeddable and unauthenticated: a private monitor's badge is
-    // a 404, not a leak. They answer from two indexed single-monitor reads
+    // a 404, not a leak. They answer from a few indexed single-monitor reads
     // (milliseconds) rather than the page summary - a badge on a README must
     // not pay for, or wait on, a full status-page rebuild.
     let config = state.config.borrow().clone();
     badge_monitor(&config, &id)?;
     let threshold = i64::from(config.fail_threshold(&id));
     let recent = db::recent_checks(&state.store, &id, threshold).await?;
-    let status = db::derive_status(&recent, threshold).as_str();
+    let incident_open = db::find_open_incident(&state.store, &id).await?.is_some();
+    let status = db::derive_confirmed_status(&recent, threshold, incident_open).as_str();
     Ok(svg_response(badge(
         "status",
         status,

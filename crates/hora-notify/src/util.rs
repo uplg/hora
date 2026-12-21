@@ -1,8 +1,9 @@
 //! Shared helpers for the built-in notifiers.
 
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use reqwest::{Client, RequestBuilder};
+use reqwest::{Client, RequestBuilder, StatusCode, Url};
 use serde::Serialize;
 use tracing::warn;
 
@@ -40,12 +41,36 @@ pub fn human_duration(secs: u64) -> String {
     }
 }
 
-/// What a channel's length limit counts: characters (most APIs) or UTF-8
-/// bytes (ntfy, which turns a longer body into an attachment).
+/// An id no other notification of any node shares in practice: wall-clock
+/// nanoseconds plus a process-wide counter, so two events rendered in the same
+/// instant never collide.
+pub(crate) fn unique_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+    format!("hora-{nanos}-{}", COUNTER.fetch_add(1, Ordering::Relaxed))
+}
+
+/// What a channel's length limit counts: characters (most APIs), UTF-8 bytes
+/// (ntfy, which turns a longer body into an attachment) or UTF-16 code units
+/// (Telegram, for which an emoji is two).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Unit {
     Chars,
     Bytes,
+    Utf16,
+}
+
+impl Unit {
+    /// What one character costs.
+    fn cost(self, ch: char) -> usize {
+        match self {
+            Self::Chars => 1,
+            Self::Bytes => ch.len_utf8(),
+            Self::Utf16 => ch.len_utf16(),
+        }
+    }
 }
 
 /// The length of `text` in `unit`.
@@ -53,6 +78,7 @@ pub(crate) fn measure(text: &str, unit: Unit) -> usize {
     match unit {
         Unit::Chars => text.chars().count(),
         Unit::Bytes => text.len(),
+        Unit::Utf16 => text.encode_utf16().count(),
     }
 }
 
@@ -66,10 +92,7 @@ pub(crate) fn truncate(text: &str, max: usize, unit: Unit) -> String {
     if measure(text, unit) <= max {
         return text.to_owned();
     }
-    let ellipsis = match unit {
-        Unit::Chars => 1,
-        Unit::Bytes => ELLIPSIS.len_utf8(),
-    };
+    let ellipsis = unit.cost(ELLIPSIS);
     let (room, mark) = if max >= ellipsis {
         (max - ellipsis, true)
     } else {
@@ -78,10 +101,7 @@ pub(crate) fn truncate(text: &str, max: usize, unit: Unit) -> String {
     let mut used = 0;
     let mut out = String::with_capacity(room.min(text.len()) + 3);
     for ch in text.chars() {
-        let cost = match unit {
-            Unit::Chars => 1,
-            Unit::Bytes => ch.len_utf8(),
-        };
+        let cost = unit.cost(ch);
         if used + cost > room {
             break;
         }
@@ -112,7 +132,8 @@ impl std::fmt::Display for PayloadRejected {
 
 impl std::error::Error for PayloadRejected {}
 
-/// Marker error for a notification the API kept answering 429 to. Like
+/// Marker error for a notification the API refused for being one too many
+/// (429, and the 402 of Free Mobile). Like
 /// [`PayloadRejected`], the channel itself is alive - it is asking us to slow
 /// down, typically while many monitors go down at once - so the dispatcher
 /// does not count it toward the channel's failure streak. Still logged and
@@ -134,14 +155,14 @@ pub(crate) fn spares_health(err: &anyhow::Error) -> bool {
     err.is::<PayloadRejected>() || err.is::<RateLimited>()
 }
 
-/// The longest a `Retry-After` is honoured for. An outage alert must still go
-/// out promptly, and the whole delivery has to fit the dispatcher's
-/// per-channel deadline.
-const RETRY_AFTER_CAP: Duration = Duration::from_secs(5);
+/// The longest a delivery waits, over all its attempts, for the `Retry-After`
+/// of its rate limits: what the dispatcher's per-channel deadline (20 s)
+/// leaves once the requests themselves are counted.
+const RETRY_AFTER_BUDGET: Duration = Duration::from_secs(15);
 
 /// The wait a 429 asks for: its `Retry-After` in whole seconds (the form the
-/// chat APIs send), capped at [`RETRY_AFTER_CAP`]. `None` when the header is
-/// absent or in another form, which falls back to the short backoff.
+/// chat APIs send). `None` when the header is absent or in another form,
+/// which falls back to the short backoff.
 fn retry_after(response: &reqwest::Response) -> Option<Duration> {
     let seconds: u64 = response
         .headers()
@@ -151,12 +172,11 @@ fn retry_after(response: &reqwest::Response) -> Option<Duration> {
         .trim()
         .parse()
         .ok()?;
-    Some(Duration::from_secs(seconds).min(RETRY_AFTER_CAP))
+    Some(Duration::from_secs(seconds))
 }
 
-/// Delivery attempts: the initial send plus two retries. The caller marks the
-/// alert as sent regardless of the outcome, so a transient blip here would
-/// otherwise silently drop the notification.
+/// Delivery attempts: the initial send plus two retries, so a transient blip
+/// does not drop the notification.
 const MAX_ATTEMPTS: u32 = 3;
 
 /// Send a request and log (never panic) on failure. `build` produces a fresh
@@ -166,9 +186,12 @@ const MAX_ATTEMPTS: u32 = 3;
 /// is logged (it usually says *why*, e.g. "chat not found").
 ///
 /// Transient failures (a network error, an HTTP 5xx, or 429) are retried with a
-/// short backoff; a 429 that carries `Retry-After` waits that long instead
-/// (capped). Client errors (4xx other than 429) are permanent, so they are
-/// reported immediately without retrying. Every notifier goes through here, so
+/// short backoff; a 429 that carries `Retry-After` waits that long instead, or
+/// gives up at once when that is longer than a delivery may take: asking again
+/// sooner only burns the attempts, and some APIs lengthen the wait for it.
+/// Client errors (4xx other than 429) are permanent, so they are
+/// reported immediately without retrying, and so is a redirect the client did
+/// not follow. Every notifier goes through here, so
 /// they all share one retry and redaction policy.
 /// The failure is both logged here (one policy for the daemon, which fires and
 /// forgets) and returned, so a caller that *does* care - `hora test-alert`'s
@@ -181,31 +204,63 @@ pub(crate) async fn send_retrying<F>(
 where
     F: Fn() -> RequestBuilder,
 {
+    send_retrying_quota(build, channel, secrets, None).await
+}
+
+/// [`send_retrying`] for an API that says "too many messages" with a status of
+/// its own, `quota`: reported as the rate limit it is, and not retried - it
+/// names no wait, and lasts longer than a backoff.
+pub(crate) async fn send_retrying_quota<F>(
+    build: F,
+    channel: &str,
+    secrets: &[&str],
+    quota: Option<StatusCode>,
+) -> anyhow::Result<()>
+where
+    F: Fn() -> RequestBuilder,
+{
+    let secrets = secret_forms(secrets);
+    let mut budget = RETRY_AFTER_BUDGET;
     for attempt in 1..=MAX_ATTEMPTS {
         match build().send().await {
             Ok(response) if response.status().is_success() => return Ok(()),
             Ok(response) => {
                 let status = response.status();
-                let transient =
-                    status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
-                let throttled = status == reqwest::StatusCode::TOO_MANY_REQUESTS;
-                if transient && attempt < MAX_ATTEMPTS {
-                    // A rate limit names its own wait; retrying sooner only
-                    // burns the remaining attempts against the same limit.
-                    match retry_after(&response).filter(|_| throttled) {
-                        Some(wait) => tokio::time::sleep(wait).await,
-                        None => backoff(attempt).await,
+                let throttled = status == StatusCode::TOO_MANY_REQUESTS;
+                let wait = retry_after(&response).filter(|_| throttled);
+                if (status.is_server_error() || throttled) && attempt < MAX_ATTEMPTS {
+                    match wait {
+                        None => {
+                            backoff(attempt).await;
+                            continue;
+                        }
+                        Some(wait) if wait <= budget => {
+                            budget -= wait;
+                            tokio::time::sleep(wait).await;
+                            continue;
+                        }
+                        // Out of reach: reported below, with the wait.
+                        Some(_) => {}
                     }
-                    continue;
                 }
-                let body = rejection_body(response).await;
-                let detail = redact(&snippet(&body), secrets);
-                warn!("{channel} rejected the notification (HTTP {status}): {detail}");
-                let message = format!("rejected (HTTP {status}): {detail}");
+                let message = if let Some(place) = redirect_target(&response) {
+                    format!(
+                        "redirected (HTTP {status}) to {}, which is not followed: set the \
+                         channel's URL to the new address",
+                        redact(&place, &secrets)
+                    )
+                } else {
+                    let asked = wait.map_or_else(String::new, |wait| {
+                        format!(", retry after {}", human_duration(wait.as_secs()))
+                    });
+                    let detail = rejection_detail(&rejection_body(response).await, &secrets);
+                    format!("rejected (HTTP {status}{asked}): {detail}")
+                };
+                warn!("{channel} did not take the notification: {message}");
                 if payload_rejected(status) {
                     return Err(PayloadRejected(message).into());
                 }
-                if throttled {
+                if throttled || quota == Some(status) {
                     return Err(RateLimited(message).into());
                 }
                 anyhow::bail!(message);
@@ -215,13 +270,55 @@ where
                     backoff(attempt).await;
                     continue;
                 }
-                let detail = redact(&err.to_string(), secrets);
+                let detail = redact(&error_chain(err), &secrets);
                 warn!("{channel} request failed after {attempt} attempts: {detail}");
                 anyhow::bail!("request failed after {attempt} attempts: {detail}");
             }
         }
     }
     unreachable!("every iteration either returns, bails or continues within MAX_ATTEMPTS")
+}
+
+/// A transport error with what is behind it (`... : dns error: ...`,
+/// `... : Connection refused`): the outermost message alone only says that the
+/// request failed. Without the URL, which carries the secret of most channels.
+fn error_chain(err: reqwest::Error) -> String {
+    let err = err.without_url();
+    let mut out = err.to_string();
+    let mut cause = std::error::Error::source(&err);
+    while let Some(inner) = cause {
+        let text = inner.to_string();
+        // Some wrappers repeat their cause's message as their own.
+        if !out.ends_with(&text) {
+            out.push_str(": ");
+            out.push_str(&text);
+        }
+        cause = inner.source();
+    }
+    out
+}
+
+/// Where an unfollowed redirect leads, for the operator to correct the
+/// channel's URL: the server's origin, and how the path compares with the one
+/// asked - never the path itself, which for most channels is the secret (and
+/// comes back slightly changed, where redaction would miss it).
+fn redirect_target(response: &reqwest::Response) -> Option<String> {
+    if !response.status().is_redirection() {
+        return None;
+    }
+    let location = response.headers().get(reqwest::header::LOCATION)?;
+    let asked = response.url();
+    let next = asked.join(location.to_str().ok()?).ok()?;
+    let path = if next.path() == asked.path() {
+        "same path"
+    } else if next.path().strip_suffix('/') == Some(asked.path()) {
+        "same path with a trailing slash"
+    } else if asked.path().strip_suffix('/') == Some(next.path()) {
+        "same path without its trailing slash"
+    } else {
+        "another path"
+    };
+    Some(format!("{} ({path})", next.origin().ascii_serialization()))
 }
 
 /// How much of a rejection's body is read: the log line shows 200 characters
@@ -272,26 +369,96 @@ async fn backoff(attempt: u32) {
     tokio::time::sleep(Duration::from_millis(ms)).await;
 }
 
-/// Strip every secret from `text` - raw, and in the two percent-encoded forms
-/// a URL serializer may have written it in (strict RFC 3986 `%XX`, and
-/// form-urlencoding where space is `+`), since an error that echoes a URL
-/// echoes the *encoded* secret, not the one the operator typed. Empty secrets
-/// are skipped (a `str::replace("", …)` would otherwise splice the replacement
-/// between every character).
-fn redact(text: &str, secrets: &[&str]) -> String {
-    let mut out = text.to_owned();
-    for secret in secrets {
-        if secret.is_empty() {
-            continue;
-        }
-        out = out.replace(secret, "<redacted>");
-        for encoded in [percent_encode(secret, false), percent_encode(secret, true)] {
-            if encoded != *secret {
-                out = out.replace(&encoded, "<redacted>");
+/// Path segments and query values at least this long are taken for secrets on
+/// their own: shorter ones (`hooks`, `v1`) are words an error may well use.
+const SECRET_PART_MIN: usize = 10;
+
+/// Every spelling of `secrets` that a response or an error may echo, longest
+/// first so that a secret inside a longer one never breaks it up:
+///
+/// - as configured, and in the two percent-encoded forms a URL serializer may
+///   have written it in (strict RFC 3986 `%XX`, and form-urlencoding where
+///   space is `+`);
+/// - for a URL, as the client normalised it (host in lower case, spaces
+///   encoded, userinfo gone), its path and query alone - servers name the
+///   path they refuse - and the long parts of both;
+/// - each of those with `\/` for `/`, as some JSON encoders write it.
+///
+/// Empty secrets are skipped (a `str::replace("", ...)` would splice the
+/// replacement between every character).
+fn secret_forms(secrets: &[&str]) -> Vec<String> {
+    let mut forms = Vec::new();
+    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+        forms.push((*secret).to_owned());
+        forms.push(percent_encode(secret));
+        forms.push(percent_encode_as(secret, true));
+        if let Ok(mut url) = Url::parse(secret)
+            && url.has_host()
+        {
+            forms.push(url.as_str().to_owned());
+            if let Some(password) = url.password() {
+                forms.push(password.to_owned());
             }
+            if url.username().len() >= SECRET_PART_MIN {
+                forms.push(url.username().to_owned());
+            }
+            // Cannot fail on a URL with a host.
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            forms.push(url.as_str().to_owned());
+            if url.path().len() > 1 {
+                forms.push(url.path().to_owned());
+            }
+            if let Some(query) = url.query() {
+                forms.push(format!("{}?{query}", url.path()));
+                forms.push(query.to_owned());
+            }
+            let parts = url
+                .path()
+                .split('/')
+                .map(str::to_owned)
+                .chain(url.query_pairs().map(|(_, value)| value.into_owned()));
+            forms.extend(parts.filter(|part| part.len() >= SECRET_PART_MIN));
         }
     }
-    out
+    let escaped: Vec<String> = forms
+        .iter()
+        .filter(|form| form.contains('/'))
+        .map(|form| form.replace('/', "\\/"))
+        .collect();
+    forms.extend(escaped);
+    forms.retain(|form| !form.is_empty());
+    forms.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    forms.dedup();
+    forms
+}
+
+/// Strip every secret from `text`, given all their spellings (see
+/// [`secret_forms`]).
+fn redact(text: &str, forms: &[String]) -> String {
+    forms.iter().fold(text.to_owned(), |out, form| {
+        out.replace(form.as_str(), "<redacted>")
+    })
+}
+
+/// What is logged of a rejection's body: redacted first and shortened after,
+/// or a cut through a secret would leave its beginning unrecognised. A body
+/// that was itself cut at [`REJECTION_BODY_MAX`] loses as much of its end as a
+/// secret could be hiding in, for the same reason.
+fn rejection_detail(body: &str, forms: &[String]) -> String {
+    let mut body = body;
+    if body.len() >= REJECTION_BODY_MAX {
+        let longest = forms.first().map_or(0, String::len);
+        body = &body[..body.floor_char_boundary(body.len().saturating_sub(longest))];
+    }
+    snippet(&redact(body, forms))
+}
+
+/// Percent-encode `value` for a URL component (RFC 3986): every byte outside
+/// the unreserved set becomes `%XX`, uppercase hex.
+#[must_use]
+pub fn percent_encode(value: &str) -> String {
+    percent_encode_as(value, false)
 }
 
 /// Percent-encode `value` byte-wise: every byte outside the unreserved set
@@ -299,10 +466,7 @@ fn redact(text: &str, secrets: &[&str]) -> String {
 /// `application/x-www-form-urlencoded` (reqwest's query/form serializer):
 /// space is `+` and `*` stays bare; the strict RFC 3986 variant keeps `~` bare
 /// instead.
-///
-/// The strict variant is the twin of `hora_core::fmt::percent_encode` (out of
-/// reach from this crate); keep the two byte-for-byte identical.
-fn percent_encode(value: &str, form: bool) -> String {
+fn percent_encode_as(value: &str, form: bool) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(value.len());
     for &byte in value.as_bytes() {
@@ -502,6 +666,7 @@ mod tests {
 
     #[test]
     fn redact_strips_secrets_and_handles_empty() {
+        let redact = |text: &str, secrets: &[&str]| redact(text, &secret_forms(secrets));
         assert_eq!(
             redact("token abc123 failed", &["abc123"]),
             "token <redacted> failed"
@@ -517,6 +682,7 @@ mod tests {
 
     #[test]
     fn redact_strips_encoded_forms() {
+        let redact = |text: &str, secrets: &[&str]| redact(text, &secret_forms(secrets));
         // A secret echoed back inside a URL appears percent-encoded.
         assert_eq!(
             redact("GET /send?pass=p%40ss%3Aword failed", &["p@ss:word"]),
@@ -529,5 +695,134 @@ mod tests {
         );
         // And as %20 in strict RFC 3986 contexts (URL paths).
         assert_eq!(redact("at /my%20pass/x", &["my pass"]), "at /<redacted>/x");
+    }
+
+    /// The configured string is not what an error echoes: the client
+    /// normalises the URL, and a server names the path it refused.
+    #[test]
+    fn redact_strips_a_url_however_it_is_echoed() {
+        let forms = secret_forms(&["https://User:pa55word@Hooks.Example/services/T0/s3cr3tt0k3n"]);
+        for echoed in [
+            "for https://hooks.example/services/T0/s3cr3tt0k3n",
+            "no route POST /services/T0/s3cr3tt0k3n",
+            r#"{"path":"\/services\/T0\/s3cr3tt0k3n"}"#,
+            "unknown token s3cr3tt0k3n",
+            "bad login pa55word",
+        ] {
+            let text = redact(echoed, &forms);
+            assert!(text.contains("<redacted>"), "{text}");
+            assert!(
+                !text.contains("s3cr3tt0k3n") && !text.contains("pa55word"),
+                "{text}"
+            );
+        }
+        // The server itself stays readable.
+        assert_eq!(
+            redact("hooks.example is busy", &forms),
+            "hooks.example is busy"
+        );
+    }
+
+    /// The snippet used to be cut at 200 characters before redaction: a token
+    /// across the cut was no longer recognised, and its beginning was logged.
+    #[test]
+    fn a_secret_across_the_cut_is_not_half_shown() {
+        let forms = secret_forms(&["s3cr3tt0k3n"]);
+        let detail = rejection_detail(&format!("{} s3cr3tt0k3n", "x".repeat(193)), &forms);
+        assert!(!detail.contains("s3cr"), "{detail}");
+        // The same at the end of what is read of a long body.
+        let body = format!("no{}s3cr3t", " ".repeat(REJECTION_BODY_MAX - 8));
+        assert_eq!(body.len(), REJECTION_BODY_MAX);
+        assert_eq!(rejection_detail(&body, &forms), "no");
+    }
+
+    /// A transport failure says what went wrong, and not where to.
+    #[tokio::test]
+    async fn a_transport_error_names_its_cause_without_the_url() {
+        let port = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let url = format!("http://LOCALHOST:{port}/hook/s3cr3tt0k3n");
+        let client = Client::new();
+        let err = send_retrying(|| client.post(&url), "test", &[&url])
+            .await
+            .expect_err("nothing listens")
+            .to_string();
+        assert!(err.to_lowercase().contains("refused"), "{err}");
+        assert!(
+            !err.contains("s3cr3tt0k3n") && !err.contains("/hook"),
+            "{err}"
+        );
+    }
+
+    /// A wait longer than a delivery may take is not cut short and burnt
+    /// against the same limit: one request, and the wait is reported.
+    #[tokio::test]
+    async fn a_retry_after_out_of_reach_gives_up_at_once() {
+        let (url, seen) = replying(&[
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ])
+        .await;
+        let client = Client::new();
+        let err = send_retrying(|| client.post(&url), "test", &[])
+            .await
+            .expect_err("throttled");
+        assert!(spares_health(&err));
+        assert!(err.to_string().contains("retry after 1 min"), "{err}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    /// An unfollowed redirect is a failure that says where to point the
+    /// channel, without repeating a path that is the secret.
+    #[tokio::test]
+    async fn a_redirect_fails_and_names_the_new_address() {
+        let (url, seen) = replying(&[
+            "HTTP/1.1 301 Moved Permanently\r\nLocation: https://new.example/hook/?key=s3cr3t\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ])
+        .await;
+        let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let err = send_retrying(|| client.post(&url), "test", &[&url])
+            .await
+            .expect_err("not delivered");
+        assert!(!spares_health(&err));
+        let err = err.to_string();
+        assert!(
+            err.contains("HTTP 301")
+                && err.contains("https://new.example (same path with a trailing slash)"),
+            "{err}"
+        );
+        assert!(!err.contains("s3cr3t") && !err.contains("/hook"), "{err}");
+        assert_eq!(seen.lock().unwrap().len(), 1, "not retried");
+    }
+
+    /// Free Mobile's 402: an SMS too many, not a broken channel.
+    #[tokio::test]
+    async fn an_apis_own_quota_status_spares_the_channel_health() {
+        const PAYMENT: &str =
+            "HTTP/1.1 402 Payment Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (url, seen) = replying(&[PAYMENT]).await;
+        let client = Client::new();
+        let quota = Some(StatusCode::PAYMENT_REQUIRED);
+        let err = send_retrying_quota(|| client.get(&url), "test", &[], quota)
+            .await
+            .expect_err("refused");
+        assert!(spares_health(&err));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        // For any other channel a 402 is a failure like any other.
+        let err = send_retrying(|| client.get(&url), "test", &[])
+            .await
+            .expect_err("refused");
+        assert!(!spares_health(&err));
+    }
+
+    #[test]
+    fn truncate_by_utf16_units_counts_an_emoji_twice() {
+        assert_eq!(measure("a🔴", Unit::Utf16), 3);
+        assert_eq!(truncate("🔴🔴🔴", 5, Unit::Utf16), "🔴🔴…");
+        assert_eq!(truncate("🔴🔴🔴", 4, Unit::Utf16), "🔴…");
     }
 }

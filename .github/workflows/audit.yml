@@ -11,10 +11,16 @@ on:
     paths:
       - "**/Cargo.toml"
       - "**/Cargo.lock"
+      - "docs/package.json"
+      - "docs/bun.lock"
+      - ".github/workflows/audit.yml"
   pull_request:
     paths:
       - "**/Cargo.toml"
       - "**/Cargo.lock"
+      - "docs/package.json"
+      - "docs/bun.lock"
+      - ".github/workflows/audit.yml"
   schedule:
     - cron: "0 6 * * *"
   # Manual runs, e.g. to re-scan after ignoring an advisory.
@@ -22,27 +28,60 @@ on:
 
 permissions:
   contents: read
-  # The action reports through a check run, and files an issue when a
-  # scheduled run finds a new advisory.
-  checks: write
-  issues: write
 
 jobs:
+  # What a push or a pull request changed: it fails, and needs no right to
+  # write anywhere. Both lock files: the fuzz workspace has its own.
   audit:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Pre-install cargo-audit as a prebuilt release binary (~5s): without it,
-      # audit-check falls back to `cargo install` and recompiles the scanner
-      # from source (~3min) on every run - 98% of the daily job for a 3s scan.
-      # A cache is the wrong tool here: the daily cron would keep a "latest"
-      # binary warm forever, and the advisory DB must stay fresh anyway.
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+      # A prebuilt release binary (~5s): `cargo install` recompiles the
+      # scanner from source (~3min) for a 3s scan.
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: cargo-audit
+      - run: cargo audit
+      - run: cargo audit --file fuzz/Cargo.lock
+
+  # Every day: a new advisory becomes an issue.
+  scheduled:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # The action reports through a check run, and files an issue.
+      checks: write
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Pre-installed for the same reason as above. A cache is the wrong tool
+      # here: the daily cron would keep a "latest" binary warm forever, and
+      # the advisory DB must stay fresh anyway.
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cargo-audit
       - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+
+  # The packages that build the documentation site.
+  docs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+      - run: bun audit
+        working-directory: docs

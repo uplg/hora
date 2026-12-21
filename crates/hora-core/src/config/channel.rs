@@ -10,8 +10,11 @@ use super::secret::Secret;
 /// `Debug` is derived: every credential field is a [`Secret`], which redacts
 /// itself, so a `{config:?}` in a log line or panic message never leaks a
 /// token or webhook URL (pinned by `channel_debug_redacts_secrets`).
+///
+/// An unknown key is refused like everywhere else: a misspelt `token` on an
+/// ntfy channel would otherwise send without authentication.
 #[derive(Clone, Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Channel {
     Telegram {
         name: String,
@@ -128,6 +131,47 @@ impl Channel {
             },
             _ => hora_notify::pushover::PushoverOptions::default(),
         }
+    }
+
+    /// An email channel's relay settings (none for any other channel).
+    #[must_use]
+    pub fn email_config(&self) -> Option<hora_notify::EmailConfig> {
+        let Self::Email {
+            host,
+            port,
+            username,
+            password,
+            from,
+            to,
+            implicit_tls,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        Some(hora_notify::EmailConfig {
+            host: host.clone(),
+            port: *port,
+            username: username.clone(),
+            password: password.as_ref().to_owned(),
+            from: from.clone(),
+            to: to.clone(),
+            implicit_tls: *implicit_tls,
+        })
+    }
+
+    /// Why the dispatcher leaves this channel out, if it does: a required
+    /// field is empty, or the email settings make no relay (an address that
+    /// does not parse).
+    #[must_use]
+    pub fn disabled_reason(&self) -> Option<String> {
+        if let Some(field) = self.empty_required_field() {
+            return Some(format!(
+                "{field} is empty, the channel is disabled until it is set"
+            ));
+        }
+        let err = hora_notify::EmailNotifier::new(self.email_config()?).err()?;
+        Some(format!("{err:#}, the channel is disabled"))
     }
 
     /// The routing name a monitor refers to.

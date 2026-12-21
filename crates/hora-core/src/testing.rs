@@ -2,7 +2,7 @@
 //! notifiers send, a TLS server with a fixed certificate, and an HTTP CONNECT
 //! proxy that counts the tunnels it opened.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
@@ -17,6 +17,15 @@ pub(crate) type Posts = Arc<Mutex<Vec<serde_json::Value>>>;
 
 /// A webhook receiver on 127.0.0.1: returns its URL and the recorded posts.
 pub(crate) async fn webhook_sink() -> (String, Posts) {
+    let (url, posts, _) = webhook_switch().await;
+    (url, posts)
+}
+
+/// [`webhook_sink`] with a switch: while it is off, every post is refused
+/// with a 400 (a permanent failure, not retried) and not recorded.
+pub(crate) async fn webhook_switch() -> (String, Posts, Arc<AtomicBool>) {
+    let accepting = Arc::new(AtomicBool::new(true));
+    let switch = Arc::clone(&accepting);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let posts: Posts = Arc::default();
@@ -24,14 +33,20 @@ pub(crate) async fn webhook_sink() -> (String, Posts) {
     tokio::spawn(async move {
         while let Ok((socket, _)) = listener.accept().await {
             let recorded = Arc::clone(&recorded);
+            let accepting = Arc::clone(&accepting);
             tokio::spawn(async move {
                 let mut socket = BufReader::new(socket);
                 // Keep-alive: several requests may share the connection.
                 while let Some(body) = read_request(&mut socket).await {
-                    if let Ok(json) = serde_json::from_slice(&body) {
+                    let accepted = accepting.load(Ordering::SeqCst);
+                    if accepted && let Ok(json) = serde_json::from_slice(&body) {
                         recorded.lock().unwrap().push(json);
                     }
-                    let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                    let reply: &[u8] = if accepted {
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+                    } else {
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"
+                    };
                     if socket.get_mut().write_all(reply).await.is_err() {
                         break;
                     }
@@ -39,7 +54,7 @@ pub(crate) async fn webhook_sink() -> (String, Posts) {
             });
         }
     });
-    (format!("http://{addr}/hook"), posts)
+    (format!("http://{addr}/hook"), posts, switch)
 }
 
 /// A webhook receiver that refuses every post with a 400: a permanent failure,
@@ -86,6 +101,18 @@ async fn read_request(socket: &mut BufReader<TcpStream>) -> Option<Vec<u8>> {
     Some(body)
 }
 
+/// The `(event, monitor)` of every post so far.
+pub(crate) fn told(posts: &Posts) -> Vec<(String, String)> {
+    let field =
+        |post: &serde_json::Value, name: &str| post[name].as_str().unwrap_or_default().to_owned();
+    posts
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|post| (field(post, "event"), field(post, "monitor")))
+        .collect()
+}
+
 /// The events posted so far, by their `event` field.
 pub(crate) fn events(posts: &Posts) -> Vec<String> {
     posts
@@ -99,20 +126,34 @@ pub(crate) fn events(posts: &Posts) -> Vec<String> {
 /// A TLS server presenting the fixture certificate and answering every
 /// request with an empty 200. Returns its port.
 pub(crate) async fn tls_server() -> u16 {
+    tls_server_with_key(
+        include_bytes!("../testdata/localhost.key.der"),
+        &tokio_rustls::rustls::version::TLS13,
+    )
+    .await
+}
+
+/// [`tls_server`] signing its handshakes with `key` (PKCS#8 DER), the
+/// certificate's own or not, over one TLS version.
+pub(crate) async fn tls_server_with_key(
+    key: &[u8],
+    version: &'static tokio_rustls::rustls::SupportedProtocolVersion,
+) -> u16 {
     use tokio_rustls::rustls::ServerConfig;
-    use tokio_rustls::rustls::crypto::aws_lc_rs::default_provider;
+    use tokio_rustls::rustls::crypto::aws_lc_rs::{default_provider, sign::any_supported_type};
     use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use tokio_rustls::rustls::sign::{CertifiedKey, SingleCertAndKey};
 
     let cert = CertificateDer::from(include_bytes!("../testdata/localhost.cert.der").to_vec());
-    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-        include_bytes!("../testdata/localhost.key.der").to_vec(),
-    ));
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec()));
+    // Not `with_single_cert`, which refuses a key that is not the
+    // certificate's.
+    let certified = CertifiedKey::new(vec![cert], any_supported_type(&key).unwrap());
     let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(&[version])
         .unwrap()
         .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
-        .unwrap();
+        .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified)));
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();

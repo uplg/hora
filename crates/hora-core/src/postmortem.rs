@@ -39,6 +39,13 @@ pub fn render(incident: &Incident, monitor_name: &str) -> String {
         // `![](https://tracker)` or a link in it stays text in the ticket.
         let _ = writeln!(out, "- **First failure:** {}", inline_code(error));
     }
+    if incident.seen_here_only() {
+        let _ = writeln!(
+            out,
+            "- **Scope:** seen from one checkpoint only; the others reached the service, so this \
+             is not counted as an outage"
+        );
+    }
     if let Some(vantage) = &incident.vantage {
         let _ = writeln!(out, "- **Multi-vantage:** {vantage}");
     }
@@ -76,8 +83,13 @@ pub fn render(incident: &Incident, monitor_name: &str) -> String {
     let _ = writeln!(out);
     let _ = writeln!(
         out,
-        "- {} - down confirmed{}",
+        "- {} - {}{}",
         fmt::utc(incident.started_at),
+        if incident.seen_here_only() {
+            "unreachable from one checkpoint"
+        } else {
+            "down confirmed"
+        },
         incident
             .error
             .as_deref()
@@ -146,6 +158,7 @@ mod tests {
             snapshot: Some("HTTP/2 503\n\n<html>maintenance</html>".to_owned()),
             event: Some("deploy api v2.3, 3 min before".to_owned()),
             vantage: Some("confirmed down from 2/2 vantage points".to_owned()),
+            local_only: None,
             created_at: 1_700_000_000,
         }
     }

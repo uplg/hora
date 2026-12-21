@@ -20,6 +20,7 @@ pub(super) async fn http(client: &Client, monitor: &Monitor, spec: &HttpSpec) ->
     // so a chain of slow redirects can't outlive the monitor's timeout. Latency is
     // taken when the final response's headers arrive, before the body read, to
     // match the single-request timing this replaced.
+    let deadline = tokio::time::Instant::now() + monitor.timeout();
     let attempt = async {
         let mut response = send_following_redirects(client, monitor, spec).await?;
         let latency = millis(start.elapsed());
@@ -45,67 +46,44 @@ pub(super) async fn http(client: &Client, monitor: &Monitor, spec: &HttpSpec) ->
             // ("keyword missing") for what is a connection problem.
             // Past the cap the rest is dropped unread: a snapshot or an
             // assertion only ever looks at the first `cap` bytes.
-            let body = crate::http::read_capped(&mut response, cap)
-                .await
-                .map_err(HttpError::Request)?;
-            (head, body.bytes, body.truncated.then_some(cap))
+            let read = crate::http::read_capped(&mut response, cap);
+            if status_ok {
+                let body = read.await.map_err(HttpError::Request)?;
+                (head, body.bytes, body.truncated.then_some(cap))
+            } else {
+                // The status already failed the check, and the body only
+                // illustrates it: without one (cut short, or never ending)
+                // the answer is still that status.
+                match tokio::time::timeout_at(deadline, read).await {
+                    Ok(Ok(body)) => (head, body.bytes, None),
+                    Ok(Err(_)) | Err(_) => (head, Vec::new(), None),
+                }
+            }
         } else {
             (String::new(), Vec::new(), None)
         };
-        Ok::<_, HttpError>((code, status_ok, head, body, cut_at, latency))
+        Ok::<_, HttpError>(Answer {
+            code,
+            status_ok,
+            head,
+            body,
+            cut_at,
+            latency,
+        })
     };
 
-    match tokio::time::timeout(monitor.timeout(), attempt).await {
+    match tokio::time::timeout_at(deadline, attempt).await {
         // Through a proxy, a 407 is the proxy refusing us, not the target
         // answering: blame the proxy.
-        Ok(Ok((407, _, head, body, _, _))) if spec.proxy.is_some() => Outcome {
+        Ok(Ok(answer)) if answer.code == 407 && spec.proxy.is_some() => Outcome {
             status: CheckStatus::Down,
             latency_ms: None,
             status_code: None,
             error: Some("proxy failed: HTTP 407 Proxy Authentication Required".to_owned()),
             reason: Some(FailureKind::ConnectionFailed),
-            snapshot: Some(render_snapshot(&head, &body)),
+            snapshot: Some(render_snapshot(&answer.head, &answer.body)),
         },
-        Ok(Ok((code, status_ok, head, body, cut_at, latency))) => {
-            let (up, error, reason) = if !status_ok {
-                let snippet = snippet(&body);
-                let detail = if snippet.is_empty() {
-                    format!("HTTP {code}")
-                } else {
-                    format!("HTTP {code}: {snippet}")
-                };
-                (false, Some(detail), Some(FailureKind::Http))
-            } else if let Some(failure) = check_assertions(spec, &body) {
-                // The assertion judged a body cut at the cap: say so, what
-                // it looked for may well sit past the cut.
-                let failure = match cut_at {
-                    Some(cap) => format!(
-                        "{failure} (body cut at {})",
-                        crate::fmt::bytes(u64::try_from(cap).unwrap_or(u64::MAX))
-                    ),
-                    None => failure,
-                };
-                (false, Some(failure), Some(FailureKind::Content))
-            } else {
-                (true, None, None)
-            };
-
-            let status = if up {
-                CheckStatus::up_unless(over_threshold(latency, monitor.degraded_over_ms))
-            } else {
-                CheckStatus::Down
-            };
-            Outcome {
-                status,
-                latency_ms: Some(latency),
-                status_code: Some(i64::from(code)),
-                error,
-                reason,
-                // The service answered something and the check failed: keep
-                // what it answered for the incident record.
-                snapshot: (!up).then(|| render_snapshot(&head, &body)),
-            }
-        }
+        Ok(Ok(answer)) => judge_answer(monitor, spec, answer, deadline).await,
         Ok(Err(HttpError::TooManyRedirects)) => Outcome::down(
             FailureKind::TooManyRedirects,
             "too many redirects".to_owned(),
@@ -126,6 +104,85 @@ pub(super) async fn http(client: &Client, monitor: &Monitor, spec: &HttpSpec) ->
         ),
         Ok(Err(HttpError::Request(err))) => request_failure(spec, &err),
         Err(_elapsed) => Outcome::down(FailureKind::Timeout, "request timed out".to_owned()),
+    }
+}
+
+/// The final response of a probe, as far as it was read.
+struct Answer {
+    code: u16,
+    status_ok: bool,
+    /// The status line and headers, for a failure snapshot.
+    head: String,
+    body: Vec<u8>,
+    /// The cap the body was cut at, when an assertion is to judge it.
+    cut_at: Option<usize>,
+    latency: i64,
+}
+
+/// The verdict on an answer: its status, then the body assertions.
+async fn judge_answer(
+    monitor: &Monitor,
+    spec: &HttpSpec,
+    answer: Answer,
+    deadline: tokio::time::Instant,
+) -> Outcome {
+    let Answer {
+        code,
+        status_ok,
+        head,
+        body,
+        cut_at,
+        latency,
+    } = answer;
+    let (body, failure) = if status_ok {
+        let (body, judged) = judge(spec, body, deadline).await;
+        let failure = match judged {
+            Err(()) => Some(("jq evaluation timed out".to_owned(), FailureKind::Timeout)),
+            Ok(failure) => failure
+                .or_else(|| cut_at.and_then(|_| unproven_absence(spec)))
+                .map(|failure| (cut_note(failure, cut_at), FailureKind::Content)),
+        };
+        (body, failure)
+    } else {
+        let snippet = snippet(&body);
+        let detail = if snippet.is_empty() {
+            format!("HTTP {code}")
+        } else {
+            format!("HTTP {code}: {snippet}")
+        };
+        (body, Some((detail, FailureKind::Http)))
+    };
+
+    let status = if failure.is_none() {
+        CheckStatus::up_unless(over_threshold(latency, monitor.degraded_over_ms))
+    } else {
+        CheckStatus::Down
+    };
+    // The service answered something and the check failed: keep what it
+    // answered for the incident record.
+    let snapshot = failure.is_some().then(|| render_snapshot(&head, &body));
+    let (error, reason) = failure.unzip();
+    Outcome {
+        status,
+        latency_ms: Some(latency),
+        status_code: Some(i64::from(code)),
+        error,
+        reason,
+        snapshot,
+    }
+}
+
+/// An assertion's failure, bounded, and saying when it judged a body cut at
+/// the cap: what it looked for may well sit past the cut. Clipped before that
+/// is added, so a long reason does not hide it.
+fn cut_note(failure: String, cut_at: Option<usize>) -> String {
+    let failure = super::clipped(failure);
+    match cut_at {
+        Some(cap) => format!(
+            "{failure} (body cut at {})",
+            crate::fmt::bytes(u64::try_from(cap).unwrap_or(u64::MAX))
+        ),
+        None => failure,
     }
 }
 
@@ -252,6 +309,43 @@ pub(super) fn same_origin(target: &reqwest::Url, url: &reqwest::Url) -> bool {
     target.origin() == url.origin()
 }
 
+/// Run the assertions within the probe's deadline, handing the body back.
+/// `Err` is a jq expression still running at the deadline. jq is the one
+/// assertion whose cost an expression decides, so it runs off the async
+/// workers; its thread cannot be stopped and ends with the evaluation (which
+/// does end: see [`crate::jq`]).
+pub(super) async fn judge(
+    spec: &HttpSpec,
+    body: Vec<u8>,
+    deadline: tokio::time::Instant,
+) -> (Vec<u8>, Result<Option<String>, ()>) {
+    if spec.jq.is_none() {
+        let failure = check_assertions(spec, &body);
+        return (body, Ok(failure));
+    }
+    let owned = spec.clone();
+    let evaluation = tokio::task::spawn_blocking(move || {
+        let failure = check_assertions(&owned, &body);
+        (body, failure)
+    });
+    match tokio::time::timeout_at(deadline, evaluation).await {
+        Ok(Ok((body, failure))) => (body, Ok(failure)),
+        // Not a pass: the assertion gave no answer (the runtime is stopping).
+        Ok(Err(_)) => (Vec::new(), Ok(Some("jq evaluation interrupted".to_owned()))),
+        Err(_elapsed) => (Vec::new(), Err(())),
+    }
+}
+
+/// Why a body cut at the cap cannot pass, if it cannot: `keyword_invert`
+/// asserts that the keyword is nowhere in the body, and the part that was not
+/// read may hold it.
+fn unproven_absence(spec: &HttpSpec) -> Option<String> {
+    spec.keyword
+        .as_ref()
+        .filter(|keyword| keyword.invert)
+        .map(|keyword| format!("keyword not proven absent: {}", keyword.text))
+}
+
 /// Run the configured keyword/JSON/jq/number assertions against the body; the first that
 /// fails returns its reason. `None` means every assertion passed.
 pub(super) fn check_assertions(spec: &HttpSpec, body: &[u8]) -> Option<String> {
@@ -293,7 +387,14 @@ pub(super) fn check_number(number: &NumberAssert, body: &str) -> Option<String> 
         .get(1)
         .or_else(|| captures.get(0))
         .map_or("", |capture| capture.as_str());
-    let Ok(value) = matched.trim().parse::<f64>() else {
+    // `f64` also reads "nan" and "inf", which no bound would refuse.
+    let Some(value) = matched
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
+    else {
+        let matched = snippet(matched.as_bytes());
         return Some(format!("number_regex match is not a number: {matched}"));
     };
     if let Some(min) = min

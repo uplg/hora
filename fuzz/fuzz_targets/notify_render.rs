@@ -117,9 +117,21 @@ fuzz_target!(|data: &[u8]| {
                     text = text.replace(tag, "");
                 }
                 assert!(!text.contains(['<', '>']), "telegram: {}", sent.body);
+                // 4096 UTF-16 units, once the entities are read.
+                let text = text
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&amp;", "&");
+                let units = text.encode_utf16().count();
+                assert!(units <= 4096, "telegram: {units} units");
             }
             // Over 4096 bytes ntfy makes the body an attachment.
-            "ntfy" => assert!(sent.body.len() <= 4096, "ntfy: {}", sent.body.len()),
+            "ntfy" => assert!(
+                title.len() <= 256 && sent.body.len() <= 4096,
+                "ntfy: {} / {}",
+                title.len(),
+                sent.body.len()
+            ),
             // Pushover: 250 characters of title, 1024 of message.
             "pushover" => assert!(
                 title_chars <= 250 && body_chars <= 1024,

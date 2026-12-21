@@ -1,9 +1,11 @@
-# Local quality gate — mirrors .github/workflows/ci.yml so you can run the exact
-# same checks before pushing. `just gate` must be green for CI to pass.
+# Local quality gate: the checks of .github/workflows/ci.yml that need only
+# this machine. `just gate` must be green for CI to pass; CI also runs the MQTT
+# broker test and the image's smoke test (`just mqtt-integration`,
+# `just image-smoke`: they need Docker) and builds with the oldest Rust promised.
 
 # The full gate: formatting, lints, license/advisory/ban checks, vuln audit, tests,
 # and the design tokens in step with their source.
-gate: fmt clippy deny audit test tokens-check
+gate: fmt clippy deny audit test fuzz-check tokens-check
 
 fmt:
     cargo fmt --all -- --check
@@ -16,6 +18,11 @@ deny:
 
 audit:
     cargo audit
+    cargo audit --file fuzz/Cargo.lock
+
+# The fuzz targets still compile (`just fuzz` runs them)
+fuzz-check:
+    cd fuzz && RUSTFLAGS="--cfg fuzzing" cargo check --locked --bins
 
 test:
     cargo test --workspace --locked
@@ -101,7 +108,12 @@ deps:
     theirs=$(curl -fsS "https://registry.hub.docker.com/v2/repositories/library/alpine/tags?page_size=50" \
         | python3 -c 'import json,sys,re; print(max((t["name"] for t in json.load(sys.stdin)["results"] if re.fullmatch(r"\d+\.\d+",t["name"])), key=lambda v: tuple(map(int,v.split(".")))))')
     printf '  %-36s %-10s %s\n' alpine "$ours" "$([ "$ours" = "$theirs" ] && echo ok || echo "behind -> $theirs")"
-    echo "  blackdex/rust-musl                   stable     (floating tag, follows Rust stable)"
+    # Pinned by digest: behind when the tag has moved on.
+    grep -ho '[a-z0-9./-]*:[A-Za-z0-9._-]*@sha256:[0-9a-f]\{64\}' Dockerfile .github/scripts/*.sh | sort -u \
+    | while IFS=@ read -r image ours; do
+        theirs=$(docker buildx imagetools inspect "$image" --format '{{{{.Manifest.Digest}}' 2>/dev/null || echo "?")
+        printf '  %-52s %s\n' "$image" "$([ "$ours" = "$theirs" ] && echo ok || echo "behind -> $theirs")"
+    done
 
 # Build the image for this machine and smoke-test it, as CI does before a release
 image-smoke:

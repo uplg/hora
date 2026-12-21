@@ -1,15 +1,20 @@
 //! The compiled-in static assets: the one stylesheet, the brand fonts, the
-//! mark, the favicon and the home-screen icons, plus the web app manifest. Every page links them with a `?v=` content hash,
-//! so they are served `immutable`: a new build changes the hash, never the
-//! bytes behind an old URL.
+//! mark, the favicon and the home-screen icons, plus the web app manifest.
+//! Every page links them with a `?v=` content hash, so they are served
+//! `immutable`: a new build changes the hash, never the bytes behind an old
+//! URL.
 
 use std::sync::LazyLock;
 
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
-use axum::http::{StatusCode, header};
+use axum::handler::Handler as _;
+use axum::http::{HeaderMap, Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
 use hora_core::config::Logo;
+use tokio::sync::OnceCell;
+use tower_http::compression::CompressionLayer;
 
 use crate::AppState;
 
@@ -65,17 +70,83 @@ static CSS: LazyLock<String> = LazyLock::new(|| CSS_SOURCE.replace("__V__", &ASS
 
 const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 
+/// A text that never changes while Hora runs, gzipped once: these routes are
+/// not rate-limited, and compressing the same bytes for every request was
+/// work anyone could ask for without end.
+pub(crate) struct StaticText {
+    text: &'static LazyLock<String>,
+    gzipped: OnceCell<Option<Bytes>>,
+}
+
+impl StaticText {
+    pub(crate) const fn new(text: &'static LazyLock<String>) -> Self {
+        Self {
+            text,
+            gzipped: OnceCell::const_new(),
+        }
+    }
+
+    /// The body, gzipped for a client that takes it. The response carries its
+    /// `Content-Encoding`, so the router's own compression leaves it alone.
+    pub(crate) async fn serve(&'static self, asked: &HeaderMap) -> Response {
+        let vary = [(header::VARY, "accept-encoding")];
+        if accepts_gzip(asked)
+            && let Some(body) = self
+                .gzipped
+                .get_or_init(|| gzip(Bytes::from_static(self.text.as_bytes())))
+                .await
+        {
+            let encoding = [(header::CONTENT_ENCODING, "gzip")];
+            return (vary, encoding, body.clone()).into_response();
+        }
+        (vary, self.text.as_str()).into_response()
+    }
+}
+
+/// Whether the client lists gzip and does not refuse it (`gzip;q=0`).
+fn accepts_gzip(asked: &HeaderMap) -> bool {
+    asked
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|coding| {
+            let (name, quality) = coding.split_once(';').unwrap_or((coding, ""));
+            let refused = quality
+                .trim()
+                .strip_prefix("q=")
+                .and_then(|q| q.trim().parse::<f32>().ok())
+                .is_some_and(|q| q <= 0.0);
+            name.trim().eq_ignore_ascii_case("gzip") && !refused
+        })
+}
+
+/// `text` through the router's own compressor. `None` if it did not compress.
+async fn gzip(text: Bytes) -> Option<Bytes> {
+    let request = Request::builder()
+        .header(header::ACCEPT_ENCODING, "gzip")
+        .body(Body::empty())
+        .ok()?;
+    let response = (move || async move { text })
+        .layer(CompressionLayer::new())
+        .call(request, ())
+        .await;
+    response.headers().get(header::CONTENT_ENCODING)?;
+    axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .ok()
+}
+
+static STYLESHEET: StaticText = StaticText::new(&CSS);
+
 /// `GET /assets/{*path}`: a compiled-in asset, or 404.
-pub(crate) async fn asset(Path(path): Path<String>) -> Response {
+pub(crate) async fn asset(Path(path): Path<String>, asked: HeaderMap) -> Response {
     if path == "hora.css" {
-        return (
-            [
-                (header::CONTENT_TYPE, "text/css; charset=utf-8"),
-                (header::CACHE_CONTROL, IMMUTABLE),
-            ],
-            CSS.as_str(),
-        )
-            .into_response();
+        let headers = [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, IMMUTABLE),
+        ];
+        return (headers, STYLESHEET.serve(&asked).await).into_response();
     }
     match BINARY.iter().find(|(name, _, _)| *name == path) {
         Some((_, bytes, kind)) => (
@@ -189,6 +260,21 @@ mod tests {
         assert!(ASSET_VERSION.chars().all(|c| c.is_ascii_hexdigit()));
         assert!(!CSS.contains("__V__"));
         assert!(CSS.contains(&format!("CalSansVF.woff2?v={}", *ASSET_VERSION)));
+    }
+
+    #[test]
+    fn gzip_is_served_to_who_takes_it() {
+        use axum::http::HeaderValue;
+
+        let accepts = |value: &'static str| {
+            accepts_gzip(&HeaderMap::from_iter([(
+                header::ACCEPT_ENCODING,
+                HeaderValue::from_static(value),
+            )]))
+        };
+        assert!(accepts("gzip, deflate, br") && accepts("br, GZIP;q=0.5"));
+        assert!(!accepts("br") && !accepts("gzip;q=0") && !accepts("gzip; q=0.0, br"));
+        assert!(!accepts_gzip(&HeaderMap::new()));
     }
 
     #[test]

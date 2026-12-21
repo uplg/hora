@@ -17,6 +17,7 @@ pub(crate) use view::{
     RecentIncident, StatusTemplate, StorageView, Summary, VantageView,
 };
 
+pub(crate) use monitor::window_days;
 use monitor::{MonitorData, build_groups, build_monitor_view};
 pub(crate) use status::Overall;
 use status::iso;
@@ -48,15 +49,23 @@ pub(crate) struct SummaryCtx {
 
 impl SummaryCtx {
     /// A monitor's status from the fetched checks, by its own failure
-    /// threshold: what its alert goes by, so the page never shows "down" for
-    /// a monitor that has not alerted, nor "degraded" for one that has.
+    /// threshold and its open incident: what its alert goes by, so the page
+    /// never shows "down" for a monitor that has not alerted, nor "degraded"
+    /// for one that has.
     pub(crate) fn status_of(
         &self,
         monitor: &Monitor,
         recent: &HashMap<String, Vec<Latest>>,
+        marks: &HashMap<String, db::IncidentMarks>,
     ) -> MonitorState {
         let checks = recent.get(&monitor.id).map_or_default(Vec::as_slice);
-        db::derive_status(checks, i64::from(monitor.fail_threshold(&self.alerts)))
+        db::derive_confirmed_status(
+            checks,
+            i64::from(monitor.fail_threshold(&self.alerts)),
+            marks
+                .get(&monitor.id)
+                .is_some_and(|marks| marks.open_since.is_some()),
+        )
     }
 }
 
@@ -161,7 +170,7 @@ pub(crate) async fn build_summary(
     let (availability, percentiles) = split_window(&window);
     let statuses: HashMap<String, MonitorState> = monitors
         .iter()
-        .map(|monitor| (monitor.id.clone(), ctx.status_of(monitor, &recent)))
+        .map(|monitor| (monitor.id.clone(), ctx.status_of(monitor, &recent, &marks)))
         .collect();
 
     let data = MonitorData {
@@ -288,16 +297,15 @@ fn with_incidents(
 
 /// One incident as the status page lists it.
 fn recent_view(incident: &db::Incident, config: &Config) -> RecentIncident {
-    let name = config.monitor_name(&incident.monitor_id);
     let started = hora_core::clock::at(incident.started_at);
-    let title = match (incident.ended_at, incident.duration_s) {
-        (Some(_), Some(secs)) => format!(
-            "{name} was down for {}",
-            crate::layout::minutes((secs + 59) / 60)
-        ),
-        (Some(_), None) => format!("{name} was down"),
-        (None, _) => format!("{name} is down"),
-    };
+    let length = incident
+        .duration_s
+        .map(|secs| crate::layout::minutes((secs + 59) / 60));
+    let title = crate::history::headline(
+        config.monitor_name(&incident.monitor_id),
+        incident,
+        length.as_deref(),
+    );
     let note = incident
         .note
         .clone()
@@ -321,12 +329,14 @@ fn recent_view(incident: &db::Incident, config: &Config) -> RecentIncident {
         title,
         note,
         resolved: incident.ended_at.is_some(),
+        local: incident.seen_here_only(),
     }
 }
 
 /// Whole days without an incident among `monitors`: since the last one
-/// ended, or, when none ever did, since the oldest day with data. `None`
-/// while one is open, or without a single day of data.
+/// ended, or, when none ever did, since the oldest day with data (that day,
+/// watched in part, does not count). `None` while one is open, or before a
+/// whole day has gone by.
 pub(crate) fn quiet_days(monitors: &[Arc<MonitorView>], now: i64) -> Option<i64> {
     if monitors.iter().any(|m| m.marks.open_since.is_some()) {
         return None;
@@ -337,7 +347,7 @@ pub(crate) fn quiet_days(monitors: &[Arc<MonitorView>], now: i64) -> Option<i64>
             .iter()
             .filter_map(|m| {
                 let oldest = m.bar.iter().position(|cell| cell.state != "empty")?;
-                i64::try_from(m.bar.len() - oldest).ok()
+                i64::try_from(m.bar.len() - oldest - 1).ok()
             })
             .max()?,
     };
@@ -367,7 +377,8 @@ fn split_window(
 /// not see are left out entirely - cards, groups and daily bars alike;
 /// failure reasons collapse to safe categories (see `probe::public_reason`)
 /// without detail; topology annotations never name a monitor it may not see;
-/// event markers and channel health are operator streams, so they go; the
+/// event markers, channel health and the watched peers are the operator's,
+/// so they go; the
 /// recent incidents are the ones it may see, sanitized for it. A card that
 /// needs none of that is shared with the operator's view as is.
 /// `config` is the live one: a monitor made private by a reload disappears
@@ -398,7 +409,8 @@ pub(crate) fn derive(built: &Built, config: &Config, visibility: &Visibility<'_>
         upcoming,
         monitors,
         groups,
-        peers: operator.peers.clone(),
+        // The mesh is the operator's: its nodes' names, ids and heartbeats.
+        peers: Vec::new(),
         channels: Vec::new(),
         storage: None,
         version: hora_core::updates::RUNNING,
@@ -699,8 +711,6 @@ async fn announcement_banners(store: &Store, now: i64) -> Vec<IncidentView> {
         .collect()
 }
 
-/// The static severity label for a stored announcement (validated at insert;
-/// anything unexpected degrades to `info`).
 /// The configured announcements, rendered for the status page banner.
 fn build_incident_banners(config: &Config) -> Vec<IncidentView> {
     config

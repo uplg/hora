@@ -61,6 +61,9 @@ skip = [
     # Windows only: hickory-resolver's ipconfig moved to the windows-* 0.101
     # line, while tokio, mio and the rest still link windows-link 0.2.
     { crate = "windows-link" },
+    # Windows only, the same move for windows-sys: part of the tree is on 0.101,
+    # the rest still on 0.61.
+    { crate = "windows-sys" },
 ]
 skip-tree = [
     # ratatui 0.30 (`hora top`) rides strum 0.28 and darling 0.24 (via

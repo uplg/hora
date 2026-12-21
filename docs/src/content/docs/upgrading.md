@@ -31,7 +31,7 @@ notify = ["ops-telegram"]  # default: every channel; [] = the banner alone
 ```sh
 docker pull ghcr.io/uplg/hora:latest
 docker stop hora && docker rm hora
-docker run -d --name hora --restart unless-stopped \
+docker run -d --name hora --restart unless-stopped --stop-timeout 60 \
   -p 8787:8787 \
   -v "$PWD/hora-config:/etc/hora" \
   -v hora-data:/data \
@@ -39,6 +39,11 @@ docker run -d --name hora --restart unless-stopped \
 ```
 
 Your history lives on the `hora-data` volume and survives upgrades.
+
+Hora stops within seconds, unless an alert is on its way out: it then waits for
+the delivery, up to a minute. Docker kills a container after 10 s, hence
+`--stop-timeout 60` (`stop_grace_period: 60s` in a Compose file). An alert cut
+short is not lost: it goes out at the next start.
 
 ## Before you upgrade
 
@@ -57,6 +62,54 @@ docker run --rm -v "$PWD/hora-config:/etc/hora" ghcr.io/uplg/hora:latest check
 
 As a rule, deploy a new binary before a config that uses its new keys: an
 older binary refuses keys it does not know.
+
+## 0.15
+
+Two quick migrations; 0.14 cannot open the database afterwards. Run
+`hora check` with the new binary first: it refuses unknown channel keys, a
+token used for two roles and a retention of 0 days, among others. Restart the
+daemon before using the other `hora` commands (`hora compact` converts the
+database too). Then, without a key being set:
+
+- **An offline host no longer counts everything down.** Hora connects to a few
+  public addresses to know; `[connectivity] check = false` turns it off. See
+  [When Hora's own machine is offline](../concepts/#when-horas-own-machine-is-offline).
+- **ntfy titles start with the node's id** when it has Hora peers.
+- **Clear-text HTTP/2 (`h2c`) is refused**, which only concerns a reverse proxy
+  explicitly set to it towards Hora.
+- **DNS monitors no longer read `/etc/hosts`** nor the search domains.
+
+The full list is in
+[UPGRADES.md](https://github.com/uplg/hora/blob/main/UPGRADES.md).
+
+## 0.13 to 0.14
+
+No migration, and two new optional keys: `gitea` and `forgejo` in a
+monitor's [`release`](../guides/monitors/). One thing changes without a key
+being set: **MQTT monitors reconnect with a backoff**, about 1, 2, 4, 8 and
+16 s apart, then every 15 to 30 s, where they tried every second. A broker
+back after a minute or more is found again up to 30 s later than before.
+
+From 0.13.0, note that 0.13.1 refuses a cron `schedule` or maintenance `cron`
+with a stray comma (`5, * * * *`): run `hora check` first.
+
+## 0.12 to 0.13
+
+No migration, and a config that loads on 0.12 loads the same. What changes
+without a key being set:
+
+- **The daemon no longer exits on a config it cannot load.** A faulty entry
+  is left out and the rest runs; a file that cannot be read at all leaves
+  Hora answering `503` and reading it again every 5 s. If a deploy counted
+  on the process exiting, run `hora check` before it instead.
+- **A reload with a faulty entry applies the rest**, where the whole reload
+  used to be refused. See
+  [A faulty entry does not stop the daemon](../configuration/#a-faulty-entry-does-not-stop-the-daemon).
+- **Two built-in monitors, `hora-config` and `hora-self`**, alert through
+  every channel when the configuration has issues or part of Hora is broken.
+  Both ids are now reserved.
+- **A missed heartbeat is down on the second its interval runs out**, no
+  longer at the next minute.
 
 ## 0.11 to 0.12
 

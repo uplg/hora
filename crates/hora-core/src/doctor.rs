@@ -58,13 +58,11 @@ pub async fn run(config: &Config, config_path: &Path) -> Vec<Finding> {
     let mut findings = vec![
         database(config).await,
         listen_port(config).await,
-        ip_route("ipv4", "8.8.8.8:53", true, config),
-        ip_route(
-            "ipv6",
-            "[2001:4860:4860::8888]:53",
-            needs_ipv6(config),
-            config,
+        ipv4_route(
+            routed("0.0.0.0:0", IPV4_PROBE),
+            routed("[::]:0", IPV6_PROBE),
         ),
+        ipv6_route(routed("[::]:0", IPV6_PROBE), config),
         icmp_socket(config),
         dns_resolver().await,
         exec_dir(config),
@@ -110,7 +108,7 @@ fn live_reload(config_path: &Path, caveats: &[Caveat], trusted: Option<&str>) ->
 /// The exec-probe gate: with exec monitors configured, `HORA_EXEC_DIR` must
 /// point at a real directory (config validation enforces it at load; doctor
 /// re-checks the *current* environment) - and the plugins must actually be
-/// there and executable.
+/// there and executable. Several monitors may share one plugin.
 fn exec_dir(config: &Config) -> Finding {
     let monitors: Vec<&str> = config
         .monitors
@@ -134,7 +132,8 @@ fn exec_dir(config: &Config) -> Finding {
             )
         };
     };
-    let missing: Vec<&str> = monitors
+    let plugins: std::collections::BTreeSet<&str> = monitors.iter().copied().collect();
+    let missing: Vec<&str> = plugins
         .iter()
         .filter(|name| !dir.join(name).is_file())
         .copied()
@@ -146,25 +145,70 @@ fn exec_dir(config: &Config) -> Finding {
             format!("missing in {}: {}", dir.display(), missing.join(", ")),
         );
     }
+    // The probe's own rule (see `exec`): a link may not lead out of the
+    // directory.
+    let escaping: Vec<&str> = plugins
+        .iter()
+        .filter(|name| {
+            let canonical = |path: &Path| path.canonicalize().ok();
+            canonical(&dir.join(name))
+                .zip(canonical(dir))
+                .is_none_or(|(plugin, dir)| !plugin.starts_with(dir))
+        })
+        .copied()
+        .collect();
+    if !escaping.is_empty() {
+        return Finding::new(
+            "exec",
+            Status::Fail,
+            format!(
+                "links out of {}, which the probe refuses: {}",
+                dir.display(),
+                escaping.join(", ")
+            ),
+        );
+    }
+    let not_executable: Vec<&str> = plugins
+        .iter()
+        .filter(|name| !is_executable(&dir.join(name)))
+        .copied()
+        .collect();
+    if !not_executable.is_empty() {
+        return Finding::new(
+            "exec",
+            Status::Fail,
+            format!(
+                "not executable in {}: {} (chmod +x)",
+                dir.display(),
+                not_executable.join(", ")
+            ),
+        );
+    }
     Finding::new(
         "exec",
         Status::Ok,
-        format!("{} ({} plugin(s) found)", dir.display(), monitors.len()),
+        format!("{} ({} plugin(s) found)", dir.display(), plugins.len()),
     )
 }
 
-/// Whether any monitor needs working IPv6 on the probing host.
-fn needs_ipv6(config: &Config) -> bool {
-    config
-        .monitors
-        .iter()
-        .any(super::config::Monitor::dual_stack)
+/// Whether this process may execute the file.
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    nix::unistd::access(path, nix::unistd::AccessFlags::X_OK).is_ok()
+}
+
+#[cfg(not(unix))]
+fn is_executable(_path: &Path) -> bool {
+    true
 }
 
 /// The database: openable and writable when it exists; merely announced when
 /// it does not (the daemon creates it on first start - doctor must not).
 async fn database(config: &Config) -> Finding {
     let path = &config.server.database_path;
+    if let Err(err) = crate::db::check_not_lost(path) {
+        return Finding::new("database", Status::Fail, format!("{err:#}"));
+    }
     if path != ":memory:" && !path.starts_with("file:") && !std::path::Path::new(path).exists() {
         return Finding::new(
             "database",
@@ -172,6 +216,19 @@ async fn database(config: &Config) -> Finding {
             format!("{path} does not exist yet - created on first start"),
         );
     }
+    // Like every command that opens the database: not while a compaction has
+    // it to itself.
+    let _writers = match crate::db::lock_writers(path, false) {
+        Ok(lock) => lock,
+        Err(crate::db::LockError::Busy(_)) => {
+            return Finding::new(
+                "database",
+                Status::Warn,
+                format!("hora compact is rewriting {path} - try again once it has finished"),
+            );
+        }
+        Err(err) => return Finding::new("database", Status::Fail, err.to_string()),
+    };
     match crate::db::check_writable(path).await {
         Ok(()) => Finding::new("database", Status::Ok, format!("{path} is writable")),
         Err(err) => Finding::new("database", Status::Fail, format!("{path}: {err}")),
@@ -193,37 +250,56 @@ async fn listen_port(config: &Config) -> Finding {
     }
 }
 
-/// Whether the host has a route for one IP family. `UdpSocket::connect` only
-/// consults the routing table - no packet is sent - so this is instant and
-/// quiet. The classic catch: Docker's default bridge networks have no IPv6,
-/// which silently breaks `dual_stack` monitors.
-fn ip_route(name: &'static str, probe_addr: &str, needed: bool, config: &Config) -> Finding {
-    let local = if name == "ipv6" {
-        "[::]:0"
-    } else {
-        "0.0.0.0:0"
+const IPV4_PROBE: &str = "8.8.8.8:53";
+const IPV6_PROBE: &str = "[2001:4860:4860::8888]:53";
+
+/// Whether the host has a route to `addr`, from the family of `local`.
+/// `UdpSocket::connect` only consults the routing table - no packet is sent -
+/// so this is instant and quiet.
+fn routed(local: &str, addr: &str) -> bool {
+    std::net::UdpSocket::bind(local)
+        .and_then(|socket| socket.connect(addr))
+        .is_ok()
+}
+
+/// IPv4: a host with IPv6 only is a sound one, whose targets must have an
+/// IPv6 address; one with neither can check nothing outside.
+fn ipv4_route(ipv4: bool, ipv6: bool) -> Finding {
+    let (status, detail) = match (ipv4, ipv6) {
+        (true, _) => (Status::Ok, "route to the public internet"),
+        (false, true) => (
+            Status::Warn,
+            "no route: only targets with an IPv6 address can be reached",
+        ),
+        (false, false) => (
+            Status::Fail,
+            "no route, and none over IPv6: nothing on the public internet can be reached",
+        ),
     };
-    let routed = std::net::UdpSocket::bind(local)
-        .and_then(|socket| socket.connect(probe_addr))
-        .is_ok();
-    match (routed, needed) {
-        (true, _) => Finding::new(name, Status::Ok, "route to the public internet"),
-        (false, true) => {
-            let dual = config
-                .monitors
-                .iter()
-                .filter(|monitor| monitor.dual_stack())
-                .count();
-            Finding::new(
-                name,
-                Status::Fail,
-                format!(
-                    "no route - {dual} dual_stack monitor(s) need it \
-                     (in Docker, enable IPv6 on the network or use host networking)"
-                ),
-            )
-        }
-        (false, false) => Finding::new(name, Status::Warn, "no route (no monitor needs it)"),
+    Finding::new("ipv4", status, detail)
+}
+
+/// IPv6, which only `dual_stack` monitors need. The classic catch: Docker's
+/// default bridge networks have none, which silently breaks them.
+fn ipv6_route(ipv6: bool, config: &Config) -> Finding {
+    let dual = config
+        .monitors
+        .iter()
+        .filter(|monitor| monitor.dual_stack())
+        .count();
+    if ipv6 {
+        Finding::new("ipv6", Status::Ok, "route to the public internet")
+    } else if dual > 0 {
+        Finding::new(
+            "ipv6",
+            Status::Fail,
+            format!(
+                "no route - {dual} dual_stack monitor(s) need it \
+                 (in Docker, enable IPv6 on the network or use host networking)"
+            ),
+        )
+    } else {
+        Finding::new("ipv6", Status::Warn, "no route (no monitor needs it)")
     }
 }
 
@@ -260,21 +336,23 @@ fn icmp_socket(config: &Config) -> Finding {
 
 /// Notification channels: how many are configured, and whether any are
 /// silently disabled by an empty secret (e.g. an unset `${VAR}`). A config
-/// with zero working channels means alerts go nowhere — the one class of
+/// with zero working channels means alerts go nowhere (a failure when channels
+/// are configured, all of them disabled) — the one class of
 /// problem the watchdog itself can't warn about (it needs at least one
 /// working channel to reach the operator).
 fn notification_channels(config: &Config) -> Finding {
     let active: Vec<&str> = config
         .channels
         .iter()
-        .filter(|ch| ch.is_configured())
+        .filter(|ch| ch.disabled_reason().is_none())
         .map(super::config::Channel::name)
         .collect();
-    let disabled: Vec<&str> = config
+    // The daemon's own test: a channel whose secret is there may still have a
+    // relay that cannot be built.
+    let disabled: Vec<String> = config
         .channels
         .iter()
-        .filter(|ch| !ch.is_configured())
-        .map(super::config::Channel::name)
+        .filter_map(|ch| Some(format!("{}: {}", ch.name(), ch.disabled_reason()?)))
         .collect();
     if active.is_empty() && disabled.is_empty() {
         return Finding::new(
@@ -286,12 +364,12 @@ fn notification_channels(config: &Config) -> Finding {
     if active.is_empty() {
         return Finding::new(
             "channels",
-            Status::Warn,
+            Status::Fail,
             format!(
-                "all {} channel{} disabled by empty secret ({}) — alerts go nowhere",
+                "all {} channel{} disabled ({}) — alerts go nowhere",
                 disabled.len(),
                 if disabled.len() == 1 { "" } else { "s" },
-                disabled.join(", "),
+                disabled.join("; "),
             ),
         );
     }
@@ -304,13 +382,13 @@ fn notification_channels(config: &Config) -> Finding {
         )
     } else {
         format!(
-            "{} active channel{} ({}); {} disabled by empty secret ({}) — \
+            "{} active channel{} ({}); {} disabled ({}) — \
              alerts reach the active ones only",
             active.len(),
             if active.len() == 1 { "" } else { "s" },
             active.join(", "),
             disabled.len(),
-            disabled.join(", "),
+            disabled.join("; "),
         )
     };
     Finding::new("channels", Status::Ok, detail)
@@ -377,20 +455,25 @@ mod tests {
         assert_eq!(finding.status, Status::Ok);
         assert!(
             finding.detail.contains("1 active channel (ops)")
-                && finding
-                    .detail
-                    .contains("1 disabled by empty secret (phone)"),
+                && finding.detail.contains("1 disabled (phone: token is empty"),
             "{}",
             finding.detail
         );
 
         let finding = notification_channels(&config(&format!("[page]\n[server]\n{PHONE}")));
-        assert_eq!(finding.status, Status::Warn);
+        assert_eq!(finding.status, Status::Fail);
         assert!(
-            finding.detail.contains("disabled by empty secret (phone)"),
+            finding.detail.contains("disabled (phone: token is empty"),
             "{}",
             finding.detail
         );
+
+        // Everything is filled in, but no relay can be built from it: the
+        // daemon does not send through it either.
+        let mail = "[page]\n[server]\n[[channels]]\nname = \"mail\"\ntype = \"email\"\n\
+                    host = \"smtp.example\"\nfrom = \"nobody\"\nto = \"ops@example.com\"\n";
+        let finding = notification_channels(&config(mail));
+        assert_eq!(finding.status, Status::Fail, "{}", finding.detail);
 
         let finding = notification_channels(&config(OPS));
         assert_eq!(finding.status, Status::Ok);
@@ -426,21 +509,66 @@ mod tests {
 
     #[test]
     fn ip_route_severity_depends_on_need() {
-        // A guaranteed-unroutable family: probing a v6 address from a v4-only
-        // socket fails at connect; with no dual_stack monitor it only warns.
-        let quiet = config(
-            r#"
-            [page]
-            [server]
-            [[monitors]]
-            id = "web"
-            name = "Web"
-            target = "https://example.com"
-            interval_secs = 60
-        "#,
+        assert_eq!(ipv4_route(true, false).status, Status::Ok);
+        // An IPv6-only host is not a broken one.
+        assert_eq!(ipv4_route(false, true).status, Status::Warn);
+        assert_eq!(ipv4_route(false, false).status, Status::Fail);
+
+        let monitor = |extra: &str| {
+            config(&format!(
+                "[page]\n[server]\n[[monitors]]\nid = \"web\"\nname = \"Web\"\n\
+                 target = \"https://example.com\"\ninterval_secs = 60\n{extra}"
+            ))
+        };
+        assert_eq!(ipv6_route(false, &monitor("")).status, Status::Warn);
+        let dual = monitor("dual_stack = true\n");
+        let finding = ipv6_route(false, &dual);
+        assert_eq!(finding.status, Status::Fail);
+        assert!(finding.detail.contains("1 dual_stack monitor(s)"));
+        assert_eq!(ipv6_route(true, &dual).status, Status::Ok);
+    }
+
+    /// A plugin that cannot be executed is a failure; one two monitors share
+    /// counts once.
+    #[cfg(unix)]
+    #[test]
+    fn a_plugin_must_be_executable() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("hora-doctor-exec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plugin = dir.join("check_disk");
+        std::fs::write(&plugin, "#!/bin/sh\n").unwrap();
+        // As a load does with HORA_EXEC_DIR set, which a test cannot do.
+        let mut config = config("[page]\n[server]\n");
+        let mut monitor = crate::config::parse(
+            "[page]\n[server]\n[[monitors]]\nid = \"a\"\nname = \"A\"\n\
+             target = \"https://example.com\"\ninterval_secs = 60\n",
+        )
+        .unwrap()
+        .monitors
+        .remove(0);
+        monitor.spec = crate::config::MonitorKind::Exec(crate::config::ExecSpec {
+            program: "check_disk".to_owned(),
+            args: Vec::new(),
+        });
+        config.monitors = vec![monitor.clone(), monitor];
+        config.exec_dir = Some(dir.clone());
+
+        let mode = |mode| {
+            std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o644);
+        let finding = exec_dir(&config);
+        assert_eq!(finding.status, Status::Fail);
+        assert!(
+            finding.detail.contains("not executable"),
+            "{}",
+            finding.detail
         );
-        let finding = ip_route("ipv6", "0.0.0.1:1", false, &quiet);
-        // Whatever the host's networking, "not needed" can never be a Fail.
-        assert_ne!(finding.status, Status::Fail);
+        mode(0o755);
+        let finding = exec_dir(&config);
+        assert_eq!(finding.status, Status::Ok);
+        assert!(finding.detail.contains("1 plugin(s)"), "{}", finding.detail);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

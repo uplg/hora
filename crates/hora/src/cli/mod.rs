@@ -56,6 +56,23 @@ impl CliError {
     }
 }
 
+/// Write to stdout: what `println!` and `print!` are in this binary (see
+/// `main.rs`). A reader that left early (`| head -1`) is no error: the rest
+/// of the output is dropped and the command finishes what it is doing - it
+/// may be rewriting the database - with its own exit code.
+pub(crate) fn print(args: std::fmt::Arguments<'_>) {
+    print_to(&mut std::io::stdout().lock(), args);
+}
+
+fn print_to(out: &mut impl std::io::Write, args: std::fmt::Arguments<'_>) {
+    if let Err(err) = out.write_fmt(args)
+        && err.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        // As the standard macros do: a full disk must not pass for success.
+        panic!("failed printing to stdout: {err}");
+    }
+}
+
 /// A [`CliError::Usage`] from any message.
 pub(crate) fn usage(message: impl Into<String>) -> CliError {
     CliError::Usage(message.into())
@@ -69,11 +86,19 @@ pub(crate) fn parse_limit(raw: Option<&String>, usage_line: &str) -> Result<i64,
         .map_err(|_| usage(usage_line))
 }
 
-/// A `--days N` value: a positive whole number of days.
+/// The longest `--days`: a century, more than any history, and far from
+/// overflowing once in seconds.
+const MAX_DAYS: i64 = 36_500;
+
+/// A `--days N` value: a whole number of days, at least one.
 pub(crate) fn parse_days(raw: Option<&String>) -> Result<i64, CliError> {
     raw.and_then(|raw| raw.parse::<i64>().ok())
-        .filter(|&days| days > 0)
-        .ok_or_else(|| usage("--days must be a positive number of days"))
+        .filter(|days| (1..=MAX_DAYS).contains(days))
+        .ok_or_else(|| {
+            usage(format!(
+                "--days must be a number of days from 1 to {MAX_DAYS}"
+            ))
+        })
 }
 
 /// The configured monitor `id`, or a usage error listing the configured ids:
@@ -187,45 +212,10 @@ pub(crate) fn print_help() {
 static WRITERS_LOCK: std::sync::OnceLock<Option<hora_core::db::DbLock>> =
     std::sync::OnceLock::new();
 
-/// How [`open_database_with`] treats `<db>.writers.lock`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WritersLock {
-    /// Take it shared, like every command: refuses while `hora compact`
-    /// rewrites the file.
-    Shared,
-    /// The caller (`hora compact`) already holds it exclusive.
-    HeldExclusive,
-}
-
-/// Open the daemon's database for a CLI subcommand. Refuses to *create* one: a
-/// missing file means the config points somewhere the daemon never wrote (a
-/// different working directory, usually), and silently creating an empty
-/// database there would only hide the mistake.
-pub(crate) async fn open_database()
--> anyhow::Result<(hora_core::config::Config, hora_core::db::Store)> {
-    let config = load_config()?;
-    open_database_with(config, WritersLock::Shared).await
-}
-
-/// The configuration the daemon would load.
-pub(crate) fn load_config() -> anyhow::Result<hora_core::config::Config> {
-    config::load_from(&config::path()).context("loading configuration")
-}
-
-/// [`open_database`] for an already loaded config, taking (or not) the writers
-/// lock.
-pub(crate) async fn open_database_with(
-    config: hora_core::config::Config,
-    writers: WritersLock,
-) -> anyhow::Result<(hora_core::config::Config, hora_core::db::Store)> {
-    let path = &config.server.database_path;
-    if path != ":memory:" && !path.starts_with("file:") && !std::path::Path::new(path).exists() {
-        anyhow::bail!(
-            "database {path} not found - run from the daemon's working directory, \
-             or point HORA_CONFIG at its config"
-        );
-    }
-    if writers == WritersLock::Shared && WRITERS_LOCK.get().is_none() {
+/// Take `<db>.writers.lock` shared, like every command that opens the
+/// database: refuses while `hora compact` rewrites the file.
+pub(crate) fn hold_writers_lock(path: &str) -> anyhow::Result<()> {
+    if WRITERS_LOCK.get().is_none() {
         let lock = hora_core::db::lock_writers(path, false).map_err(|err| match err {
             hora_core::db::LockError::Busy(_) => {
                 anyhow::anyhow!("hora compact is rewriting {path} - try again once it has finished")
@@ -234,11 +224,82 @@ pub(crate) async fn open_database_with(
         })?;
         let _ = WRITERS_LOCK.set(lock);
     }
+    Ok(())
+}
+
+/// Open the daemon's database for a CLI subcommand. Neither creates nor
+/// migrates it: only the daemon does, and `hora compact`, which has the
+/// database to itself. A daemon of the version before may still be running on
+/// it, and must not have its schema changed by a command that only reads.
+pub(crate) async fn open_database()
+-> anyhow::Result<(hora_core::config::Config, hora_core::db::Store)> {
+    use hora_core::db::SchemaState;
+    let (config, store) = open_database_as_is().await?;
+    let path = &config.server.database_path;
+    match hora_core::db::schema_state(&store).await? {
+        SchemaState::Current => Ok((config, store)),
+        SchemaState::Behind => anyhow::bail!(
+            "the database {path} is still in the format of an older Hora: restart the daemon on \
+             version {} (it converts the database as it starts), then run this command again",
+            env!("CARGO_PKG_VERSION")
+        ),
+        SchemaState::Ahead => anyhow::bail!(
+            "the database {path} was written by a newer Hora than this command ({}): use the \
+             daemon's own version",
+            env!("CARGO_PKG_VERSION")
+        ),
+    }
+}
+
+/// [`open_database`] whatever version wrote the schema, for a command that
+/// does not depend on it (`hora compact --dry-run`).
+pub(crate) async fn open_database_as_is()
+-> anyhow::Result<(hora_core::config::Config, hora_core::db::Store)> {
+    let config = load_config()?;
+    let path = &config.server.database_path;
+    require_database(path)?;
+    hold_writers_lock(path)?;
     let sizing = hora_core::db::PoolSizing::from_settings(config.server.database.as_ref());
-    let store = hora_core::db::connect_sized(path, sizing)
-        .await
-        .context("opening database")?;
+    // An in-memory database is this process's own: new, so to be created.
+    let store = if path == ":memory:" {
+        hora_core::db::connect_sized(path, sizing).await
+    } else {
+        hora_core::db::connect_existing(path, sizing).await
+    }
+    .context("opening database")?;
     Ok((config, store))
+}
+
+/// Refuse to go on without a database: a missing file means the config points
+/// somewhere the daemon never wrote (a different working directory, usually),
+/// and silently creating an empty one there would only hide the mistake.
+fn require_database(path: &str) -> anyhow::Result<()> {
+    hora_core::db::check_not_lost(path)?;
+    if path != ":memory:" && !path.starts_with("file:") && !std::path::Path::new(path).exists() {
+        anyhow::bail!(
+            "database {path} not found - run from the daemon's working directory, \
+             or point HORA_CONFIG at its config"
+        );
+    }
+    Ok(())
+}
+
+/// The configuration the daemon would load.
+pub(crate) fn load_config() -> anyhow::Result<hora_core::config::Config> {
+    config::load_from(&config::path()).context("loading configuration")
+}
+
+/// Open the database for `hora compact`, which already holds both of its
+/// locks: migrated if need be, since no daemon can be running on it.
+pub(crate) async fn open_database_alone(
+    config: &hora_core::config::Config,
+) -> anyhow::Result<hora_core::db::Store> {
+    let path = &config.server.database_path;
+    require_database(path)?;
+    let sizing = hora_core::db::PoolSizing::from_settings(config.server.database.as_ref());
+    hora_core::db::connect_sized(path, sizing)
+        .await
+        .context("opening database")
 }
 
 /// `"1 day"` / `"30 days"` - the only place the lookback is pluralised.

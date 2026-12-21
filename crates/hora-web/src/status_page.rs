@@ -73,7 +73,8 @@ pub(crate) struct StatusPage<'a> {
     pub(crate) group_page: bool,
     /// The operator's view: node names, the mesh, the verdicts.
     pub(crate) operator: bool,
-    /// The watched peers (operator only: node names stay off public pages).
+    /// The watched peers and their heartbeats (operator only; a public page
+    /// names a peer only beside its view of a shared service).
     pub(crate) peers: Vec<PeerRow>,
     /// The latest incidents this audience may see.
     pub(crate) recent: &'a [crate::summary::RecentIncident],
@@ -492,9 +493,15 @@ fn next_window(
 fn hero_window(start: jiff::Timestamp, end: jiff::Timestamp, now: jiff::Timestamp) -> Window {
     let length = ((end.as_second() - start.as_second()) / 60).max(1);
     let done = ((now.as_second() - start.as_second()) / 60).clamp(0, length);
+    // An hour alone says today: a window over several days names them.
+    let pattern = if clock::date(start) == clock::date(end) {
+        "%H:%M"
+    } else {
+        "%-d %b, %H:%M"
+    };
     Window {
-        start: start.strftime("%H:%M").to_string(),
-        end: end.strftime("%H:%M").to_string(),
+        start: start.strftime(pattern).to_string(),
+        end: end.strftime(pattern).to_string(),
         progress: format!(
             "{} of {}",
             crate::layout::minutes(done),
@@ -618,9 +625,10 @@ fn sentence(
         }
         if counts.none > 0 && counts.none < total {
             parts.push(format!(
-                "{} {} waiting for its first check",
+                "{} {} waiting for {} first check",
                 count_word(counts.none),
-                is_are(counts.none)
+                is_are(counts.none),
+                if counts.none == 1 { "its" } else { "their" }
             ));
         }
         if !parts.is_empty() {
@@ -1083,16 +1091,20 @@ fn bar_label(monitor: &MonitorView) -> String {
         .iter()
         .filter(|cell| cell.state == "down")
         .count();
-    let slow = monitor
-        .bar
-        .iter()
-        .filter(|cell| cell.state == "degraded")
-        .count();
+    // An amber day with failed checks was more than slow.
+    let amber = |failed: bool| {
+        monitor
+            .bar
+            .iter()
+            .filter(|cell| cell.state == "degraded" && cell.failed == failed)
+            .count()
+    };
+    let (failing, slow) = (amber(true), amber(false));
     let mut label = match monitor.uptime_long_permille {
         Some(permille) => format!("{} up over {} days, ", pct(permille), monitor.bar.len()),
         None => format!("Last {} days: ", monitor.bar.len()),
     };
-    if outages == 0 && slow == 0 {
+    if outages + failing + slow == 0 {
         label.push_str("no incident");
     } else {
         let mut parts = Vec::new();
@@ -1100,6 +1112,12 @@ fn bar_label(monitor: &MonitorView) -> String {
             parts.push(format!(
                 "{outages} day{} with an outage",
                 if outages == 1 { "" } else { "s" }
+            ));
+        }
+        if failing > 0 {
+            parts.push(format!(
+                "{failing} day{} with failed checks",
+                if failing == 1 { "" } else { "s" }
             ));
         }
         if slow > 0 {
@@ -1301,6 +1319,25 @@ mod maintenance_window_tests {
     use super::{Ask, build};
     use crate::summary::{BuildState, build_summary, for_group};
 
+    /// "22:00 to 02:00" over three days read as four hours.
+    #[test]
+    fn a_window_over_several_days_names_them() {
+        let at = |text: &str| text.parse::<jiff::Timestamp>().expect("time");
+        let ends = |start: &str, end: &str| {
+            let window = super::hero_window(at(start), at(end), at(start));
+            (window.start, window.end)
+        };
+        let pair = |start: &str, end: &str| (start.to_owned(), end.to_owned());
+        assert_eq!(
+            ends("2026-05-01T20:00:00Z", "2026-05-01T22:00:00Z"),
+            pair("20:00", "22:00")
+        );
+        assert_eq!(
+            ends("2026-05-01T22:00:00Z", "2026-05-04T02:00:00Z"),
+            pair("1 May, 22:00", "4 May, 02:00")
+        );
+    }
+
     /// Two windows with the same title, one per group, running at once. The
     /// hero used to find its window in the config by that title, so a
     /// group's page took whichever ended first: the other group's hours.
@@ -1362,10 +1399,8 @@ mod maintenance_window_tests {
         let page = build(&alpha, &config, &ask);
         let window = page.window.expect("the hero is the maintenance window");
         assert_eq!(window.length, 6 * 60);
-        assert_eq!(
-            window.end,
-            clock::shift(now, 5 * 3600).strftime("%H:%M").to_string()
-        );
+        let end = clock::shift(now, 5 * 3600).strftime("%H:%M").to_string();
+        assert!(window.end.ends_with(&end), "{}", window.end);
 
         let beta = for_group(&built.summary, &config, "Beta").expect("group");
         let page = build(&beta, &config, &ask);

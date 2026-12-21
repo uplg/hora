@@ -7,7 +7,7 @@ use super::retention::{
 };
 use super::*;
 use crate::SECONDS_PER_DAY;
-use crate::config::Config;
+use crate::config::{Config, Severity};
 use crate::probe::FailureKind;
 use crate::status::CheckStatus;
 
@@ -439,6 +439,11 @@ async fn prune_removes_orphans_and_expired_rows() {
         .await
         .unwrap();
 
+    meta_set(&store, "reminded:never", "5").await.unwrap();
+    meta_set(&store, "alerted:degraded:never", "warning")
+        .await
+        .unwrap();
+
     let config: Config = toml::from_str(
         r#"
             [page]
@@ -470,6 +475,18 @@ async fn prune_removes_orphans_and_expired_rows() {
     assert!(expected("gone").await.is_some(), "kept through the grace");
     assert!(expected("keep").await.is_some());
     assert_eq!(expected("never").await, None, "nothing to wait for");
+    for key in ["reminded:never", "alerted:degraded:never"] {
+        assert_eq!(meta_get(&store, key).await.unwrap(), None, "{key}");
+    }
+
+    // A mark older than its last check (the clock was behind) does not count.
+    meta_set(&store, "orphan_since:gone", "5").await.unwrap();
+    let soon = now + 60;
+    let pace = super::retention::Pace::offline();
+    delete_orphans(&store, &config, soon, false, &pace)
+        .await
+        .unwrap();
+    assert_eq!(recent_checks(&store, "gone", 10).await.unwrap().len(), 1);
 
     // A week later the sweep deletes it entirely, mark included.
     delete_orphans(
@@ -750,7 +767,15 @@ async fn incident_marks_give_the_last_end_and_the_open_start() {
     assert_eq!(marks["first"], mark(None, Some(70)));
     assert!(!marks.contains_key("never"));
 
-    // One monitor's own incidents, newest first, from `since`.
+    // One monitor's own incidents, newest first: those that ran past
+    // `since`, whenever they began.
+    assert_eq!(
+        super::monitor_incidents(&store, "calm", 40, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
     let starts: Vec<i64> = super::monitor_incidents(&store, "calm", 20, 10)
         .await
         .unwrap()
@@ -1078,7 +1103,7 @@ async fn an_announcement_with_a_bad_severity_reads_as_info() {
     .await
     .unwrap();
     let pinned = active_announcements(&store, 10).await.unwrap();
-    assert_eq!(pinned[0].severity, crate::config::Severity::Info);
+    assert_eq!(pinned[0].severity, Severity::Info);
 }
 
 #[tokio::test]
@@ -1121,8 +1146,16 @@ async fn announcements_pin_expire_and_clear() {
     prune_announcements(&store, now + 700).await.unwrap();
     assert_eq!(active_announcements(&store, 0).await.unwrap().len(), 1);
 
+    // Clearing takes down what is pinned; an expired one stays in the
+    // timeline.
+    insert_announcement(&store, "Old news", "", Severity::Info, Some(now - 5))
+        .await
+        .unwrap();
     assert_eq!(clear_announcements(&store, now).await.unwrap(), 1);
     assert!(active_announcements(&store, now).await.unwrap().is_empty());
+    let kept = announcements_since(&store, 0).await.unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].title, "Old news");
 }
 
 #[tokio::test]
@@ -1152,8 +1185,13 @@ async fn silences_cover_wildcard_expire_and_clear() {
     prune_silences(&store, now + 450).await.unwrap();
     assert_eq!(active_silences(&store, 0).await.unwrap().len(), 1);
 
+    // Clearing ends it now; what it muted until then stays in the timeline.
     assert_eq!(clear_silences(&store, now).await.unwrap(), 1);
     assert!(!is_silenced(&store, "api", now).await.unwrap());
+    let kept = silences_since(&store, 0).await.unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].until, now);
+    assert_eq!(clear_silences(&store, now).await.unwrap(), 0);
 }
 
 #[tokio::test]
@@ -1570,6 +1608,110 @@ async fn an_incident_is_unannounced_until_marked() {
     assert!(incident_notified(&store, id + 1).await.unwrap());
 }
 
+/// Upgraded with a year of incidents and an outage in progress: no recovery
+/// of the past is owed, and a down that names its cause is taken for folded.
+#[tokio::test]
+async fn an_upgrade_owes_no_old_recovery() {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    let mut before = migrator();
+    before.migrations = before
+        .migrations
+        .iter()
+        .filter(|migration| migration.version < 26)
+        .cloned()
+        .collect();
+    before.run(&pool).await.unwrap();
+    for (monitor, start, end, cause, local_only) in [
+        ("old", 100, Some(200), None, None),
+        ("old", 300, Some(400), Some("db"), None),
+        ("db", 500, None, None, None),
+        ("api", 500, None, Some("db"), None),
+        ("edge", 500, None, Some("db"), Some(true)),
+    ] {
+        sqlx::query(
+            "INSERT INTO incidents (monitor_id, started_at, ended_at, cause, local_only, created_at) \
+             VALUES (?, ?, ?, ?, ?, 0)",
+        )
+        .bind(monitor)
+        .bind(start)
+        .bind(end)
+        .bind(cause)
+        .bind(local_only)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    migrator().run(&pool).await.unwrap();
+    let store = Store::from_pools(pool, None);
+    assert_eq!(incident_owing_recovery(&store, "old").await.unwrap(), None);
+    let mut folded = Vec::new();
+    for id in 1..=5 {
+        assert_eq!(recovery_owed(&store, id).await.unwrap(), None);
+        // A channel that takes something now does not make the others look
+        // as if they had missed the down.
+        mark_recovery_taken(&store, id, "ops").await.unwrap();
+        folded.push(incident_folded(&store, id).await.unwrap());
+        mark_incident_taken(&store, id, "ops").await.unwrap();
+        assert_eq!(recovery_owed(&store, id).await.unwrap(), None);
+    }
+    assert_eq!(folded, [false, false, false, true, false]);
+    end_open_incidents(&store, "db").await.unwrap();
+    assert_eq!(incident_owing_recovery(&store, "db").await.unwrap(), None);
+    // The highest id is known from before the upgrade, even once purged.
+    sqlx::query("DELETE FROM incidents WHERE id = 5")
+        .execute(store.sqlx())
+        .await
+        .unwrap();
+    let next = insert_incident_start(&store, "new", None, None, None, &[], None, None)
+        .await
+        .unwrap();
+    assert_eq!(next, 6);
+    assert_eq!(recovery_owed(&store, next).await.unwrap(), Some(Vec::new()));
+}
+
+/// Who is owed a recovery: each channel that took the down, until it takes
+/// the recovery, on the monitor's latest incident only.
+#[tokio::test]
+async fn a_recovery_is_owed_to_who_took_the_down() {
+    let store = Store::in_memory().await;
+    let open = || async {
+        insert_incident_start(&store, "m", None, None, None, &[], None, None)
+            .await
+            .unwrap()
+    };
+    let first = open().await;
+    for channel in ["ops", "phone", "ops"] {
+        mark_incident_taken(&store, first, channel).await.unwrap();
+    }
+    let owed = || async { recovery_owed(&store, first).await.unwrap().unwrap() };
+    assert_eq!(owed().await, ["ops", "phone"]);
+    assert_eq!(incident_owing_recovery(&store, "m").await.unwrap(), None);
+    end_open_incidents(&store, "m").await.unwrap();
+    assert_eq!(
+        incident_owing_recovery(&store, "m").await.unwrap(),
+        Some(first)
+    );
+    mark_recovery_taken(&store, first, "ops").await.unwrap();
+    assert_eq!(owed().await, ["phone"]);
+    // Given up after a day of refusals: a later start owes nothing.
+    forget_recovery(&store, first).await.unwrap();
+    assert_eq!(incident_owing_recovery(&store, "m").await.unwrap(), None);
+
+    // Folded, released, taken.
+    let second = open().await;
+    assert_eq!(incident_owing_recovery(&store, "m").await.unwrap(), None);
+    mark_incident_folded(&store, second).await.unwrap();
+    assert!(incident_notified(&store, second).await.unwrap());
+    assert!(incident_folded(&store, second).await.unwrap());
+    mark_incident_unannounced(&store, second).await.unwrap();
+    assert!(!incident_notified(&store, second).await.unwrap());
+    assert!(!incident_folded(&store, second).await.unwrap());
+}
+
 /// A missed heartbeat is down at once on the page, as it is for the alert; a
 /// check that ran and failed still needs the threshold, and so does a peer.
 #[test]
@@ -1589,8 +1731,13 @@ fn a_missed_heartbeat_is_down_without_the_threshold() {
 
     assert_eq!(derive_status(&[miss(), up()], 3), MonitorState::Down);
     assert_eq!(derive_status(&[failed, up()], 3), MonitorState::Degraded);
-    // A job that says "down" is a check that ran: the threshold applies.
-    assert_eq!(derive_status(&[pushed, up()], 3), MonitorState::Degraded);
+    // A job that says "down" is a check that ran: the threshold applies -
+    // until the scheduler, which looked at it often enough, confirmed it.
+    let pushed = [pushed, up()];
+    let status = |open| derive_confirmed_status(&pushed, 3, open);
+    assert_eq!(status(false), MonitorState::Degraded);
+    assert_eq!(status(true), MonitorState::Down);
+    assert_eq!(derive_confirmed_status(&[up()], 3, true), MonitorState::Up);
     assert_eq!(
         derive_status_by_threshold(&[miss(), up()], 3),
         MonitorState::Degraded
@@ -1886,4 +2033,630 @@ async fn connect_sized_applies_the_cache_and_the_pool_sizes() {
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
     }
+}
+
+/// A strict config with these monitors, for the retention tests.
+fn config_of(monitors: &str) -> Config {
+    toml::from_str(&format!("[page]\n[server]\n{monitors}")).unwrap()
+}
+
+const API: &str = "[[monitors]]\nid = \"api\"\nname = \"API\"\n\
+     target = \"https://example.com\"\ninterval_secs = 60\n";
+
+async fn count(store: &Store, table: &str) -> i64 {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+        .fetch_one(store.sqlx())
+        .await
+        .unwrap()
+}
+
+/// The clock ran five hours ahead for a while, then was set right. Its
+/// buckets were taken for the roll-up frontier: what was recorded since
+/// showed nowhere, was never rolled up, and went with the raw checks.
+#[tokio::test]
+async fn buckets_from_a_clock_that_ran_ahead_hide_and_lose_nothing() {
+    let store = Store::in_memory().await;
+    let now = jiff::Timestamp::now().as_second();
+    let hour = now.div_euclid(3600) * 3600;
+    insert(&store, "m", hour - 7200 + 10, 1, Some(10)).await;
+    roll_up_recent(&store, hour - 3600 + 400).await.unwrap();
+    // Ahead: two checks in the future, rolled up there.
+    insert(&store, "m", hour + 5 * 3600 + 10, 0, None).await;
+    insert(&store, "m", hour + 6 * 3600 + 10, 0, None).await;
+    downsample_hourly(&store, hour + 8 * 3600).await.unwrap();
+    assert_eq!(count(&store, "checks_hourly").await, 3);
+
+    // Set right: a check of the hour that just ended.
+    insert(&store, "m", hour - 3600 + 10, 1, Some(20)).await;
+    let bars = daily_all(&store, now - 2 * SECONDS_PER_DAY, now)
+        .await
+        .unwrap();
+    let up: i64 = bars["m"].iter().map(|day| day.up).sum();
+    let down: i64 = bars["m"].iter().map(|day| day.down).sum();
+    assert_eq!((up, down), (2, 0), "seen before any roll-up");
+    let mut cache = DailyCache::default();
+    let cached = cache
+        .refresh(&store, now - 2 * SECONDS_PER_DAY, now)
+        .await
+        .unwrap();
+    assert_eq!(cached["m"].iter().map(|day| day.up).sum::<i64>(), 2);
+    assert!(
+        latency_hourly(&store, "m", now - SECONDS_PER_DAY)
+            .await
+            .unwrap()
+            .contains(&(hour - 3600, 20))
+    );
+    // The page's status is the last real check, not the future's.
+    let recent = recent_checks(&store, "m", 1).await.unwrap();
+    assert_eq!(recent[0].time, hour - 3600 + 10);
+
+    // The next roll-up covers the hour and clears the future's buckets.
+    downsample_hourly(&store, hour).await.unwrap();
+    let hours: Vec<i64> = sqlx::query_scalar("SELECT hour FROM checks_hourly ORDER BY hour")
+        .fetch_all(store.sqlx())
+        .await
+        .unwrap();
+    assert_eq!(hours, [hour - 7200, hour - 3600]);
+    // Their checks are still there, for when those hours really end.
+    assert_eq!(count(&store, "checks").await, 4);
+}
+
+/// The other way round: a board without a clock battery boots in 1970, and
+/// its whole history is in the future until NTP answers.
+#[tokio::test]
+async fn a_clock_in_the_past_never_deletes_buckets_whose_checks_are_gone() {
+    let store = Store::in_memory().await;
+    let hour = 1_000 * SECONDS_PER_DAY;
+    insert(&store, "m", hour + 10, 1, Some(10)).await;
+    insert(&store, "m", hour + 3600 + 10, 1, Some(10)).await;
+    downsample_hourly(&store, hour + 7200).await.unwrap();
+    downsample_daily(&store, hour + SECONDS_PER_DAY)
+        .await
+        .unwrap();
+    // Retention took the first hour's checks; an older day is only in its
+    // daily bucket.
+    sqlx::query("DELETE FROM checks WHERE time < ?")
+        .bind(hour + 3600)
+        .execute(store.sqlx())
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO checks_daily (monitor_id, day, up_count) VALUES ('m', ?, 9)")
+        .bind(hour - SECONDS_PER_DAY)
+        .execute(store.sqlx())
+        .await
+        .unwrap();
+
+    downsample_hourly(&store, 5 * 3600).await.unwrap();
+    downsample_daily(&store, 0).await.unwrap();
+    // Set right, everything is back.
+    downsample_hourly(&store, hour + 7200).await.unwrap();
+    downsample_daily(&store, hour + SECONDS_PER_DAY)
+        .await
+        .unwrap();
+    assert_eq!(count(&store, "checks_hourly").await, 2);
+    let days: Vec<(i64, i64)> =
+        sqlx::query_as("SELECT day, up_count FROM checks_daily ORDER BY day")
+            .fetch_all(store.sqlx())
+            .await
+            .unwrap();
+    assert_eq!(days, [(hour - SECONDS_PER_DAY, 9), (hour, 2)]);
+}
+
+/// Same board, two retentions: the hour whose checks only one monitor still
+/// has stays whole, and so does all below it. The roll-up resumes above the
+/// newest hour left, so anything dropped there would be a hole for good.
+#[tokio::test]
+async fn a_clock_in_the_past_leaves_no_hole_between_two_retentions() {
+    let store = Store::in_memory().await;
+    let first = 1_000 * SECONDS_PER_DAY;
+    let end = first + 3 * 3600;
+    for hour in 0..3 {
+        for id in ["long", "short"] {
+            insert(&store, id, first + hour * 3600 + 10, 1, Some(10)).await;
+        }
+    }
+    downsample_hourly(&store, end).await.unwrap();
+    sqlx::query("DELETE FROM checks WHERE monitor_id = 'short' AND time < ?")
+        .bind(first + 2 * 3600)
+        .execute(store.sqlx())
+        .await
+        .unwrap();
+
+    // In 1970 for several passes, then set right.
+    for pass in 1..=3 {
+        downsample_hourly(&store, pass * 3600).await.unwrap();
+    }
+    assert_eq!(count(&store, "checks_hourly").await, 4);
+    downsample_hourly(&store, end).await.unwrap();
+    assert_eq!(count(&store, "checks_hourly").await, 6);
+}
+
+/// With the caches: the clock goes back, and what is recorded then is inside
+/// what they had already closed.
+#[tokio::test]
+async fn the_caches_follow_a_clock_that_goes_back() {
+    let store = Store::in_memory().await;
+    let day0 = 100 * SECONDS_PER_DAY;
+    let now = day0 + 30 * 3600;
+    seed_checks(&store, &["a"], day0, now - 3600, 60).await;
+    roll_up_recent(&store, now - 3600).await.unwrap();
+    let (mut window, mut daily, mut spark) = (
+        WindowCache::default(),
+        DailyCache::default(),
+        SparklineCache::default(),
+    );
+    let since = |now: i64| now - SECONDS_PER_DAY;
+    window.refresh(&store, since(now), now).await.unwrap();
+    daily.refresh(&store, day0, now).await.unwrap();
+    spark.refresh(&store, since(now), 720, now).await.unwrap();
+
+    // Forty minutes back, and checks go on from there.
+    let now = now - 2400;
+    seed_checks(&store, &["a"], now - 1200, now, 60).await;
+    assert_eq!(
+        window.refresh(&store, since(now), now).await.unwrap(),
+        window_stats_all(&store, since(now)).await.unwrap()
+    );
+    let bars = |rows: &std::collections::HashMap<String, Vec<DayRow>>| -> Vec<(i64, i64)> {
+        rows["a"].iter().map(|day| (day.up, day.down)).collect()
+    };
+    assert_eq!(
+        bars(&daily.refresh(&store, day0, now).await.unwrap()),
+        bars(&daily_all(&store, day0, now).await.unwrap())
+    );
+    assert_eq!(
+        spark.refresh(&store, since(now), 720, now).await.unwrap()["a"].len(),
+        latency_sparkline_all(&store, since(now), 720)
+            .await
+            .unwrap()["a"]
+            .len()
+    );
+}
+
+/// The raw checks are the hourly buckets' only source: a prune whose hourly
+/// roll-up failed used to delete them all the same.
+#[tokio::test]
+async fn a_failed_hourly_roll_up_keeps_its_raw_source() {
+    let store = Store::in_memory().await;
+    let now = jiff::Timestamp::now().as_second();
+    let config = config_of(API);
+    insert(&store, "api", now - 120 * SECONDS_PER_DAY, 1, Some(10)).await;
+    sqlx::query("ALTER TABLE checks_hourly RENAME COLUMN avg_latency_ms TO away")
+        .execute(store.sqlx())
+        .await
+        .unwrap();
+    let failures = apply_retention(&store, &config, false).await.unwrap();
+    assert!(
+        failures
+            .iter()
+            .any(|failure| failure.starts_with("hourly downsampling failed")),
+        "{failures:?}"
+    );
+    assert_eq!(count(&store, "checks").await, 1);
+
+    sqlx::query("ALTER TABLE checks_hourly RENAME COLUMN away TO avg_latency_ms")
+        .execute(store.sqlx())
+        .await
+        .unwrap();
+    let failures = apply_retention(&store, &config, false).await.unwrap();
+    assert!(failures.is_empty(), "{failures:?}");
+    assert_eq!(count(&store, "checks").await, 0);
+    assert_eq!(count(&store, "checks_daily").await, 1);
+}
+
+/// `retention_days = 1` is the 24h window exactly: the page's cache still has
+/// to read the checks it slid past, up to an hour later.
+#[tokio::test]
+async fn the_24h_window_keeps_its_checks_with_a_day_of_retention() {
+    let store = Store::in_memory().await;
+    let now = jiff::Timestamp::now().as_second();
+    let config = config_of(&format!("{API}retention_days = 1\n"));
+    insert(&store, "api", now - 25 * 3600, 1, Some(10)).await;
+    insert(&store, "api", now - 27 * 3600, 1, Some(10)).await;
+    prune(&store, &config).await.unwrap();
+    let left = check_samples(&store, "api", 0).await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].time, now - 25 * 3600);
+}
+
+/// A yearly job on the default 90 days of retention: its last run was pruned,
+/// and the job read as overdue months before its next one.
+#[tokio::test]
+async fn the_last_heartbeat_outlives_the_retention() {
+    let store = Store::in_memory().await;
+    let now = jiff::Timestamp::now().as_second();
+    let config = config_of(
+        "[[monitors]]\nid = \"job\"\nname = \"Job\"\nkind = \"push\"\ninterval_secs = 60\n\
+         [[monitors]]\nid = \"old\"\nname = \"Old\"\nkind = \"push\"\ninterval_secs = 60\n\
+         [[monitors]]\nid = \"never\"\nname = \"Never\"\nkind = \"push\"\ninterval_secs = 60\n",
+    );
+    let pushed = now - 200 * SECONDS_PER_DAY;
+    insert_push_at(
+        &store,
+        "job",
+        CheckStatus::Down,
+        Some(7),
+        Some("a \"b\""),
+        pushed,
+    )
+    .await
+    .unwrap();
+    // Recorded before pushes left a copy in `meta`: only a check.
+    insert(&store, "old", pushed, 1, Some(5)).await;
+    for id in ["old", "never"] {
+        insert_heartbeat_miss_at(
+            &store,
+            id,
+            FailureKind::MissingHeartbeat,
+            "late",
+            pushed + 60,
+        )
+        .await
+        .unwrap();
+    }
+    let before = last_heartbeat(&store, "job").await.unwrap().unwrap();
+    assert_eq!((before.time, before.latency_ms), (pushed, Some(7)));
+    assert_eq!(before.error.as_deref(), Some("a \"b\""));
+
+    prune(&store, &config).await.unwrap();
+    assert_eq!(count(&store, "checks").await, 0);
+    assert_eq!(last_heartbeat(&store, "job").await.unwrap(), Some(before));
+    assert_eq!(
+        last_heartbeat_time(&store, "old").await.unwrap(),
+        Some(pushed)
+    );
+    assert_eq!(last_heartbeat(&store, "never").await.unwrap(), None);
+    // And the next push is the last heartbeat.
+    insert_push(&store, "never", CheckStatus::Up, None, None)
+        .await
+        .unwrap();
+    assert!(last_heartbeat(&store, "never").await.unwrap().is_some());
+
+    // Turned into another kind, a monitor forgets it.
+    prune(&store, &config_of(&API.replace("api", "job")))
+        .await
+        .unwrap();
+    assert_eq!(last_heartbeat(&store, "job").await.unwrap(), None);
+}
+
+/// SQLite gives the id of the last row out again once it is deleted.
+#[tokio::test]
+async fn an_incident_id_is_never_given_twice() {
+    let store = Store::in_memory().await;
+    let open = || async {
+        insert_incident_start(&store, "m", None, None, None, &[], None, None)
+            .await
+            .unwrap()
+    };
+    let mut cache = IncidentMarksCache::default();
+    let first = open().await;
+    let second = open().await;
+    assert_eq!((first, second), (1, 2));
+    cache.refresh(&store).await.unwrap();
+    sqlx::query("DELETE FROM incidents")
+        .execute(store.sqlx())
+        .await
+        .unwrap();
+    assert_eq!(open().await, 3);
+    // The page sees the new one: it reads the ids above the last it saw.
+    let marks = cache.refresh(&store).await.unwrap();
+    assert!(marks["m"].open_since.is_some());
+}
+
+/// An outage longer than the retention is history from its end, not gone
+/// with it.
+#[tokio::test]
+async fn an_incident_ages_from_its_end() {
+    let store = Store::in_memory().await;
+    for (id, ended) in [(1, 900), (2, 1100)] {
+        sqlx::query(
+            "INSERT INTO incidents (id, monitor_id, started_at, ended_at, created_at) \
+             VALUES (?, 'm', 10, ?, 10)",
+        )
+        .bind(id)
+        .bind(ended)
+        .execute(store.sqlx())
+        .await
+        .unwrap();
+    }
+    prune_incidents(&store, 1000).await.unwrap();
+    let left = recent_incidents(&store, 10).await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].id, 2);
+}
+
+/// Silences and announcements used to vanish from the timeline at the first
+/// prune after they expired.
+#[tokio::test]
+async fn expired_silences_and_announcements_stay_in_the_timeline() {
+    let store = Store::in_memory().await;
+    let now = jiff::Timestamp::now().as_second();
+    for until in [now - 60, now - 400 * SECONDS_PER_DAY] {
+        insert_silence(&store, "api", until, None).await.unwrap();
+        insert_announcement(&store, "Fiber", "", Severity::Info, Some(until))
+            .await
+            .unwrap();
+    }
+    prune(&store, &config_of(API)).await.unwrap();
+    assert_eq!(silences_since(&store, 0).await.unwrap().len(), 1);
+    assert_eq!(announcements_since(&store, 0).await.unwrap().len(), 1);
+}
+
+/// `hora compact` loads the config strictly, which has no built-in monitor:
+/// `--purge-removed` took them for removed ones.
+#[tokio::test]
+async fn purge_removed_keeps_the_built_in_monitors() {
+    use crate::config::{CONFIG_MONITOR_ID, SELF_MONITOR_ID};
+    let store = Store::in_memory().await;
+    let now = jiff::Timestamp::now().as_second();
+    for id in [CONFIG_MONITOR_ID, SELF_MONITOR_ID, "gone"] {
+        insert(&store, id, now - 60, 1, None).await;
+    }
+    apply_retention(&store, &config_of(API), true)
+        .await
+        .unwrap();
+    for (id, left) in [(CONFIG_MONITOR_ID, 1), (SELF_MONITOR_ID, 1), ("gone", 0)] {
+        assert_eq!(
+            recent_checks(&store, id, 5).await.unwrap().len(),
+            left,
+            "{id}"
+        );
+    }
+}
+
+/// A monitor left out for a typo is missing from the config like a removed
+/// one: its history went after a week, its state and windows at once.
+#[tokio::test]
+async fn nothing_is_swept_while_the_config_has_issues() {
+    let store = Store::in_memory().await;
+    let now = jiff::Timestamp::now().as_second();
+    insert(&store, "db", now - 60, 1, None).await;
+    meta_set(&store, "heartbeat_expected_since:job", "5")
+        .await
+        .unwrap();
+    window(&store, "ids:db", now + 60, now + 120).await;
+    let broken = crate::config::parse_lenient(&format!(
+        "[page]\n[server]\n{API}[[monitors]]\nid = \"db\"\nname = \"DB\"\n\
+         target = \"https://example.com\"\ninterval_secs = 0\n"
+    ))
+    .unwrap();
+    assert_eq!(broken.issues.len(), 1, "{:?}", broken.issues);
+    let sweep = |config: Config, at: i64| {
+        let store = store.clone();
+        async move {
+            let pace = retention::Pace::offline();
+            delete_orphans(&store, &config, at, false, &pace)
+                .await
+                .unwrap();
+        }
+    };
+    sweep(broken.clone(), now).await;
+    let later = now + ORPHAN_GRACE_SECS + 60;
+    sweep(broken, later).await;
+    let kept = || async {
+        (
+            recent_checks(&store, "db", 5).await.unwrap().len(),
+            meta_get(&store, "heartbeat_expected_since:job")
+                .await
+                .unwrap()
+                .is_some(),
+            count(&store, "maintenance_windows").await,
+        )
+    };
+    assert_eq!(kept().await, (1, true, 1));
+
+    // Removed for good: the week starts then, not at the typo.
+    sweep(config_of(API), later).await;
+    assert_eq!(kept().await, (1, false, 0));
+    sweep(config_of(API), later + ORPHAN_GRACE_SECS).await;
+    assert_eq!(kept().await.0, 0);
+}
+
+/// Out of time halfway through a removed monitor's checks, the sweep forgot
+/// when it had gone: the rest waited another week, under a log line saying it
+/// was deleted.
+#[tokio::test]
+async fn an_interrupted_purge_goes_on_at_the_next_tick() {
+    let store = Store::in_memory().await;
+    let now = jiff::Timestamp::now().as_second();
+    insert(&store, "gone", now - ORPHAN_GRACE_SECS - 120, 1, Some(5)).await;
+    upsert_cert(&store, "gone", now + 1000, now).await.unwrap();
+    let since = (now - ORPHAN_GRACE_SECS - 60).to_string();
+    meta_set(&store, "orphan_since:gone", &since).await.unwrap();
+    let config = config_of(API);
+
+    delete_orphans(&store, &config, now, false, &retention::Pace::expired())
+        .await
+        .unwrap();
+    assert_eq!(count(&store, "checks").await, 1);
+    assert_eq!(count(&store, "certs").await, 1);
+    assert_eq!(
+        meta_get(&store, "orphan_since:gone").await.unwrap(),
+        Some(since)
+    );
+    delete_orphans(&store, &config, now, false, &retention::Pace::offline())
+        .await
+        .unwrap();
+    assert_eq!(count(&store, "checks").await, 0);
+    assert_eq!(meta_get(&store, "orphan_since:gone").await.unwrap(), None);
+}
+
+/// A database file in a directory of its own, removed when dropped.
+struct TempDb {
+    dir: std::path::PathBuf,
+    path: String,
+}
+
+impl TempDb {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("hora-db-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hora.db").to_str().unwrap().to_owned();
+        Self { dir, path }
+    }
+}
+
+impl Drop for TempDb {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// While another connection holds the write lock no check can be stored; a
+/// `SELECT 1` answered all the same.
+#[tokio::test]
+async fn ping_sees_a_locked_database() {
+    let db = TempDb::new("ping");
+    let store = connect(&db.path).await.unwrap();
+    store.ping().await.unwrap();
+    let other = connect(&db.path).await.unwrap();
+    let lock = other.sqlx().begin_with("BEGIN IMMEDIATE").await.unwrap();
+    tokio::time::sleep(PING_FRESH).await;
+    let locked = tokio::time::timeout(Duration::from_millis(300), store.ping()).await;
+    assert!(!matches!(locked, Ok(Ok(()))), "{locked:?}");
+    lock.rollback().await.unwrap();
+    // The ping given up on left no transaction behind.
+    store.ping().await.unwrap();
+    insert(&other, "m", 100, 1, None).await;
+    other.close().await;
+    store.close().await;
+}
+
+/// A bare `PRAGMA optimize` on a connection just opened analyzed nothing.
+#[tokio::test]
+async fn opening_a_database_gives_the_planner_its_statistics() {
+    let db = TempDb::new("stats");
+    let store = connect(&db.path).await.unwrap();
+    seed_checks(&store, &["a", "b"], 0, 60_000, 60).await;
+    store.close().await;
+    let store = connect(&db.path).await.unwrap();
+    let analyzed: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_stat1 WHERE tbl = 'checks'")
+            .fetch_one(store.sqlx())
+            .await
+            .unwrap();
+    assert!(analyzed > 0);
+    store.close().await;
+}
+
+/// A command opens the database as it is: a daemon of the version before may
+/// be running on it.
+#[tokio::test]
+async fn an_existing_database_is_opened_without_migrating_it() {
+    let db = TempDb::new("schema");
+    assert!(
+        connect_existing(&db.path, PoolSizing::default())
+            .await
+            .is_err()
+    );
+    assert!(!std::path::Path::new(&db.path).exists(), "never created");
+
+    connect(&db.path).await.unwrap().close().await;
+    let store = connect_existing(&db.path, PoolSizing::default())
+        .await
+        .unwrap();
+    assert_eq!(schema_state(&store).await.unwrap(), SchemaState::Current);
+    // As an older version left it.
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 27")
+        .execute(store.sqlx())
+        .await
+        .unwrap();
+    store.close().await;
+    let store = connect_existing(&db.path, PoolSizing::default())
+        .await
+        .unwrap();
+    assert_eq!(schema_state(&store).await.unwrap(), SchemaState::Behind);
+    // As a newer one did.
+    sqlx::query("UPDATE _sqlx_migrations SET version = 9999 WHERE version = 25")
+        .execute(store.sqlx())
+        .await
+        .unwrap();
+    assert_eq!(schema_state(&store).await.unwrap(), SchemaState::Ahead);
+    store.close().await;
+}
+
+/// The history sorts of the newest alerts seek instead of reading the table.
+#[tokio::test]
+async fn the_newest_pushed_alerts_are_read_from_an_index() {
+    let store = Store::in_memory().await;
+    let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+        "EXPLAIN QUERY PLAN SELECT id FROM pushed_alerts \
+         ORDER BY created_at DESC, id DESC LIMIT 5",
+    )
+    .fetch_all(store.sqlx())
+    .await
+    .unwrap();
+    let plan: Vec<String> = plan.into_iter().map(|row| row.3).collect();
+    assert!(
+        plan[0].contains("idx_pushed_alerts_created") && plan.len() == 1,
+        "{plan:?}"
+    );
+}
+
+/// Checks a clock that ran ahead left in the future count for nothing until
+/// their time, and give way to the real one then.
+#[tokio::test]
+async fn checks_from_the_future_are_neither_counted_nor_in_the_way() {
+    let store = Store::in_memory().await;
+    let now = jiff::Timestamp::now().as_second();
+    insert(&store, "m", now - 10, 1, Some(5)).await;
+    insert(&store, "m", now + 86_400, 0, Some(9_000)).await;
+    assert_eq!(availability(&store, "m", 0).await.unwrap(), (1, 1));
+    assert_eq!(availability_all(&store, 0).await.unwrap()["m"], (1, 1));
+    assert_eq!(latency_series(&store, "m", 0, 1).await.unwrap().len(), 1);
+    assert_eq!(last_check_time(&store, "m").await.unwrap(), Some(now - 10));
+
+    // The very second a real check is recorded in.
+    for time in now..now + 3 {
+        insert(&store, "busy", time, 0, None).await;
+    }
+    let up = crate::probe::Outcome {
+        status: CheckStatus::Up,
+        latency_ms: Some(5),
+        status_code: None,
+        error: None,
+        reason: None,
+        snapshot: None,
+    };
+    insert_check(&store, "busy", &up).await.unwrap();
+    let kept: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM checks WHERE monitor_id = 'busy' AND status = 1")
+            .fetch_one(store.sqlx())
+            .await
+            .unwrap();
+    assert_eq!(kept, 1);
+}
+
+/// A day some monitor's bucket cannot be made again for stays, and so do all
+/// below it: the roll-up goes on above the newest day, whoever's it is.
+#[tokio::test]
+async fn a_day_written_too_early_goes_for_every_monitor_or_none() {
+    let store = Store::in_memory().await;
+    let day = 1_000 * SECONDS_PER_DAY;
+    let hourly = async |id: &str, at: i64| {
+        sqlx::query("INSERT INTO checks_hourly (monitor_id, hour, up_count) VALUES (?, ?, 5)")
+            .bind(id)
+            .bind(at)
+            .execute(store.sqlx())
+            .await
+            .unwrap();
+    };
+    for id in ["a", "b"] {
+        for at in [day, day + SECONDS_PER_DAY] {
+            hourly(id, at).await;
+        }
+    }
+    downsample_daily(&store, day + 2 * SECONDS_PER_DAY)
+        .await
+        .unwrap();
+    assert_eq!(count(&store, "checks_daily").await, 4);
+    // The second day can be made again for `a` only.
+    sqlx::query("DELETE FROM checks_hourly WHERE monitor_id = 'b' AND hour > ?")
+        .bind(day)
+        .execute(store.sqlx())
+        .await
+        .unwrap();
+    downsample_daily(&store, day).await.unwrap();
+    assert_eq!(count(&store, "checks_daily").await, 4);
 }

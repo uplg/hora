@@ -7,6 +7,126 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-21
+
+The result of a complete review of the project, security included. Two
+behaviours are new: Hora no longer takes its own loss of network for an
+outage of everything, and ntfy says which node a notification comes from.
+Two migrations, both quick. Some configs are now refused by `hora check`: see
+the [upgrade notes](https://github.com/uplg/hora/blob/main/UPGRADES.md).
+
+### Added
+
+- **An offline host blames nobody.** When the machine Hora runs on lost its
+  network, every monitor was counted down until it came back. A check that
+  fails for lack of an answer now first tries a few reference addresses; if
+  none answers, it is skipped: no failure recorded, no incident, no alert.
+  Heartbeats that could not come in are waited for. `hora-self` reports it,
+  and one message gives the times once the network is back. Targets on
+  internal addresses are still judged. `[connectivity]` sets the addresses or
+  turns it off; a node without internet access behaves as before.
+- **ntfy names the node.** With several Hora nodes, the title starts with the
+  sender's `[health] id`: `[hora-a] API is DOWN`. A single node's titles do
+  not change.
+- **More to see with a group token**: `/history`, its feed and `/timeline`,
+  restricted to the group.
+- **`hora check` warns** about settings that have no effect where they are
+  written.
+
+### Security
+
+- **A monitored server could stop Hora through `jq`**: a string times a number
+  repeats the string, so the answer chose how much memory was allocated.
+  Repeating a string is refused, and expressions run within the check's
+  timeout.
+- **A request without any right could exhaust the memory**: whatever was given
+  as `?token=` was copied into every link of the page, so 65 KB asked for
+  21 MB. Only a token that opened the page follows the links.
+- **A `cert_pin` could be satisfied without the key**, by replaying the
+  public certificate. The server's signature is now verified. A certificate too
+  old for that (X.509 v1, RSA 1024) is still watched for its expiry, never
+  taken for pinned.
+- **A private monitor's name could show through `depends_on`** to a viewer
+  who may not see it, and the peers were listed in the public summary.
+- **An external dead-man receiver was treated as a Hora node**: it was sent
+  the targets that were down and counted as a witness. Only a peer with a
+  `ping_token` or a `witness_url` is asked anything.
+- **One token, one role.** The same value for two roles is refused by
+  `hora check`.
+- **Secrets stay out of errors**: a syntax error no longer quotes the file,
+  and release and channel failures mask credentials.
+- **HTTP/2 in clear text is refused.** Its control frames kept connections
+  past every deadline.
+- **Every line of the client-IP header counts**, so a client cannot choose the
+  address it is rate-limited by. A `HEAD` on a push URL records nothing.
+
+### Changed
+
+- **A cause covers its dependents for as long as it is down.** A dependent
+  confirmed ten minutes later is folded too, and one that outlives its cause
+  gets its own alert, where it stayed silent for good.
+- **Recoveries are not lost**: one held back by a silence, a restart or a
+  failing channel is still sent, only to the channels that took the down.
+  Degraded and burn-rate alerts are sent again until a channel takes them.
+- **A mute starts the failure count again** and holds back the downs already
+  waiting to be sent.
+- **Channels follow only 307 and 308 redirects.** After the others the alert
+  became an empty `GET`, whose 200 counted as delivered.
+- **DNS monitors ask the DNS only**, not `/etc/hosts` nor the search domains,
+  and compare answers without regard to case or a final dot.
+- **`keyword_invert` fails on a body cut at `max_body_kb`.**
+- **An MQTT monitor waits for its first message as long as `max_age_secs`**,
+  counted over reconnections and restarts.
+- **Uptimes round down**, so `100 %` means not one failed check, and an SLO is
+  judged on the counts. A down only this node saw is no longer an outage in the
+  monthly report.
+- **The error budget counts the time a monitor was watched**, on the page, in the
+  digest and in the burn alert: a failed check on a monitor added an hour ago
+  no longer spends a share of the whole day.
+- **A peer asked about a target it knows to be slow** says it cannot tell,
+  rather than "down" after 7 s.
+- **The history feed has an id of its own** per Hora and per group.
+- **Commands never migrate the database.** Only the daemon and `hora compact`
+  do.
+- **`witness_url` is only derived from `ping_url` with a `ping_token`.**
+- **Dependencies at their latest.** tokio 1.55, notify 9.0.1, croner 5.1 (a
+  cron day such as `15W5`, read as `15W`, is now refused) and both lock files
+  refreshed. Docs site: Astro 7.5.3, Starlight 0.43.4. Actions: install-action
+  2.91.6, upload-pages-artifact 5.0.1, Bun 1.5.0.
+
+### Fixed
+
+- **Peers**: with `quorum`, a node that believed itself isolated could keep a
+  peer's outage quiet for good; it now waits 10 minutes at most. A peer asked
+  to confirm answers in time, and 503 when it cannot check. A heartbeat
+  withheld because every channel failed resumes once one is repaired.
+- **History**: a clock running ahead no longer costs hours of history, raw
+  checks go only once rolled up, incidents age from their end, incident ids are
+  never reused, and nothing is deleted while the config has faulty entries. A
+  job rarer than the retention is no longer overdue once its last run is
+  pruned.
+- **`hora compact`** leaves a whole database at its path at every step, and a
+  database missing beside its `.bak` is an error, not a new empty one.
+- **Configuration**: `[monitors]` in single brackets no longer empties the
+  fleet, a duplicate id no longer takes a neighbour out, a route left without
+  a channel goes to the channels no monitor names (to all if there are none),
+  a peer with a clear-text URL is left out of the confirmations without ending
+  them for the others, `allowed_origins = ["*"]` no longer ends the
+  daemon.
+- **Start and stop**: a stalled client no longer holds the start of the
+  monitors, an edit made while Hora starts is applied, and a stop asked while it
+  starts is clean.
+- **Probes**: a timeout above 10 s applies to connecting too, a stuck plugin
+  no longer holds its monitor, nor leaves behind what it detached (Linux), a broken body no longer hides the status, and
+  each ping carries its own identifier.
+- **Digest**: sent once even when the database takes no write, and tried again
+  for a day when no channel takes it.
+- **`hora tune`** counts retries and missed heartbeats as the scheduler does;
+  **`hora import kuma`** always produces a config that loads; **`hora doctor`**
+  accepts an IPv6-only host, and reports the channels and plugins the daemon
+  would refuse; **`hora top`** restores the terminal when killed.
+- **Release watch**: a final release is newer than its own prereleases.
+
 ## [0.14.0] - 2026-12-14
 
 The upstream release watch leaves GitHub: a monitor can name a project on a
@@ -2233,7 +2353,8 @@ Initial release.
   amd64/arm64), with GitHub Actions for CI (fmt, clippy, tests, cargo-deny) and
   publishing to GHCR.
 
-[Unreleased]: https://github.com/uplg/hora/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/uplg/hora/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/uplg/hora/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/uplg/hora/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/uplg/hora/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/uplg/hora/compare/v0.12.3...v0.13.0
