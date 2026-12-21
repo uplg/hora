@@ -37,6 +37,9 @@ the [upgrade notes](UPGRADES.md).
   repeats the string, so the answer chose how much memory was allocated.
   Repeating a string is refused, and expressions run within the check's
   timeout.
+- **A request without any right could exhaust the memory**: whatever was given
+  as `?token=` was copied into every link of the page, so 65 KB asked for
+  21 MB. Only a token that opened the page follows the links.
 - **A `cert_pin` could be satisfied without the key**, by replaying the
   public certificate. The server's signature is now verified.
 - **A private monitor's name could show through `depends_on`** to a viewer
