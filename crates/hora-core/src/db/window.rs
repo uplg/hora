@@ -20,7 +20,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use super::Store;
 
 use super::DayRow;
-use super::aggregates::{DayCounts, Point, merge_days, read_daily_buckets, read_raw_days};
+use super::aggregates::{
+    DayCounts, Point, hourly_frontier, merge_days, read_daily_buckets, read_raw_days,
+};
 use crate::SECONDS_PER_DAY;
 use crate::histogram::LatencyHistogram;
 
@@ -35,15 +37,6 @@ pub struct WindowStats {
     pub total: i64,
     /// Every latency sample (any status).
     pub latency: LatencyHistogram,
-}
-
-/// The roll-up frontier: hours below it are in `checks_hourly`. `None`
-/// before the first roll-up.
-async fn hourly_frontier(store: &Store) -> sqlx::Result<Option<i64>> {
-    let newest: Option<i64> = sqlx::query_scalar("SELECT MAX(hour) FROM checks_hourly")
-        .fetch_one(store.sqlx())
-        .await?;
-    Ok(newest.map(|hour| hour + SECONDS_PER_HOUR))
 }
 
 /// [`WindowStats`] per monitor for every check at or after `since`.
@@ -64,7 +57,8 @@ pub async fn window_stats_all(
     since: i64,
 ) -> sqlx::Result<HashMap<String, WindowStats>> {
     let first_hour = ceil_to(since, SECONDS_PER_HOUR);
-    let frontier = hourly_frontier(store).await?.unwrap_or(first_hour);
+    let now = jiff::Timestamp::now().as_second();
+    let frontier = hourly_frontier(store, now).await?.unwrap_or(first_hour);
     let rolled_end = frontier.max(first_hour);
     let mut stats: HashMap<String, WindowStats> = HashMap::new();
     add_raw(store, &mut stats, since, first_hour, Raw::Add).await?;
@@ -132,7 +126,7 @@ impl WindowCache {
         now: i64,
     ) -> sqlx::Result<HashMap<String, WindowStats>> {
         let first_hour = ceil_to(since, SECONDS_PER_HOUR);
-        let frontier = hourly_frontier(store).await?.unwrap_or(first_hour);
+        let frontier = hourly_frontier(store, now).await?.unwrap_or(first_hour);
         let rolled_end = frontier.max(first_hour);
         let fresh = !self.ready
             || first_hour != self.first_hour
@@ -369,7 +363,12 @@ impl SparklineCache {
     ) -> sqlx::Result<HashMap<String, Vec<Point>>> {
         let first_bucket = since.div_euclid(bucket_secs);
         let lead_end = (first_bucket + 1) * bucket_secs;
-        if bucket_secs != self.bucket_secs || self.closed_until < lead_end {
+        // `closed_until > now`: the clock went back, and what is recorded from
+        // now on falls inside buckets already closed.
+        if bucket_secs != self.bucket_secs
+            || self.closed_until < lead_end
+            || self.closed_until > now.max(lead_end)
+        {
             *self = Self {
                 bucket_secs,
                 closed_until: lead_end,
@@ -483,7 +482,7 @@ impl DailyCache {
         until: i64,
     ) -> sqlx::Result<HashMap<String, Vec<DayRow>>> {
         // The same frontier as `daily_all`.
-        let frontier = hourly_frontier(store)
+        let frontier = hourly_frontier(store, until + 1)
             .await?
             .map_or(since, |frontier| since.max(frontier).min(until + 1));
         let first_day = ceil_to(since, SECONDS_PER_DAY);
@@ -516,7 +515,9 @@ impl DailyCache {
             self.end = cached_end;
         }
 
-        if self.tail_start != frontier || self.tail_end < frontier {
+        // `until < tail_end`: the clock went back, and what is recorded from
+        // now on falls inside the range already summed.
+        if self.tail_start != frontier || self.tail_end < frontier || until < self.tail_end {
             self.tail_start = frontier;
             self.tail_end = frontier;
             self.tail = HashMap::new();

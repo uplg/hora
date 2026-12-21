@@ -115,26 +115,18 @@ pub async fn active_announcements(store: &Store, now: i64) -> sqlx::Result<Vec<A
     .await
 }
 
-/// Delete every announcement (pinned or expired), returning how many were
-/// still pinned.
+/// Delete the announcements still pinned, returning how many there were. The
+/// expired ones are history: the timeline keeps them.
 ///
 /// # Errors
 ///
 /// Returns an error if the deletion fails.
 pub async fn clear_announcements(store: &Store, now: i64) -> sqlx::Result<u64> {
-    // One statement: the count describes exactly the rows deleted, even when
-    // an announcement is pinned concurrently.
-    let deleted: Vec<Option<i64>> = sqlx::query_scalar("DELETE FROM announcements RETURNING until")
-        .fetch_all(store.sqlx())
+    let deleted = sqlx::query("DELETE FROM announcements WHERE until IS NULL OR until > ?")
+        .bind(now)
+        .execute(store.sqlx())
         .await?;
-    Ok(count_active(deleted.into_iter(), now))
-}
-
-/// How many of the deleted rows' expiries were still in force at `now`
-/// (`None` = no expiry).
-fn count_active(untils: impl Iterator<Item = Option<i64>>, now: i64) -> u64 {
-    let active = untils.filter(|until| until.is_none_or(|until| until > now));
-    u64::try_from(active.count()).unwrap_or(u64::MAX)
+    Ok(deleted.rows_affected())
 }
 
 /// An operator-recorded event marker ("deploy api v2.3"): the "what changed?"
@@ -319,11 +311,13 @@ pub struct Silence {
 }
 
 /// Record an ad-hoc silence: alerts for `monitor_id` (or `*` for all) are
-/// muted until `until`.
+/// muted until `until`. For tests: the API and the CLI go through
+/// [`insert_silences`].
 ///
 /// # Errors
 ///
 /// Returns an error if the insert fails.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn insert_silence(
     store: &Store,
     monitor_id: &str,
@@ -401,15 +395,16 @@ pub async fn active_silences(store: &Store, now: i64) -> sqlx::Result<Vec<Silenc
     .await
 }
 
-/// Delete every silence (active or expired), returning how many were active.
+/// End every active silence at `now`, returning how many there were. The rows
+/// stay, for the timeline: what they muted until now is history.
 ///
 /// # Errors
 ///
-/// Returns an error if the deletion fails.
+/// Returns an error if the update fails.
 pub async fn clear_silences(store: &Store, now: i64) -> sqlx::Result<u64> {
-    // One statement, so the count matches the rows actually deleted.
-    let deleted: Vec<i64> = sqlx::query_scalar("DELETE FROM silences RETURNING until")
-        .fetch_all(store.sqlx())
+    let ended = sqlx::query("UPDATE silences SET until = ?1 WHERE until > ?1")
+        .bind(now)
+        .execute(store.sqlx())
         .await?;
-    Ok(count_active(deleted.into_iter().map(Some), now))
+    Ok(ended.rows_affected())
 }

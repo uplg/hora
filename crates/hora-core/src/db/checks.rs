@@ -1,6 +1,6 @@
 //! Raw check rows: probe results, push heartbeats and missed heartbeats.
 
-use super::Store;
+use super::{LAST_HEARTBEAT_META_PREFIX, Store};
 
 use crate::probe::{FailureKind, Outcome};
 use crate::status::{CheckStatus, MonitorState};
@@ -58,7 +58,10 @@ struct CheckRow<'a> {
 /// recorded miss replaces the miss, so the heartbeat that ends the streak is
 /// not lost). Probes and misses never overwrite: a same-second duplicate probe
 /// is a no-op, and a miss must not erase the push it raced with.
-async fn insert_check_row(store: &Store, row: CheckRow<'_>) -> sqlx::Result<()> {
+async fn insert_check_row(
+    db: impl sqlx::SqliteExecutor<'_>,
+    row: CheckRow<'_>,
+) -> sqlx::Result<()> {
     let sql = if row.source == CheckSource::Push {
         "INSERT INTO checks \
             (time, monitor_id, status, latency_ms, status_code, error, reason, source) \
@@ -81,7 +84,7 @@ async fn insert_check_row(store: &Store, row: CheckRow<'_>) -> sqlx::Result<()> 
         .bind(row.error)
         .bind(row.reason.map(FailureKind::code))
         .bind(row.source.as_str())
-        .execute(store.sqlx())
+        .execute(db)
         .await?;
     Ok(())
 }
@@ -93,7 +96,7 @@ async fn insert_check_row(store: &Store, row: CheckRow<'_>) -> sqlx::Result<()> 
 /// Returns an error if the insert fails.
 pub async fn insert_check(store: &Store, monitor_id: &str, outcome: &Outcome) -> sqlx::Result<()> {
     insert_check_row(
-        store,
+        store.sqlx(),
         CheckRow {
             time: jiff::Timestamp::now().as_second(),
             monitor_id,
@@ -139,7 +142,7 @@ pub(super) async fn insert_heartbeat_miss_at(
     time: i64,
 ) -> sqlx::Result<()> {
     insert_check_row(
-        store,
+        store.sqlx(),
         CheckRow {
             time,
             monitor_id,
@@ -186,8 +189,9 @@ pub(super) async fn insert_push_at(
     message: Option<&str>,
     time: i64,
 ) -> sqlx::Result<()> {
+    let mut tx = store.sqlx().begin().await?;
     insert_check_row(
-        store,
+        &mut *tx,
         CheckRow {
             time,
             monitor_id,
@@ -201,13 +205,32 @@ pub(super) async fn insert_push_at(
         },
     )
     .await?;
+    // With the row, so the two never disagree (see `last_heartbeat`).
+    sqlx::query(
+        "INSERT INTO meta (key, value) VALUES (?, json_array(?, ?, ?, ?)) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(format!("{LAST_HEARTBEAT_META_PREFIX}{monitor_id}"))
+    .bind(time)
+    .bind(status)
+    .bind(latency_ms)
+    .bind(message)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
     // Only once it is stored, so the woken task reads it.
     store.push_updates.notify(monitor_id);
     Ok(())
 }
 
+/// How far ahead of the clock a check may be stamped and still count as
+/// recent: a small step back of the clock, not one that ran a day ahead.
+const RECENT_AHEAD_SECS: i64 = 60;
+
 /// The last `limit` checks for a monitor, newest first. One query serves both the
 /// current status (from the statuses) and the latest sample (the first row).
+/// Checks stamped in the future - recorded while the clock ran ahead - are
+/// left out: they would stay "the latest" until the clock caught up with them.
 ///
 /// # Errors
 ///
@@ -219,9 +242,10 @@ pub async fn recent_checks(
 ) -> sqlx::Result<Vec<Latest>> {
     sqlx::query_as::<_, Latest>(
         "SELECT time, latency_ms, status, error, reason FROM checks \
-         WHERE monitor_id = ? ORDER BY time DESC LIMIT ?",
+         WHERE monitor_id = ? AND time <= ? ORDER BY time DESC LIMIT ?",
     )
     .bind(monitor_id)
+    .bind(jiff::Timestamp::now().as_second() + RECENT_AHEAD_SECS)
     .bind(limit)
     .fetch_all(store.sqlx())
     .await
@@ -238,9 +262,9 @@ pub struct CheckSample {
 
 /// Every stored check for a monitor since `since`, oldest first - the raw
 /// material [`crate::tune`] replays against alternative thresholds. Raw rows
-/// survive the monitor's full retention window (default 90 days): the 7-day
-/// downsampling only *copies* them into the hourly aggregate, so this reaches
-/// as far back as retention even though [`latency_series`](super::latency_series) reads the buckets.
+/// survive the monitor's full retention window (default 90 days): the hourly
+/// roll-up only *copies* them into `checks_hourly`, so this reaches as far
+/// back as retention.
 ///
 /// # Errors
 ///
@@ -314,6 +338,15 @@ pub struct Heartbeat {
     pub error: Option<String>,
 }
 
+/// The columns of a `meta` heartbeat copy: all null for a monitor known never
+/// to have sent one.
+type HeartbeatCopy = (
+    Option<i64>,
+    Option<CheckStatus>,
+    Option<i64>,
+    Option<String>,
+);
+
 /// A monitor's most recent heartbeat, ignoring recorded misses. Heartbeat
 /// staleness must be measured from this, not from [`last_check_time`]: a
 /// recorded miss has a fresh timestamp, so using the latter would reset the
@@ -325,6 +358,14 @@ pub struct Heartbeat {
 /// alert. Rows written before the `source` column existed are read as they
 /// always were: positive statuses are heartbeats, downs are misses.
 ///
+/// It is read from `meta`, where every push leaves a copy, not from the
+/// checks: finding it there means walking back over every miss recorded since
+/// (months of them for a dead job, on each evaluation), and it is gone once
+/// retention has pruned it - a yearly job was then overdue with its last run
+/// on time. A monitor without a copy yet (its last push predates the copies)
+/// is looked up in its checks; the first prune then makes the copy
+/// ([`copy_last_heartbeats`]).
+///
 /// # Errors
 ///
 /// Returns an error if the query fails.
@@ -333,6 +374,22 @@ pub async fn last_heartbeat(store: &Store, monitor_id: &str) -> sqlx::Result<Opt
     store
         .heartbeat_reads
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let copy: Option<HeartbeatCopy> = sqlx::query_as(
+        "SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), \
+                json_extract(value, '$[2]'), json_extract(value, '$[3]') \
+             FROM meta WHERE key = ?",
+    )
+    .bind(format!("{LAST_HEARTBEAT_META_PREFIX}{monitor_id}"))
+    .fetch_optional(store.sqlx())
+    .await?;
+    if let Some((time, status, latency_ms, error)) = copy {
+        return Ok(time.zip(status).map(|(time, status)| Heartbeat {
+            time,
+            status,
+            latency_ms,
+            error,
+        }));
+    }
     sqlx::query_as::<_, Heartbeat>(
         "SELECT time, status, latency_ms, error FROM checks \
          WHERE monitor_id = ? AND (source = 'push' OR (source = 'probe' AND status != 0)) \
@@ -341,6 +398,30 @@ pub async fn last_heartbeat(store: &Store, monitor_id: &str) -> sqlx::Result<Opt
     .bind(monitor_id)
     .fetch_optional(store.sqlx())
     .await
+}
+
+/// Make the `meta` copy [`last_heartbeat`] reads for each of `monitor_ids`
+/// that has none, before retention can prune the check it is made from. Once
+/// per monitor; every later push keeps the copy current.
+pub(super) async fn copy_last_heartbeats(store: &Store, monitor_ids: &[&str]) -> sqlx::Result<()> {
+    let ids =
+        serde_json::to_string(monitor_ids).map_err(|err| sqlx::Error::Encode(Box::new(err)))?;
+    // OR IGNORE: a push stored meanwhile is fresher.
+    sqlx::query(
+        "INSERT OR IGNORE INTO meta (key, value) \
+         SELECT ?1 || ids.value, COALESCE(( \
+            SELECT json_array(time, status, latency_ms, error) FROM checks \
+            WHERE monitor_id = ids.value \
+              AND (source = 'push' OR (source = 'probe' AND status != 0)) \
+            ORDER BY time DESC LIMIT 1), 'null') \
+         FROM json_each(?2) AS ids \
+         WHERE NOT EXISTS (SELECT 1 FROM meta WHERE key = ?1 || ids.value)",
+    )
+    .bind(LAST_HEARTBEAT_META_PREFIX)
+    .bind(ids)
+    .execute(store.sqlx())
+    .await?;
+    Ok(())
 }
 
 /// The timestamp of a monitor's most recent heartbeat (see [`last_heartbeat`]).

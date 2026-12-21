@@ -170,7 +170,6 @@ pub async fn delete_maintenance_window(store: &Store, id: i64) -> sqlx::Result<b
     Ok(deleted.rows_affected() > 0)
 }
 
-/// Drop the windows that ended before `cutoff`.
 /// End a window at `now`: what it already muted stays on record, the rest
 /// is given back. A window that would then be another one's twin (same origin,
 /// selector and hours) is deleted instead.
@@ -190,6 +189,7 @@ pub async fn end_maintenance_window(store: &Store, id: i64, now: i64) -> sqlx::R
     Ok(())
 }
 
+/// Drop the windows that ended before `cutoff`.
 pub(super) async fn prune_maintenance_windows(store: &Store, cutoff: i64) -> sqlx::Result<()> {
     sqlx::query("DELETE FROM maintenance_windows WHERE ends_at < ?")
         .bind(cutoff)

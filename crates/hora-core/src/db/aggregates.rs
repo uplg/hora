@@ -101,6 +101,22 @@ pub async fn availability_all(
         .collect())
 }
 
+/// The roll-up frontier at `now`: the hours below it are in `checks_hourly`,
+/// the checks from it on are read raw. `None` before the first roll-up.
+///
+/// Only hours that have ended by `now` count. A clock that ran ahead for a
+/// while leaves buckets in the future: taken for the frontier, they would
+/// hide every raw check recorded since it was set right (see
+/// `retention::downsample_hourly`, which clears them).
+pub(super) async fn hourly_frontier(store: &Store, now: i64) -> sqlx::Result<Option<i64>> {
+    let newest: Option<i64> =
+        sqlx::query_scalar("SELECT MAX(hour) FROM checks_hourly WHERE hour <= ?")
+            .bind(now.saturating_sub(3600))
+            .fetch_one(store.sqlx())
+            .await?;
+    Ok(newest.map(|hour| hour + 3600))
+}
+
 /// Daily up/down/degraded aggregates per monitor over `[since, until]`, oldest
 /// first. The page passes its current timestamp as `until`; the monthly report
 /// passes the end of the month (or now, for the running month), so later data
@@ -125,11 +141,10 @@ pub async fn daily_all(
     since: i64,
     until: i64,
 ) -> sqlx::Result<HashMap<String, Vec<DayRow>>> {
-    let newest_hour: Option<i64> = sqlx::query_scalar("SELECT MAX(hour) FROM checks_hourly")
-        .fetch_one(store.sqlx())
-        .await?;
     // Past `until` nothing is read, so the frontier never needs to exceed it.
-    let frontier = newest_hour.map_or(since, |hour| since.max(hour + 3600).min(until + 1));
+    let frontier = hourly_frontier(store, until + 1)
+        .await?
+        .map_or(since, |frontier| since.max(frontier).min(until + 1));
     let raw = read_raw_days(store, frontier, until).await?;
     let hourly = read_hourly_days(store, since, frontier).await?;
     let daily = read_daily_buckets(store, since, until).await?;
@@ -355,10 +370,9 @@ pub async fn latency_hourly(
     monitor_id: &str,
     since: i64,
 ) -> sqlx::Result<Vec<(i64, i64)>> {
-    let newest_hour: Option<i64> = sqlx::query_scalar("SELECT MAX(hour) FROM checks_hourly")
-        .fetch_one(store.sqlx())
-        .await?;
-    let frontier = newest_hour.map_or(since, |hour| since.max(hour + 3600));
+    let frontier = hourly_frontier(store, jiff::Timestamp::now().as_second())
+        .await?
+        .map_or(since, |frontier| since.max(frontier));
     let buckets = sqlx::query_as::<_, (i64, i64)>(
         "SELECT hour, avg_latency_ms FROM checks_hourly \
          WHERE monitor_id = ?1 AND hour >= ?2 AND hour < ?3 AND avg_latency_ms IS NOT NULL",

@@ -54,12 +54,27 @@ pub async fn insert_incident_start(
 ) -> sqlx::Result<i64> {
     let now = jiff::Timestamp::now().as_second();
     let impacted_json = serde_json::to_string(impacted).unwrap_or_else(|_| "[]".to_owned());
-    let result = sqlx::query(
-        "INSERT INTO incidents \
-            (monitor_id, started_at, error, reason, cause, impacted, snapshot, event, \
-             created_at, notified) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+    let mut tx = store.sqlx().begin().await?;
+    // An id is never given twice: SQLite alone would hand the highest one out
+    // again once its incident is purged, and `/incident/{id}` links, or the
+    // marks cache reading "ids above the last one seen", would then be wrong.
+    // The highest ever given is kept in `meta` (seeded by migration 0027).
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO meta (key, value) \
+         VALUES ('incident_last_id', COALESCE((SELECT MAX(id) FROM incidents), 0) + 1) \
+         ON CONFLICT(key) DO UPDATE SET value = \
+            MAX(CAST(value AS INTEGER), COALESCE((SELECT MAX(id) FROM incidents), 0)) + 1 \
+         RETURNING CAST(value AS INTEGER)",
     )
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO incidents \
+            (id, monitor_id, started_at, error, reason, cause, impacted, snapshot, event, \
+             created_at, notified) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+    )
+    .bind(id)
     .bind(monitor_id)
     .bind(now)
     .bind(error)
@@ -69,9 +84,10 @@ pub async fn insert_incident_start(
     .bind(snapshot)
     .bind(event)
     .bind(now)
-    .execute(store.sqlx())
+    .execute(&mut *tx)
     .await?;
-    Ok(result.last_insert_rowid())
+    tx.commit().await?;
+    Ok(id)
 }
 
 /// Record how an incident's down was routed: `true` while it is local-only
@@ -160,11 +176,13 @@ pub async fn update_incident_vantage(
     Ok(())
 }
 
-/// Record the end of an incident (monitor recovering).
+/// Record the end of one incident. For tests: the scheduler ends every open
+/// one at once ([`end_open_incidents`]).
 ///
 /// # Errors
 ///
 /// Returns an error if the update fails.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn update_incident_end(store: &Store, incident_id: i64) -> sqlx::Result<()> {
     let now = jiff::Timestamp::now().as_second();
     sqlx::query("UPDATE incidents SET ended_at = ?, duration_s = (? - started_at) WHERE id = ?")
@@ -303,7 +321,7 @@ pub async fn incident_marks(store: &Store) -> sqlx::Result<HashMap<String, Incid
 /// million.
 ///
 /// The marks follow every incident the cache has seen. Retention deletes
-/// closed incidents a year after they started; one that ages out while the
+/// closed incidents a year after they ended; one that ages out while the
 /// daemon runs keeps its mark until the next restart, after which the
 /// monitor reads as having no finished incident at all. "No incident in N
 /// days" stays true either way: without a mark it counts from the oldest day
