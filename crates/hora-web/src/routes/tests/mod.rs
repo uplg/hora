@@ -568,3 +568,13 @@ async fn text_responses_are_compressed_but_not_fonts_or_credentialed_views() {
     assert_eq!(encoding("/assets/fonts/CalSansVF.woff2").await, None);
     assert_eq!(encoding("/?token=0123456789abcdef").await, None);
 }
+
+/// `*` in `allowed_origins` is any origin; as one of a list, tower-http
+/// panics on it, which ended the daemon at startup.
+#[test]
+fn a_wildcard_origin_does_not_panic() {
+    for origins in [&["*"][..], &["https://app.example", "*"]] {
+        let origins: Vec<String> = origins.iter().map(|&origin| origin.to_owned()).collect();
+        let _ = super::build_cors(&origins);
+    }
+}
