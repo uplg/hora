@@ -406,7 +406,8 @@ impl Dispatcher {
     /// In addition, consecutive failures per channel are tracked: when a
     /// channel reaches the configured threshold, a watchdog `Event::Alert` is
     /// dispatched to the *other* channels ("channel 'telegram' is failing — 3
-    /// consecutive failures since 2 h"), once per failure streak. A successful
+    /// consecutive failures since 2 h"), once per failure streak - once one of
+    /// them has accepted it. A successful
     /// delivery resets the counter.
     pub async fn dispatch(&self, event: Event<'_>, only: Option<&[String]>) -> Vec<&str> {
         let targets: Vec<&Channel> = self
@@ -425,7 +426,6 @@ impl Dispatcher {
                 .health
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut triggered = Vec::new();
             for (channel, outcome) in targets.iter().zip(outcomes.iter()) {
                 // A payload the API refused as too large (413) says nothing about the
                 // channel's health - the channel answered - so it neither
@@ -445,22 +445,37 @@ impl Dispatcher {
                     if entry.first_failure_at.is_none() {
                         entry.first_failure_at = Some(SystemTime::now());
                     }
-                    // Only fire (and latch the flag) when there is another
-                    // channel to receive the alert. A lone failing channel has
-                    // nobody to tell; latching it now would also suppress the
-                    // alert to a channel added later (via reload) while this one
-                    // is still failing — the failure is still counted for
-                    // doctor/top either way.
-                    if entry.consecutive_failures >= self.fail_threshold
-                        && !entry.watchdog_alerted
-                        && self.channels.iter().any(|c| c.name != channel.name)
-                    {
-                        entry.watchdog_alerted = true;
-                        triggered.push((channel.name.clone(), entry.clone()));
-                    }
                 }
             }
-            triggered
+            // Only fire (and latch the flag) when there is another channel to
+            // receive the alert, one that did not just fail too. A lone
+            // failing channel has nobody to tell; latching it now would also
+            // suppress the alert to a channel added (via reload) or repaired
+            // while this one is still failing — the failure is still counted
+            // for doctor/top either way.
+            let just_failed = |name: &str| {
+                targets
+                    .iter()
+                    .zip(&outcomes)
+                    .any(|(channel, outcome)| channel.name == name && outcome.is_err())
+            };
+            let someone_to_tell = self.names().any(|name| !just_failed(name));
+            targets
+                .iter()
+                .filter_map(|channel| {
+                    let entry = map.get_mut(&channel.name)?;
+                    if entry.consecutive_failures < self.fail_threshold
+                        || entry.watchdog_alerted
+                        || !someone_to_tell
+                    {
+                        return None;
+                    }
+                    // Latched before the alert is sent, so that a dispatch
+                    // running beside this one does not send it too.
+                    entry.watchdog_alerted = true;
+                    Some((channel.name.clone(), entry.clone()))
+                })
+                .collect()
         };
 
         // Dispatch watchdog alerts to the *other* channels — outside the lock,
@@ -468,38 +483,17 @@ impl Dispatcher {
         // recursion: a watchdog alert failing would otherwise re-trigger the
         // watchdog for that channel within the same call).
         for (name, health) in watchdogs {
-            let elapsed = health
-                .first_failure_at
-                .and_then(|since| SystemTime::now().duration_since(since).ok())
-                .map_or_else(
-                    || "unknown".to_owned(),
-                    |d| util::human_duration(d.as_secs()),
-                );
-            let message = format!(
-                "{} consecutive delivery failure{} (since {})",
-                health.consecutive_failures,
-                if health.consecutive_failures == 1 {
-                    ""
-                } else {
-                    "s"
-                },
-                elapsed,
-            );
-            warn!(
-                channel = %name,
-                failures = health.consecutive_failures,
-                "notification channel failing — watchdog alerting other channels"
-            );
-            self.fanout(
-                Event::Alert {
-                    monitor: "hora",
-                    severity: AlertSeverity::Warning,
-                    title: &format!("channel '{name}' is failing"),
-                    message: &message,
-                },
-                Some(&name),
-            )
-            .await;
+            if !self.report_failing(&name, &health).await {
+                // Nobody took it: this streak's one alert is still owed, and
+                // the next failure tries again.
+                let mut map = self
+                    .health
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(entry) = map.get_mut(&name) {
+                    entry.watchdog_alerted = false;
+                }
+            }
         }
 
         targets
@@ -509,19 +503,57 @@ impl Dispatcher {
             .collect()
     }
 
+    /// The watchdog's alert: tell the other channels that `name` is failing.
+    /// Returns whether one of them accepted it.
+    async fn report_failing(&self, name: &str, health: &ChannelHealth) -> bool {
+        let elapsed = health
+            .first_failure_at
+            .and_then(|since| SystemTime::now().duration_since(since).ok())
+            .map_or_else(
+                || "unknown".to_owned(),
+                |d| util::human_duration(d.as_secs()),
+            );
+        let message = format!(
+            "{} consecutive delivery failure{} (since {})",
+            health.consecutive_failures,
+            if health.consecutive_failures == 1 {
+                ""
+            } else {
+                "s"
+            },
+            elapsed,
+        );
+        warn!(
+            channel = %name,
+            failures = health.consecutive_failures,
+            "notification channel failing — watchdog alerting other channels"
+        );
+        self.fanout(
+            Event::Alert {
+                monitor: "hora",
+                severity: AlertSeverity::Warning,
+                title: &format!("channel '{name}' is failing"),
+                message: &message,
+            },
+            Some(name),
+        )
+        .await
+    }
+
     /// Raw fanout with no health tracking: used by the watchdog alert so a
     /// failing watchdog delivery does not recursively re-trigger the watchdog.
-    /// `exclude` skips a channel name (the broken one being reported).
-    async fn fanout(&self, event: Event<'_>, exclude: Option<&str>) {
+    /// `exclude` skips a channel name (the broken one being reported). Returns
+    /// whether at least one channel accepted the event.
+    async fn fanout(&self, event: Event<'_>, exclude: Option<&str>) -> bool {
         let targets: Vec<&Channel> = self
             .channels
             .iter()
             .filter(|channel| exclude != Some(channel.name.as_str()))
             .collect();
-        if targets.is_empty() {
-            return;
-        }
-        join_all(targets.iter().map(|channel| deliver(channel, event))).await;
+        join_all(targets.iter().map(|channel| deliver(channel, event)))
+            .await
+            .iter()
+            .any(Result::is_ok)
     }
 }
 
@@ -765,6 +797,36 @@ mod tests {
         d.dispatch(RECOVERED, None).await;
         assert!(!d.health_snapshot()[0].health.watchdog_alerted);
         assert_eq!(d.health_snapshot()[0].health.consecutive_failures, 2);
+    }
+
+    /// Every channel down at once (the network, a shared relay): the watchdog
+    /// has nobody to tell yet, and must still tell the first one repaired.
+    #[tokio::test]
+    async fn channels_failing_together_are_reported_once_one_is_back() {
+        let d = Dispatcher::new(vec![channel("a", true), channel("b", true)], 2);
+        for _ in 0..3 {
+            d.dispatch(RECOVERED, None).await;
+        }
+        for entry in d.health_snapshot() {
+            assert!(!entry.health.watchdog_alerted, "{}", entry.name);
+        }
+
+        let d =
+            Dispatcher::with_health(vec![channel("a", true), channel("b", false)], 2, d.health());
+        d.dispatch(RECOVERED, None).await;
+        assert!(d.health_snapshot()[0].health.watchdog_alerted);
+    }
+
+    /// The other channel fails too, without having reached the threshold: the
+    /// alert it did not take is not counted as sent.
+    #[tokio::test]
+    async fn a_watchdog_alert_nobody_took_is_still_owed() {
+        let d = Dispatcher::new(vec![channel("a", true), channel("b", true)], 2);
+        let only = vec!["a".to_owned()];
+        for _ in 0..2 {
+            d.dispatch(RECOVERED, Some(&only)).await;
+        }
+        assert!(!d.health_snapshot()[0].health.watchdog_alerted);
     }
 
     #[tokio::test]

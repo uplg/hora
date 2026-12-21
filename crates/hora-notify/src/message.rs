@@ -455,6 +455,7 @@ fn details(event: Event<'_>) -> (Option<String>, Vec<Line>) {
             impacted,
             vantage,
             event,
+            local_only,
             ..
         } => {
             let mut lines = Vec::new();
@@ -466,6 +467,9 @@ fn details(event: Event<'_>) -> (Option<String>, Vec<Line>) {
                     impacted.len(),
                     impacted.join(", ")
                 )));
+            }
+            if local_only {
+                lines.push(Line::Text("seen from this node only".to_owned()));
             }
             if let Some(vantage) = vantage {
                 lines.push(Line::Text(vantage.to_owned()));
@@ -620,6 +624,21 @@ mod tests {
             msg.plain(),
             "API is DOWN\nboom\ncaused by DB\nconfirmed down from 3/3 vantage points\n\
              recent change: deploy api v2.3, 3 min before"
+        );
+
+        let local = Message::render(Event::Down {
+            monitor: "API",
+            error: Some("boom"),
+            cause: None,
+            impacted: &[],
+            vantage: Some("seen UP by hora-b"),
+            event: None,
+            local_only: true,
+            down_for_secs: None,
+        });
+        assert_eq!(
+            local.plain_body(),
+            "boom\nseen from this node only\nseen UP by hora-b"
         );
 
         let root = Message::render(down(None, None, &["API", "Web"]));

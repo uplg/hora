@@ -17,8 +17,8 @@ const HTML: Markup = Markup {
     inline: ("<code>", "</code>"),
 };
 
-/// `sendMessage` accepts 4096 characters *after* entity parsing, so the
-/// markup does not count; the margin covers the icon.
+/// `sendMessage` accepts 4096 UTF-16 code units *after* entity parsing, so the
+/// markup does not count but an emoji counts twice; the margin covers the icon.
 const HEAD_MAX: usize = 512;
 const BODY_MAX: usize = 3500;
 
@@ -41,7 +41,7 @@ impl TelegramNotifier {
 
     fn render(event: Event<'_>) -> String {
         Message::render(event)
-            .fit(HEAD_MAX, BODY_MAX, Unit::Chars)
+            .fit(HEAD_MAX, BODY_MAX, Unit::Utf16)
             .text_with(&HTML)
     }
 }
@@ -194,5 +194,13 @@ mod tests {
             visible.chars().count()
         );
         assert!(text.ends_with('…'));
+
+        // Telegram counts UTF-16 units: an emoji is two of them.
+        let text = TelegramNotifier::render(Event::Digest {
+            period: "week",
+            summary: &"🔴".repeat(4000),
+        });
+        let visible = text.replace("<b>", "").replace("</b>", "");
+        assert!(visible.encode_utf16().count() <= 4096);
     }
 }

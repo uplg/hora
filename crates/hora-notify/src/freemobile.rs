@@ -6,10 +6,10 @@
 //! <https://mobile.free.fr/account/mes-options/notifications-sms>.
 
 use async_trait::async_trait;
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 
 use crate::message::Message;
-use crate::util::{Unit, send_retrying};
+use crate::util::{Unit, send_retrying_quota};
 use crate::{Event, Notifier};
 
 const ENDPOINT: &str = "https://smsapi.free-mobile.fr/sendmsg";
@@ -58,10 +58,12 @@ impl Notifier for FreeMobileNotifier {
             ("pass", self.pass.as_str()),
             ("msg", msg.as_str()),
         ];
-        send_retrying(
+        send_retrying_quota(
             || self.client.get(ENDPOINT).query(&params),
             self.name(),
             &[self.pass.as_str(), self.user.as_str()],
+            // "Too many SMS sent in too little time", in this API's words.
+            Some(StatusCode::PAYMENT_REQUIRED),
         )
         .await
     }

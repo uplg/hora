@@ -190,7 +190,7 @@ pub(crate) async fn test_alert(monitor_id: Option<&str>) -> Result<(), CliError>
         }
     };
 
-    let client = hora_core::http::client(None).context("building HTTP client")?;
+    let client = hora_core::http::notify_client().context("building HTTP client")?;
     let dispatcher = hora_core::notifications::build(&config, &client, None);
     let targeted: Vec<&str> = dispatcher
         .names()
