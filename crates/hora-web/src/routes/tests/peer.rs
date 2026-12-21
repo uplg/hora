@@ -105,6 +105,24 @@ async fn peer_probe_reports_its_own_vantage() {
     assert!(verdict.error.is_some());
 }
 
+/// A target that takes the connection and never answers, checked with the
+/// default timeout: the peer's "down" must reach the node that asked before
+/// that one hangs up, or a timeout can never be confirmed.
+#[tokio::test]
+async fn a_hanging_target_is_answered_within_the_requesters_deadline() {
+    let hanging = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = hanging.local_addr().unwrap().port();
+    let config = vantage_config(port)
+        .replace("kind = \"tcp\"", "kind = \"http\"")
+        .replace("\"127.0.0.1:", "\"http://127.0.0.1:")
+        .replace("timeout_secs = 2", "timeout_secs = 10");
+    let body = format!(r#"{{"from":"hora-a","kind":"http","target":"http://127.0.0.1:{port}"}}"#);
+    let started = std::time::Instant::now();
+    assert_eq!(probe_verdict(&config, &body).await, Ok(false));
+    let margin = hora_core::mesh::confirm::PROBE_DEADLINE.checked_sub(started.elapsed());
+    assert!(margin.is_some_and(|left| left.as_secs() >= 1), "{margin:?}");
+}
+
 /// A local HTTP server answering every request `200 ok`. Returns its port.
 async fn http_ok_server() -> u16 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

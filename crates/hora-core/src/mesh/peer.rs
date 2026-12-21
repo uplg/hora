@@ -15,14 +15,16 @@ use std::time::Duration;
 
 use crate::db::Store;
 use futures_util::future::join_all;
-use hora_notify::Event;
+use hora_notify::{AlertSeverity, Event};
 use reqwest::Client;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tracing::{error, info, warn};
 
 use super::wire::{HealthReport, HealthStatus, HeartbeatBody, PeerSeen, PeerState};
-use crate::config::{Config, Health, Peer};
+use crate::alert_once;
+use crate::config::{Config, Health, Monitor, Peer};
 use crate::db;
 use crate::heartbeat::{Cadence, heartbeat_expected_since, heartbeat_outcome_for};
 use crate::notifications::Notifiers;
@@ -39,10 +41,26 @@ const WITNESS_TIMEOUT: Duration = Duration::from_secs(5);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Hard deadline for one whole round of outbound heartbeats (they are sent
-/// concurrently, so this is one slow receiver's worth plus slack): a dead
-/// receiver can never delay the dead-man cadence to the others.
+/// concurrently, so this is one slow receiver's worth plus slack). The next
+/// round is timed from when this one was due, not from its end, so a dead
+/// receiver only delays the others when `interval_secs` is shorter than this.
 const HEARTBEAT_ROUND_DEADLINE: Duration = Duration::from_secs(12);
 const _: () = assert!(HEARTBEAT_ROUND_DEADLINE.as_secs() > HEARTBEAT_TIMEOUT.as_secs());
+
+/// How often the channels are tried again while the heartbeat is withheld
+/// because all of them fail (see [`retest_channels`]).
+const CHANNEL_RETEST: Duration = Duration::from_mins(10);
+
+/// How long "no witness answers either, so I am probably the one cut off" may
+/// keep a peer's down quiet. An isolated node could not send the alert anyway;
+/// one that can, after this long, is looking at a real outage - of the peer
+/// and of its witnesses - and must say so.
+const ISOLATION_MAX_SECS: i64 = 600;
+
+/// The `meta` key prefix of the level a peer's watch last announced (the
+/// peer's `listen_id` follows), so that a restart neither repeats a peer's
+/// down nor loses its recovery.
+pub(crate) const ALERT_META_PREFIX: &str = "peer_alert:";
 
 /// A witness `/healthz` report is a small JSON object; cap the body so a
 /// compromised peer can't stream hundreds of MB into memory within the timeout.
@@ -82,7 +100,9 @@ pub async fn report(store: &Store, config: &Config, last_tick: &AtomicU64) -> He
 /// tick. The liveness beacon (`last_tick`) advances at the cadence of the
 /// *fastest* monitor (it is a `fetch_max` across all of them), so the tolerance is
 /// derived from the smallest interval - not the largest, which would let a slow
-/// daily monitor mask a wedged scheduler for hours. A node with no monitors has
+/// daily monitor mask a wedged scheduler for hours. A loop also beats only between
+/// two checks, so one that fails slowly beats at the pace of its timeouts
+/// ([`longest_cycle`]). A node with no monitors has
 /// nothing to go stale, so it is trivially alive.
 pub(crate) fn scheduler_liveness(config: &Config, last_tick: &AtomicU64, now: i64) -> (bool, i64) {
     let last = last_tick.load(Ordering::Relaxed);
@@ -91,18 +111,28 @@ pub(crate) fn scheduler_liveness(config: &Config, last_tick: &AtomicU64, now: i6
         return (config.monitors.is_empty(), -1);
     }
     let age = (now - i64::try_from(last).unwrap_or(i64::MAX)).max(0);
-    let Some(min_interval) = config
-        .monitors
-        .iter()
-        .map(|monitor| monitor.interval_secs)
-        .min()
-    else {
+    let Some(fastest) = config.monitors.iter().map(longest_cycle).min() else {
         return (true, age);
     };
-    let tolerance = i64::try_from(min_interval.saturating_mul(2))
+    let tolerance = i64::try_from(fastest.saturating_mul(2))
         .unwrap_or(i64::MAX)
         .max(MIN_LIVENESS_TOLERANCE);
     (age <= tolerance, age)
+}
+
+/// The longest a healthy loop goes between two ticks of `monitor`, in seconds:
+/// its interval, or the time a check that fails by timeout takes with all its
+/// retries when that is longer.
+fn longest_cycle(monitor: &Monitor) -> u64 {
+    let retries = monitor
+        .spec
+        .network()
+        .map_or(0, |_| u64::from(monitor.probe_retries()));
+    let check = monitor
+        .timeout_secs
+        .saturating_mul(retries + 1)
+        .saturating_add(crate::probe::RETRY_DELAY.as_secs() * retries);
+    monitor.interval_secs.max(check)
 }
 
 /// Whether the database answers a trivial query within a short timeout. A wedged
@@ -166,6 +196,26 @@ fn cannot_alert(config: &Config, health: &crate::self_check::SelfHealth) -> Opti
         .then_some("no notification channel or no monitor could be loaded")
 }
 
+/// Send one message through every channel, to learn whether any delivers again.
+/// Their failure counters only move when something is sent, so without this a
+/// repaired channel would keep the heartbeat withheld until the next outage.
+/// The message is only ever read when it got through, and says just that.
+async fn retest_channels(notifier: &Notifiers) {
+    notifier
+        .load_full()
+        .dispatch(
+            Event::Alert {
+                monitor: "hora",
+                severity: AlertSeverity::Info,
+                title: "notifications are delivered again",
+                message: "Every notification channel was failing, so this node had stopped \
+                          sending its heartbeat. It resumes.",
+            },
+            None,
+        )
+        .await;
+}
+
 /// Spawn the outbound heartbeat: every `health.interval_secs`, when this node is
 /// locally healthy, `POST` a heartbeat to each peer's `ping_url` and to the
 /// optional `heartbeat_url`. When unhealthy it stays silent - that silence is the
@@ -190,6 +240,9 @@ pub fn spawn_heartbeat(
         // cannot be read: to the peers a heartbeat without a list means
         // "nothing planned", and one failed read must not withdraw a window.
         let mut announced = HeartbeatBody::default();
+        let mut due = Instant::now();
+        // When to try the channels again, while all of them fail.
+        let mut retest_at: Option<Instant> = None;
         loop {
             // Re-read the interval each cycle so a changed `interval_secs` (or a
             // newly added/removed `[health]`) applies live without a restart.
@@ -198,8 +251,11 @@ pub fn spawn_heartbeat(
                 .health
                 .as_ref()
                 .map_or_else(|| Duration::from_mins(1), Health::interval);
+            // From when the last round was due: what it took (up to its
+            // deadline, with a dead receiver) must not stretch the cadence.
+            due = (due + interval).max(Instant::now());
             tokio::select! {
-                () = tokio::time::sleep(interval) => {}
+                () = tokio::time::sleep_until(due) => {}
                 _ = shutdown.changed() => break,
             }
             let snapshot = config.borrow().clone();
@@ -220,14 +276,23 @@ pub fn spawn_heartbeat(
                 );
                 continue;
             }
-            let channels = notifier.load().health_snapshot();
-            if !alerts_can_leave(&channels, snapshot.alerts.channel_fail_threshold) {
-                warn!(
-                    channels = channels.len(),
-                    "heartbeat skipped: every notification channel is failing, no alert can get out"
-                );
-                continue;
+            let threshold = snapshot.alerts.channel_fail_threshold;
+            let can_leave = || alerts_can_leave(&notifier.load().health_snapshot(), threshold);
+            if !can_leave() {
+                let now = Instant::now();
+                if *retest_at.get_or_insert(now + CHANNEL_RETEST) <= now {
+                    retest_channels(&notifier).await;
+                    retest_at = Some(Instant::now() + CHANNEL_RETEST);
+                }
+                if !can_leave() {
+                    warn!(
+                        channels = notifier.load().len(),
+                        "heartbeat skipped: every notification channel is failing, no alert can get out"
+                    );
+                    continue;
+                }
             }
+            retest_at = None;
             if let Some(reason) = cannot_alert(&snapshot, &self_health) {
                 warn!("heartbeat skipped: {reason}");
                 continue;
@@ -312,12 +377,13 @@ async fn send_heartbeat(
 // --- Peer watches (the inbound side, with quorum) -------------------------
 
 /// The quorum verdict for a peer this node can no longer reach.
+#[derive(Debug, PartialEq, Eq)]
 enum Verdict {
     /// No witness vouches for it (or none to consult): a real outage.
     Confirmed,
     /// A witness still sees it up: a partition on the local-to-peer link.
     Partition(String),
-    /// No witness reachable at all: this node is likely the isolated one.
+    /// Not one witness answered: this node is likely the isolated one.
     Isolated,
 }
 
@@ -338,160 +404,256 @@ pub(crate) fn spawn_watch(
     tokio::spawn(async move {
         // `is_watched()` guarantees `expect_every_secs` is set.
         let expect = peer.expect_every_secs.unwrap_or(60);
-        let cadence = Cadence::Every(expect);
-        // When this watch started: heartbeats within `grace_secs` of it are not
-        // alerted, so a node whose persisted history looks instantly stale after a
-        // restart (e.g. both peers rebooting together) doesn't fire a false down.
         let started = jiff::Timestamp::now().as_second();
         // A peer that never pinged at all is judged from when its first
         // heartbeat was expected (persisted across restarts), not left unknown.
         let expected_since = heartbeat_expected_since(&store, peer.listen_id(), started).await;
         let mut ticker = tokio::time::interval(Duration::from_secs(expect));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut state = alert_state.get().unwrap_or_default();
+        let saved = load_level(&store, &peer).await;
+        // The previous task's state, or what the previous run last announced.
+        let state = alert_state.get().unwrap_or_else(|| {
+            let mut state = AlertState::default();
+            state.level = saved;
+            state
+        });
+        let mut watch = PeerWatch {
+            cadence: Cadence::Every(expect),
+            peer,
+            config,
+            store,
+            client,
+            notifier,
+            started,
+            expected_since,
+            state,
+            isolated_since: None,
+            alert_state,
+            saved,
+        };
 
         loop {
             tokio::select! {
                 _ = ticker.tick() => {}
                 _ = shutdown.changed() => break,
             }
-            let now = jiff::Timestamp::now();
-            // `None` = never pinged and not yet late (or a read error): nothing
-            // to react to.
-            let Some(outcome) = heartbeat_outcome_for(
-                &store,
-                peer.listen_id(),
-                &cadence,
-                expected_since,
-                // A peer's watch ticks at its own heartbeat cadence already.
-                0,
-                now.as_second(),
-            )
-            .await
-            else {
-                continue;
-            };
-
-            // Muted by a maintenance window (the config's, one planned here,
-            // or one this very peer announced before going down) or an ad-hoc
-            // silence, exactly like a monitor: the miss is still recorded,
-            // only alerts are skipped. Nothing is counted meanwhile, so a peer
-            // still silent when the window ends is confirmed and announced
-            // from there, as a down that just began.
-            if muted(&store, &config, peer.listen_id()).await {
-                continue;
-            }
-            let snapshot = config.borrow().clone();
-            let threshold = snapshot.alerts.fail_threshold.max(1);
-
-            if outcome.is_up() {
-                let previous = state.level;
-                if state.observe_up() {
-                    // Only announce recovery if we actually alerted (Isolated was silent).
-                    if matches!(previous, AlertLevel::Down | AlertLevel::Partition) {
-                        info!(peer = %peer.id, "peer recovered");
-                        dispatch(
-                            &notifier,
-                            &peer,
-                            Event::Recovered {
-                                monitor: &peer.name,
-                                local_only: false,
-                            },
-                        )
-                        .await;
-                    }
-                    state.level = AlertLevel::Healthy;
-                }
-                alert_state.set(state);
-                continue;
-            }
-
-            let confirmed = state.observe_down(threshold);
-            alert_state.set(state);
-            // Hold off during the post-startup grace window (see `started`).
-            let grace = i64::try_from(
-                snapshot
-                    .health
-                    .as_ref()
-                    .map_or(0, |health| health.grace_secs),
-            )
-            .unwrap_or(0);
-            let in_grace = now.as_second() - started < grace;
-            if !confirmed || in_grace {
-                continue;
-            }
-
-            // Confirmed down by the local view; consult witnesses before alerting if
-            // quorum is on. Re-evaluated every tick until it resolves (so a partition
-            // that becomes a real outage escalates).
-            let verdict = if snapshot.health.as_ref().is_some_and(|health| health.quorum) {
-                confirm_down(&client, &snapshot, &peer).await
-            } else {
-                Verdict::Confirmed
-            };
-            announce_verdict(&notifier, &peer, &outcome, verdict, &mut state).await;
-            alert_state.set(state);
+            watch.tick().await;
+            watch.save_level().await;
         }
     })
 }
 
-/// Act on the quorum verdict for a peer confirmed down locally, moving `state`
-/// to the level announced. A suppressed state (partition, isolation) is
-/// announced once, not on every tick it persists.
-async fn announce_verdict(
-    notifier: &Notifiers,
-    peer: &Peer,
-    outcome: &crate::probe::Outcome,
-    verdict: Verdict,
-    state: &mut AlertState,
-) {
-    match verdict {
-        Verdict::Confirmed => {
-            error!(peer = %peer.id, "peer down");
-            dispatch(
-                notifier,
-                peer,
-                Event::down(&peer.name, outcome.error.as_deref()),
-            )
-            .await;
-            state.level = AlertLevel::Down;
+/// The level the previous run last announced for `peer`. Unreadable, it counts
+/// as nothing announced: at worst a down is announced twice.
+async fn load_level(store: &Store, peer: &Peer) -> AlertLevel {
+    let key = format!("{ALERT_META_PREFIX}{}", peer.listen_id());
+    match db::meta_get(store, &key).await {
+        Ok(Some(level)) if level == "down" => AlertLevel::Down,
+        Ok(Some(level)) if level == "partition" => AlertLevel::Partition,
+        Ok(_) => AlertLevel::Healthy,
+        Err(err) => {
+            warn!(peer = %peer.id, "cannot read what was last announced for the peer: {err:#}");
+            AlertLevel::Healthy
         }
-        Verdict::Partition(witness) if state.level != AlertLevel::Partition => {
-            warn!(peer = %peer.id, %witness, "peer unreachable but a witness sees it up: treating as a partition, not an outage");
-            dispatch(
-                notifier,
-                peer,
-                Event::PeerLinkDegraded {
-                    peer: &peer.name,
-                    witness: &witness,
-                },
-            )
-            .await;
-            state.level = AlertLevel::Partition;
+    }
+}
+
+/// One peer's watch between two ticks.
+struct PeerWatch {
+    peer: Peer,
+    config: watch::Receiver<Arc<Config>>,
+    store: Store,
+    client: Client,
+    notifier: Notifiers,
+    cadence: Cadence,
+    /// When this watch started: heartbeats within `grace_secs` of it are not
+    /// alerted, so a node whose persisted history looks instantly stale after a
+    /// restart (e.g. both peers rebooting together) doesn't fire a false down.
+    started: i64,
+    expected_since: i64,
+    state: AlertState,
+    /// Since when no witness answers, while the peer is down: nothing is
+    /// announced for it until [`ISOLATION_MAX_SECS`]. Beside the level and
+    /// not one of its values: it replaces nothing that was announced, so a
+    /// partition already reported is neither reported again after it nor
+    /// left without its recovery.
+    isolated_since: Option<i64>,
+    /// Where `state` outlives this task.
+    alert_state: AlertCell,
+    /// The level the database holds, which outlives the process.
+    saved: AlertLevel,
+}
+
+impl PeerWatch {
+    /// Look at the peer's heartbeats once and announce what changed.
+    async fn tick(&mut self) {
+        let now = jiff::Timestamp::now().as_second();
+        // `None` = never pinged and not yet late (or a read error): nothing
+        // to react to.
+        let Some(outcome) = heartbeat_outcome_for(
+            &self.store,
+            self.peer.listen_id(),
+            &self.cadence,
+            self.expected_since,
+            // A peer's watch ticks at its own heartbeat cadence already.
+            0,
+            now,
+        )
+        .await
+        else {
+            return;
+        };
+
+        // Muted by a maintenance window (the config's, one planned here,
+        // or one this very peer announced before going down) or an ad-hoc
+        // silence, exactly like a monitor: the miss is still recorded,
+        // only alerts are skipped. The streak starts over, so a peer
+        // still silent when the window ends is confirmed and announced
+        // from there, as a down that just began - and one miss after it is
+        // not added to those from before.
+        if muted(&self.store, &self.config, self.peer.listen_id()).await {
+            // The counters only: the level, and so a recovery still owed, stay.
+            let _ = self.state.observe_up();
+            self.isolated_since = None;
+            self.alert_state.set(self.state);
+            return;
         }
-        Verdict::Isolated if state.level != AlertLevel::Isolated => {
-            warn!(peer = %peer.id, "peer down but no witness reachable: possible local isolation, not alerting");
-            state.level = AlertLevel::Isolated;
+        let snapshot = self.config.borrow().clone();
+
+        if outcome.is_up() {
+            self.isolated_since = None;
+            if self.state.observe_up() {
+                info!(peer = %self.peer.id, "peer recovered");
+                let recovered = Event::Recovered {
+                    monitor: &self.peer.name,
+                    local_only: false,
+                };
+                // Not delivered: still owed, at the next heartbeat.
+                if self.dispatch(recovered).await {
+                    self.state.level = AlertLevel::Healthy;
+                }
+            }
+            self.alert_state.set(self.state);
+            return;
         }
-        // Already in this suppressed state: nothing to re-announce.
-        Verdict::Partition(_) | Verdict::Isolated => {}
+
+        let confirmed = self.state.observe_down(snapshot.peer_fail_threshold());
+        self.alert_state.set(self.state);
+        // Hold off during the post-startup grace window (see `started`).
+        let grace = snapshot
+            .health
+            .as_ref()
+            .map_or(0, |health| health.grace_secs);
+        let in_grace = now - self.started < i64::try_from(grace).unwrap_or(0);
+        if !confirmed || in_grace {
+            return;
+        }
+
+        // Confirmed down by the local view; consult witnesses before alerting if
+        // quorum is on. Re-evaluated every tick until it resolves (so a partition
+        // that becomes a real outage escalates).
+        let verdict = if snapshot.health.as_ref().is_some_and(|health| health.quorum) {
+            confirm_down(&self.client, &snapshot, &self.peer).await
+        } else {
+            Verdict::Confirmed
+        };
+        self.announce(&outcome, verdict, now).await;
+        self.alert_state.set(self.state);
+    }
+
+    /// Act on the quorum verdict for a peer confirmed down locally, moving the
+    /// state to the level announced - once a channel took the announcement:
+    /// one that failed everywhere is made again at the next tick. A suppressed
+    /// state (partition, isolation) is announced once, not on every tick it
+    /// persists.
+    async fn announce(&mut self, outcome: &crate::probe::Outcome, verdict: Verdict, now: i64) {
+        let note = match verdict {
+            Verdict::Confirmed => {
+                self.isolated_since = None;
+                None
+            }
+            Verdict::Partition(witness) => {
+                self.isolated_since = None;
+                if self.state.level != AlertLevel::Partition {
+                    warn!(peer = %self.peer.id, %witness, "peer unreachable but a witness sees it up: treating as a partition, not an outage");
+                    let degraded = Event::PeerLinkDegraded {
+                        peer: &self.peer.name,
+                        witness: &witness,
+                    };
+                    if self.dispatch(degraded).await {
+                        self.state.level = AlertLevel::Partition;
+                    }
+                }
+                return;
+            }
+            Verdict::Isolated => {
+                if self.isolated_since.is_none() {
+                    warn!(peer = %self.peer.id, "peer down but no witness reachable: possible local isolation, not alerting for now");
+                }
+                let since = *self.isolated_since.get_or_insert(now);
+                if now - since < ISOLATION_MAX_SECS {
+                    return;
+                }
+                Some("no witness answers either: this node may be the one cut off")
+            }
+        };
+        error!(peer = %self.peer.id, note, "peer down");
+        let down = Event::Down {
+            monitor: &self.peer.name,
+            error: outcome.error.as_deref(),
+            cause: None,
+            impacted: &[],
+            vantage: note,
+            event: None,
+            local_only: false,
+            down_for_secs: None,
+        };
+        if self.dispatch(down).await {
+            self.state.level = AlertLevel::Down;
+        }
+    }
+
+    /// Deliver an event to the peer's routed channels (or all, if unrouted).
+    /// Whether one of them took it (or there is none to take it).
+    async fn dispatch(&self, event: Event<'_>) -> bool {
+        let routes = self.peer.notify.as_deref();
+        alert_once::dispatch(&self.notifier, event, routes, &self.peer.id).await
+    }
+
+    /// Bring the database to the level last announced. Called on every tick,
+    /// so a write that failed is made again.
+    async fn save_level(&mut self) {
+        let level = self.state.level;
+        if level == self.saved {
+            return;
+        }
+        let key = format!("{ALERT_META_PREFIX}{}", self.peer.listen_id());
+        let written = match level {
+            AlertLevel::Down => db::meta_set(&self.store, &key, "down").await,
+            AlertLevel::Partition => db::meta_set(&self.store, &key, "partition").await,
+            AlertLevel::Healthy | AlertLevel::Degraded => db::meta_delete(&self.store, &key).await,
+        };
+        match written {
+            Ok(()) => self.saved = level,
+            Err(err) => {
+                warn!(peer = %self.peer.id, "cannot record what was announced for the peer: {err:#}");
+            }
+        }
     }
 }
 
 /// Ask the other peers whether they still see `target`. Witnesses are the peers
-/// (other than the target) with a resolvable `/healthz`: if any reports the target
-/// up, this is a partition; if none is reachable, this node is likely isolated;
+/// (other than the target) with a `/healthz` ([`Peer::effective_witness_url`]:
+/// Hora nodes, never an external receiver): if any reports the target
+/// up, this is a partition; if none answers at all, this node is likely isolated;
 /// otherwise the outage is confirmed. With no witnesses to consult it is confirmed
 /// (the honest two-node behaviour).
 async fn confirm_down(client: &Client, config: &Config, target: &Peer) -> Verdict {
-    let witnesses: Vec<(String, String)> = config
+    let witnesses: Vec<(&str, String)> = config
         .peers
         .iter()
         .filter(|peer| peer.id != target.id)
-        .filter_map(|peer| {
-            peer.effective_witness_url()
-                .map(|url| (peer.name.clone(), url))
-        })
+        .filter_map(|peer| Some((peer.name.as_str(), peer.effective_witness_url()?)))
         .collect();
     if witnesses.is_empty() {
         return Verdict::Confirmed;
@@ -500,45 +662,51 @@ async fn confirm_down(client: &Client, config: &Config, target: &Peer) -> Verdic
     // Poll every witness concurrently, so one slow node can't delay the verdict.
     let polls = witnesses
         .iter()
-        .map(|(name, url)| async move { (name.clone(), fetch_witness(client, url).await) });
-    let results = join_all(polls).await;
+        .map(|(name, url)| async move { (*name, ask_witness(client, url).await) });
+    let answers = join_all(polls).await;
 
-    let mut reachable = 0u32;
-    let mut partition = None;
-    for (name, report) in results {
-        if let Some(seen) = report {
-            reachable += 1;
-            if partition.is_none()
-                && seen
-                    .peers
-                    .get(&target.id)
-                    .is_some_and(|view| view.state == PeerState::Up)
-            {
-                partition = Some(name);
-            }
-        }
-    }
-    if let Some(name) = partition {
-        Verdict::Partition(name)
-    } else if reachable == 0 {
+    let sees_it_up = |report: &HealthReport| {
+        report
+            .peers
+            .get(&target.id)
+            .is_some_and(|view| view.state == PeerState::Up)
+    };
+    let vouching = answers.iter().find(
+        |(_, answer)| matches!(answer, Witness::Answered(Some(report)) if sees_it_up(report)),
+    );
+    if let Some((name, _)) = vouching {
+        Verdict::Partition((*name).to_owned())
+    } else if answers
+        .iter()
+        .all(|(_, answer)| matches!(answer, Witness::Silent))
+    {
         Verdict::Isolated
     } else {
         Verdict::Confirmed
     }
 }
 
-/// Fetch a witness's `/healthz` report, or `None` if it is unreachable or replies
-/// with something other than a complete, healthy report.
-async fn fetch_witness(client: &Client, url: &str) -> Option<HealthReport> {
-    crate::http::fetch_json_capped(client.get(url), MAX_REPORT_BYTES, WITNESS_TIMEOUT).await
+/// What came back from a witness.
+enum Witness {
+    /// No HTTP answer at all.
+    Silent,
+    /// It answered, so this node is not cut off - whatever the status, and
+    /// whether or not the body was a report to read.
+    Answered(Option<HealthReport>),
 }
 
-/// Deliver an event to the peer's routed channels (or all, if unrouted).
-async fn dispatch(notifier: &Notifiers, peer: &Peer, event: Event<'_>) {
-    notifier
-        .load_full()
-        .dispatch(event, peer.notify.as_deref())
-        .await;
+/// Fetch a witness's `/healthz`. The status does not matter: a degraded node
+/// answers 503 with its report all the same, and still sees its peers.
+async fn ask_witness(client: &Client, url: &str) -> Witness {
+    let Ok(mut response) = client.get(url).timeout(WITNESS_TIMEOUT).send().await else {
+        return Witness::Silent;
+    };
+    let report = crate::http::read_capped(&mut response, MAX_REPORT_BYTES)
+        .await
+        .ok()
+        .filter(|body| !body.truncated)
+        .and_then(|body| serde_json::from_slice(&body.bytes).ok());
+    Witness::Answered(report)
 }
 
 #[cfg(test)]
@@ -933,5 +1101,296 @@ mod tests {
         assert_eq!(body.maintenance[0].host.as_deref(), Some("frank"));
         // The external dead-man target is not told.
         assert!(other_posts.lock().unwrap().is_empty());
+    }
+
+    /// A monitor that fails by timeout ticks at the pace of its timeouts, not
+    /// of its interval: the node used to call itself unhealthy meanwhile.
+    #[test]
+    fn a_slow_check_is_not_a_wedged_scheduler() {
+        let config = |interval: u64, more: &str| {
+            cfg(&format!(
+                "[page]\n[server]\n[[monitors]]\nid=\"a\"\nname=\"A\"\n\
+                 target=\"https://e.com\"\ninterval_secs={interval}\n{more}\n"
+            ))
+        };
+        // 30 s, twice (the default retry), a second apart: 61 s a cycle.
+        let slow = config(20, "timeout_secs = 30");
+        assert_eq!(longest_cycle(&slow.monitors[0]), 61);
+        let tick = AtomicU64::new(1000);
+        assert!(scheduler_liveness(&slow, &tick, 1000 + 122).0);
+        assert!(!scheduler_liveness(&slow, &tick, 1000 + 123).0);
+        // The interval stays the measure where it is the longer one.
+        assert_eq!(
+            longest_cycle(&config(60, "timeout_secs = 5").monitors[0]),
+            60
+        );
+    }
+
+    /// An HTTP server answering every request the same. Returns its URL.
+    async fn answering(status: &'static str, body: String) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/healthz", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = [0; 4096];
+                let _ = socket.read(&mut request).await;
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+        url
+    }
+
+    /// A URL nothing listens on.
+    async fn nobody() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        format!("http://{}/healthz", listener.local_addr().unwrap())
+    }
+
+    /// The `/healthz` body of a witness that sees `hora-frank` as `state`.
+    fn witness_report(status: &str, state: &str) -> String {
+        serde_json::json!({
+            "status": status, "scheduler_ok": true, "db_ok": true, "last_tick_age": 1,
+            "id": "hora-w", "peers": {"hora-frank": {"state": state, "age": 5}},
+        })
+        .to_string()
+    }
+
+    /// [`watching_config`] with quorum on, and one more `[[peers]]` entry per
+    /// witness URL.
+    fn quorum_config(hook: &str, witnesses: &[String]) -> Config {
+        let mut config = watching_config(hook);
+        config.health.as_mut().unwrap().quorum = true;
+        for (n, url) in witnesses.iter().enumerate() {
+            let mut witness = config.peers[0].clone();
+            witness.id = format!("w{n}");
+            witness.name = format!("Witness {n}");
+            witness.listen_id = None;
+            witness.expect_every_secs = None;
+            witness.witness_url = Some(crate::config::Secret(url.clone()));
+            config.peers.push(witness);
+        }
+        config
+    }
+
+    async fn verdict(witnesses: &[String]) -> Verdict {
+        let config = quorum_config("http://127.0.0.1:1/", witnesses);
+        let client = crate::http::client(None).unwrap();
+        confirm_down(&client, &config, &config.peers[0]).await
+    }
+
+    #[tokio::test]
+    async fn witnesses_decide_between_outage_partition_and_isolation() {
+        const DEGRADED: &str = "503 Service Unavailable";
+        let sees = |state| witness_report("ok", state);
+        // Nobody to ask: the two-node case.
+        assert_eq!(verdict(&[]).await, Verdict::Confirmed);
+
+        let up = answering("200 OK", sees("up")).await;
+        let down = answering("200 OK", sees("down")).await;
+        let partition = Verdict::Partition("Witness 1".to_owned());
+        assert_eq!(verdict(&[down.clone(), up]).await, partition);
+        assert_eq!(
+            verdict(std::slice::from_ref(&down)).await,
+            Verdict::Confirmed
+        );
+
+        // A degraded node answers 503, and its report counts all the same.
+        let degraded = answering(DEGRADED, witness_report("degraded", "up")).await;
+        assert_eq!(verdict(&[nobody().await, degraded]).await, partition);
+        let degraded = answering(DEGRADED, witness_report("degraded", "down")).await;
+        assert_eq!(verdict(&[degraded]).await, Verdict::Confirmed);
+
+        // Any HTTP answer proves this node is not the one cut off.
+        let other = answering("404 Not Found", "nothing here".to_owned()).await;
+        assert_eq!(verdict(&[other]).await, Verdict::Confirmed);
+        assert_eq!(
+            verdict(&[nobody().await, nobody().await]).await,
+            Verdict::Isolated
+        );
+        assert_eq!(verdict(&[nobody().await, down]).await, Verdict::Confirmed);
+    }
+
+    /// An external receiver used to be asked for a `/healthz` it does not
+    /// have: with it for only "witness", no peer down was ever announced.
+    #[tokio::test]
+    async fn an_external_receiver_is_no_witness() {
+        let mut config = quorum_config("http://127.0.0.1:1/", &[nobody().await]);
+        let receiver = &mut config.peers[1];
+        receiver.ping_url = receiver.witness_url.take();
+        let client = crate::http::client(None).unwrap();
+        assert_eq!(
+            confirm_down(&client, &config, &config.peers[0]).await,
+            Verdict::Confirmed
+        );
+    }
+
+    /// A watch over `config`'s first peer, to be stepped by hand.
+    async fn stepped(store: &Store, config: &Config) -> PeerWatch {
+        let client = crate::http::client(None).unwrap();
+        let peer = config.peers[0].clone();
+        let saved = load_level(store, &peer).await;
+        let mut state = AlertState::default();
+        state.level = saved;
+        PeerWatch {
+            peer,
+            config: watch::channel(Arc::new(config.clone())).1,
+            store: store.clone(),
+            client: client.clone(),
+            notifier: crate::notifications::shared(config, &client),
+            cadence: Cadence::Every(1),
+            started: 0,
+            expected_since: 0,
+            state,
+            isolated_since: None,
+            alert_state: AlertCell::default(),
+            saved,
+        }
+    }
+
+    fn missed() -> crate::probe::Outcome {
+        crate::probe::Outcome::down(
+            crate::probe::FailureKind::MissingHeartbeat,
+            "no heartbeat".to_owned(),
+        )
+    }
+
+    /// Isolation holds the alert back for a while, then lets it out with a
+    /// note: with every witness dead, nobody else will ever tell.
+    #[tokio::test]
+    async fn isolation_delays_an_alert_and_does_not_swallow_it() {
+        let (hook, posts) = crate::testing::webhook_sink().await;
+        let store = Store::in_memory().await;
+        let mut watch = stepped(&store, &watching_config(&hook)).await;
+        watch.announce(&missed(), Verdict::Isolated, 1_000).await;
+        let last = 1_000 + ISOLATION_MAX_SECS - 1;
+        watch.announce(&missed(), Verdict::Isolated, last).await;
+        assert_eq!(crate::testing::events(&posts), Vec::<String>::new());
+        watch.announce(&missed(), Verdict::Isolated, last + 1).await;
+        assert_eq!(crate::testing::events(&posts), ["down"]);
+        let note = posts.lock().unwrap()[0]["vantage"].to_string();
+        assert!(note.contains("this node may be the one cut off"), "{note}");
+        assert_eq!(watch.state.level, AlertLevel::Down);
+    }
+
+    /// The witness comes and goes: one partition, one alert - and its
+    /// recovery, even when the peer comes back while nobody answers.
+    #[tokio::test]
+    async fn a_partition_seen_through_isolation_is_announced_once_and_recovers() {
+        let (hook, posts) = crate::testing::webhook_sink().await;
+        let store = Store::in_memory().await;
+        let mut watch = stepped(&store, &watching_config(&hook)).await;
+        let partition = || Verdict::Partition("W".to_owned());
+        for (at, verdict) in [
+            (1_000, partition()),
+            (1_060, Verdict::Isolated),
+            (1_120, partition()),
+            (1_180, Verdict::Isolated),
+        ] {
+            watch.announce(&missed(), verdict, at).await;
+        }
+        assert_eq!(crate::testing::events(&posts), ["peer_link_degraded"]);
+        heartbeat(&store).await;
+        watch.tick().await;
+        assert_eq!(
+            crate::testing::events(&posts),
+            ["peer_link_degraded", "recovered"]
+        );
+    }
+
+    async fn heartbeat(store: &Store) {
+        db::insert_push(
+            store,
+            "frank-in",
+            crate::status::CheckStatus::Up,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    /// What no channel took was not announced: it is sent again, down and
+    /// recovery alike.
+    #[tokio::test]
+    async fn an_alert_no_channel_took_is_sent_again() {
+        let refusing = watching_config(&crate::testing::webhook_refusing().await);
+        let (hook, posts) = crate::testing::webhook_sink().await;
+        let client = crate::http::client(None).unwrap();
+        let working = crate::notifications::shared(&watching_config(&hook), &client);
+        let store = Store::in_memory().await;
+
+        let mut watch = stepped(&store, &refusing).await;
+        let broken = watch.notifier.clone();
+        watch.tick().await;
+        assert_eq!(watch.state.level, AlertLevel::Healthy);
+        watch.notifier = working.clone();
+        watch.tick().await;
+        watch.tick().await;
+        assert_eq!(crate::testing::events(&posts), ["down"]);
+
+        heartbeat(&store).await;
+        watch.notifier = broken;
+        watch.tick().await;
+        watch.notifier = working;
+        watch.tick().await;
+        watch.tick().await;
+        assert_eq!(crate::testing::events(&posts), ["down", "recovered"]);
+    }
+
+    /// The docs' promise: a restart neither repeats a peer's down nor loses
+    /// its recovery.
+    #[tokio::test]
+    async fn the_level_announced_survives_a_restart() {
+        let (hook, posts) = crate::testing::webhook_sink().await;
+        let config = watching_config(&hook);
+        let store = Store::in_memory().await;
+        let mut watch = stepped(&store, &config).await;
+        watch.tick().await;
+        watch.save_level().await;
+        assert_eq!(crate::testing::events(&posts), ["down"]);
+
+        let mut watch = stepped(&store, &config).await;
+        watch.tick().await;
+        assert_eq!(crate::testing::events(&posts), ["down"]);
+        heartbeat(&store).await;
+        watch.tick().await;
+        watch.save_level().await;
+        assert_eq!(crate::testing::events(&posts), ["down", "recovered"]);
+        assert_eq!(
+            load_level(&store, &config.peers[0]).await,
+            AlertLevel::Healthy
+        );
+    }
+
+    /// The counters move only when something is sent: a repaired channel is
+    /// noticed by the message that gets through.
+    #[tokio::test]
+    async fn a_retest_lets_the_heartbeat_resume_once_a_channel_is_repaired() {
+        let (hook, posts) = crate::testing::webhook_sink().await;
+        let client = crate::http::client(None).unwrap();
+        let threshold = 3;
+        let after_retest = async |url: &str| {
+            let notifier = crate::notifications::shared(&watching_config(url), &client);
+            let failing = hora_notify::ChannelHealth {
+                consecutive_failures: threshold,
+                ..hora_notify::ChannelHealth::default()
+            };
+            let health = notifier.load().health();
+            health.lock().unwrap().insert("hook".to_owned(), failing);
+            assert!(!alerts_can_leave(
+                &notifier.load().health_snapshot(),
+                threshold
+            ));
+            retest_channels(&notifier).await;
+            alerts_can_leave(&notifier.load().health_snapshot(), threshold)
+        };
+        assert!(!after_retest(&crate::testing::webhook_refusing().await).await);
+        assert!(after_retest(&hook).await);
+        assert_eq!(crate::testing::events(&posts), ["alert"]);
     }
 }

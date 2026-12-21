@@ -11,6 +11,10 @@ use super::family::Family;
 use super::{Outcome, millis, over_threshold, resolve};
 use crate::config::{IcmpSpec, Monitor};
 
+/// How the reason of a ping that could not even open its socket starts (see
+/// [`Outcome::could_not_ping`]).
+pub(super) const SOCKET_UNAVAILABLE: &str = "icmp socket unavailable";
+
 /// ICMP echo (ping). Uses a per-probe unprivileged datagram socket (no
 /// `CAP_NET_RAW`), so it works in rootless Docker; one socket per probe avoids
 /// datagram identifier collisions between concurrent monitors. The address family
@@ -51,12 +55,7 @@ pub(super) async fn icmp_family(
         // Usually a missing privilege: no unprivileged-ping permission and no
         // CAP_NET_RAW. Surface it clearly rather than as a generic failure.
         Err(err) => {
-            return Outcome::down(
-                FailureKind::Ping,
-                format!(
-                    "icmp socket unavailable ({err}); needs net.ipv4.ping_group_range or CAP_NET_RAW"
-                ),
-            );
+            return socket_unavailable(&err);
         }
     };
 
@@ -82,6 +81,13 @@ pub(super) async fn icmp_family(
         }
         Err(err) => Outcome::down(FailureKind::Ping, format!("icmp error: {err}")),
     }
+}
+
+fn socket_unavailable(err: &std::io::Error) -> Outcome {
+    Outcome::down(
+        FailureKind::Ping,
+        format!("{SOCKET_UNAVAILABLE} ({err}); needs net.ipv4.ping_group_range or CAP_NET_RAW"),
+    )
 }
 
 /// Whether a packet matched to our request is an echo reply (type 0 over
@@ -144,6 +150,18 @@ mod tests {
         buf.extend_from_slice(&TARGET.octets());
         buf.extend_from_slice(&ECHO_REQUEST);
         IcmpPacket::V6(Icmpv6Packet::decode(&buf, TARGET).expect("decodes"))
+    }
+
+    /// A host that may not ping has nothing to say about the target, on
+    /// either family; one that pinged in vain does.
+    #[test]
+    fn a_refused_socket_is_no_testimony() {
+        let refused = || socket_unavailable(&std::io::ErrorKind::PermissionDenied.into());
+        let unanswered = || Outcome::down(FailureKind::Timeout, "request timed out".to_owned());
+        assert!(refused().could_not_ping());
+        assert!(!unanswered().could_not_ping());
+        assert!(super::super::family::combine(&unanswered(), &refused()).could_not_ping());
+        assert!(!super::super::family::combine(&unanswered(), &unanswered()).could_not_ping());
     }
 
     #[test]
