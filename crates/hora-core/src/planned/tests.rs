@@ -687,6 +687,33 @@ async fn a_window_no_longer_announced_is_withdrawn() {
     ));
 }
 
+/// Cancelled half-way, a window mutes nothing more but keeps what it muted on
+/// record; one that is over has nothing left to cancel.
+#[tokio::test]
+async fn a_window_cancelled_while_it_runs_keeps_its_past() {
+    let store = Store::in_memory().await;
+    let config = trusting();
+    let now = jiff::Timestamp::now().as_second();
+    let starts_at = (now - 600).to_string();
+    let request = Plan {
+        monitors: Some("wiki"),
+        starts_at: Some(&starts_at),
+        duration: "1h",
+        reason: "wiki upgrade",
+        ..Plan::default()
+    };
+    let planned = plan(&store, &config, request, now).await.unwrap();
+    let cancelled = cancel(&store, planned.window.id).await.expect("cancelled");
+    assert!((now - 1..now + 5).contains(&cancelled.ends_at));
+    assert!(!in_maintenance(&store, &config, "wiki", jiff::Timestamp::now()).await);
+    assert!(in_maintenance(&store, &config, "wiki", at(now - 300)).await);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert!(matches!(
+        cancel(&store, planned.window.id).await,
+        Err(CancelError::NotFound)
+    ));
+}
+
 /// A script on the peer that plans "now, for ten minutes" every minute:
 /// each window is within the accepted length, and together they would mute
 /// the host for good. The budget (four accepted lengths a day) ends it.
