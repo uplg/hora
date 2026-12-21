@@ -13,7 +13,7 @@ static musl binary on Alpine, about 15 MB.
 mkdir -p hora-config && cp config.example.toml hora-config/config.toml
 # edit hora-config/config.toml
 
-docker run -d --name hora --restart unless-stopped \
+docker run -d --name hora --restart unless-stopped --stop-timeout 60 \
   -p 8787:8787 \
   -v "$PWD/hora-config:/etc/hora" \
   -v hora-data:/data \

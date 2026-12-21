@@ -287,6 +287,9 @@ verdict:
 - *"seen UP by hora-b - down from 1/3 vantage points (network issue near
   this node?)"* - probably your fibre, not the service.
 
+A peer answers within 7 s, whatever the monitor's timeout. If the target has
+lately taken longer than that to answer it, it says it cannot tell.
+
 Two Raspberry Pi at two homes become a distributed Pingdom.
 
 ### Local-only downs
@@ -348,7 +351,8 @@ authorizes a probe.
 Because a peer's "up" changes what happens to an alert, a node with
 `confirm_with_peers` on only loads peers whose `ping_url` is **https**: over
 cleartext http anyone on the path could write that answer, or read the token
-that asks for it. `http://localhost` and loopback addresses stay allowed
+that asks for it. `hora check` refuses such a peer; the daemon keeps it and does
+not ask it. `http://localhost` and loopback addresses stay allowed
 (two nodes on one host, tests).
 
 The responder only probes targets **present in its own configuration**

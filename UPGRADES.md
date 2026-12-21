@@ -9,12 +9,17 @@ procedure (pull the new image, recreate the container, history lives on the
 Two migrations run at the first start and take a moment only: columns on
 `incidents` (what was delivered, to whom) and an index. 0.14 cannot open the
 database afterwards: `hora backup` first if you may need to roll back. No
-recovery is sent for the outages of before the upgrade.
+recovery is sent for the outages that ended before the upgrade. One still going
+on during it is announced when it ends, except when it named a cause: it is
+then taken for folded into that cause's alert, so its end stays silent, and it
+is announced again if the cause is already back.
 
 **Before**, run `hora check` with the new binary. These are refused by it; the
 daemon starts anyway, with `hora-config` down and the entry handled as said:
 
-- an unknown key in a `[[channels]]` entry: the channel is not loaded;
+- an unknown key in a `[[channels]]` entry: the channel is not loaded, and a
+  monitor left without any alerts through the channels no monitor names (every
+  channel if there are none);
 - the same token for two roles: a group's is ignored, a `push_token` or
   `listen_token` still works until you change it;
 - `retention_days = 0`: the default is used;
@@ -26,7 +31,9 @@ double refuse the whole file. `hora check --strict` has new warnings, about
 settings without effect.
 
 **The order**: restart the daemon on the new version before running the other
-`hora` commands, which no longer convert the database and say so. If the
+`hora` commands, which no longer convert the database and say so. `hora
+compact` is the exception: it converts the database too (`--dry-run` does not),
+after which 0.14 cannot open it. If the
 database path is a symbolic link, stop the old daemon before `hora compact`:
 the lock is now beside the real file. On a database of tens of gigabytes, give
 the container's health check a generous start period.
@@ -48,6 +55,12 @@ What changes without a key being set:
   keep HTTP/2 or HTTP/3 with the proxy.
 - **DNS monitors no longer read `/etc/hosts` nor the search domains.** Write
   the full name; watch a name of `/etc/hosts` with another kind.
+- **Certificates are read with proof of the key.** One too old for that (X.509
+  v1, RSA under 2048 bits) keeps its expiry watch, but a `cert_pin` on it is
+  reported as impossible to check.
+- **A stop may take up to a minute** while an alert is on its way out. Docker
+  kills after 10 s: `docker run --stop-timeout 60` or `stop_grace_period: 60s`
+  lets it leave; otherwise it goes out at the next start.
 - **`keyword_invert` fails on a body larger than `max_body_kb`**, and a `jq`
   that multiplies a string fails the check.
 - **The heartbeat to peers and `heartbeat_url` stops when every channel is
@@ -56,7 +69,7 @@ What changes without a key being set:
   address.
 - **`peers` in `/api/summary` is empty without the operator token**, and feed
   readers show the incidents once more: the entries' ids no longer depend on
-  the host name.
+  the host name, and are this Hora's own.
 
 ## 0.13.1 → 0.14.0
 

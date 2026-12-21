@@ -31,7 +31,7 @@ notify = ["ops-telegram"]  # default: every channel; [] = the banner alone
 ```sh
 docker pull ghcr.io/uplg/hora:latest
 docker stop hora && docker rm hora
-docker run -d --name hora --restart unless-stopped \
+docker run -d --name hora --restart unless-stopped --stop-timeout 60 \
   -p 8787:8787 \
   -v "$PWD/hora-config:/etc/hora" \
   -v hora-data:/data \
@@ -39,6 +39,11 @@ docker run -d --name hora --restart unless-stopped \
 ```
 
 Your history lives on the `hora-data` volume and survives upgrades.
+
+Hora stops within seconds, unless an alert is on its way out: it then waits for
+the delivery, up to a minute. Docker kills a container after 10 s, hence
+`--stop-timeout 60` (`stop_grace_period: 60s` in a Compose file). An alert cut
+short is not lost: it goes out at the next start.
 
 ## Before you upgrade
 
@@ -63,7 +68,8 @@ older binary refuses keys it does not know.
 Two quick migrations; 0.14 cannot open the database afterwards. Run
 `hora check` with the new binary first: it refuses unknown channel keys, a
 token used for two roles and a retention of 0 days, among others. Restart the
-daemon before using the other `hora` commands. Then, without a key being set:
+daemon before using the other `hora` commands (`hora compact` converts the
+database too). Then, without a key being set:
 
 - **An offline host no longer counts everything down.** Hora connects to a few
   public addresses to know; `[connectivity] check = false` turns it off. See

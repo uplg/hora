@@ -267,7 +267,8 @@ dangling is fixed rather than failed:
 | Monitor invalid (type error, unknown key, bad value, duplicate id) | Not loaded; of duplicates the first one is |
 | Channel invalid (or a duplicate name) | Not loaded; routes to it are removed (one issue per channel) |
 | Maintenance window invalid | Not loaded |
-| A `notify` route to a channel that is not loaded | The route is removed; a monitor left with none alerts through every channel |
+| A `notify` route to a channel that is not loaded | The route is removed; a monitor left with none alerts through the channels that no monitor or peer names, or through every channel if there are none |
+| `confirm_with_peers` with a peer whose `ping_url` is not https | That peer is not asked; the others are |
 | A token used for two roles | A group's is ignored; a `push_token` or `listen_token` still works, until you change it |
 | A retention of 0 days | The default is used |
 | A `ping_url` that is not an http(s) URL | The peer is still watched, but not pinged |

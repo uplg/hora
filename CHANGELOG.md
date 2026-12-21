@@ -41,7 +41,9 @@ the [upgrade notes](UPGRADES.md).
   as `?token=` was copied into every link of the page, so 65 KB asked for
   21 MB. Only a token that opened the page follows the links.
 - **A `cert_pin` could be satisfied without the key**, by replaying the
-  public certificate. The server's signature is now verified.
+  public certificate. The server's signature is now verified. A certificate too
+  old for that (X.509 v1, RSA 1024) is still watched for its expiry, never
+  taken for pinned.
 - **A private monitor's name could show through `depends_on`** to a viewer
   who may not see it, and the peers were listed in the public summary.
 - **An external dead-man receiver was treated as a Hora node**: it was sent
@@ -71,10 +73,17 @@ the [upgrade notes](UPGRADES.md).
 - **DNS monitors ask the DNS only**, not `/etc/hosts` nor the search domains,
   and compare answers without regard to case or a final dot.
 - **`keyword_invert` fails on a body cut at `max_body_kb`.**
-- **An MQTT monitor waits for its first message as long as `max_age_secs`.**
+- **An MQTT monitor waits for its first message as long as `max_age_secs`**,
+  counted over reconnections and restarts.
 - **Uptimes round down**, so `100 %` means not one failed check, and an SLO is
   judged on the counts. A down only this node saw is no longer an outage in the
   monthly report.
+- **The error budget counts the time a monitor was watched**, on the page, in the
+  digest and in the burn alert: a failed check on a monitor added an hour ago
+  no longer spends a share of the whole day.
+- **A peer asked about a target it knows to be slow** says it cannot tell,
+  rather than "down" after 7 s.
+- **The history feed has an id of its own** per Hora and per group.
 - **Commands never migrate the database.** Only the daemon and `hora compact`
   do.
 - **`witness_url` is only derived from `ping_url` with a `ping_token`.**
@@ -98,10 +107,13 @@ the [upgrade notes](UPGRADES.md).
   database missing beside its `.bak` is an error, not a new empty one.
 - **Configuration**: `[monitors]` in single brackets no longer empties the
   fleet, a duplicate id no longer takes a neighbour out, a route left without
-  a channel goes to every channel, `allowed_origins = ["*"]` no longer ends the
+  a channel goes to the channels no monitor names (to all if there are none),
+  a peer with a clear-text URL is left out of the confirmations without ending
+  them for the others, `allowed_origins = ["*"]` no longer ends the
   daemon.
 - **Start and stop**: a stalled client no longer holds the start of the
-  monitors, and an edit made while Hora starts is applied.
+  monitors, an edit made while Hora starts is applied, and a stop asked while it
+  starts is clean.
 - **Probes**: a timeout above 10 s applies to connecting too, a stuck plugin
   no longer holds its monitor, nor leaves behind what it detached (Linux), a broken body no longer hides the status, and
   each ping carries its own identifier.
@@ -109,7 +121,8 @@ the [upgrade notes](UPGRADES.md).
   for a day when no channel takes it.
 - **`hora tune`** counts retries and missed heartbeats as the scheduler does;
   **`hora import kuma`** always produces a config that loads; **`hora doctor`**
-  accepts an IPv6-only host; **`hora top`** restores the terminal when killed.
+  accepts an IPv6-only host, and reports the channels and plugins the daemon
+  would refuse; **`hora top`** restores the terminal when killed.
 - **Release watch**: a final release is newer than its own prereleases.
 
 ## [0.14.0] - 2026-12-14

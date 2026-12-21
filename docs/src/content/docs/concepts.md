@@ -81,7 +81,10 @@ reference addresses. If **none** of them answers, the machine is offline:
 - the check is skipped. Nothing is recorded, no incident opens, the uptime
   does not move; an incident already open stays open;
 - the heartbeats of push monitors and peers, which could not come in, get
-  the same grace as after a start once the network is back;
+  the same grace as after a start once the network is back. That includes a
+  job on your own network, unless one of its heartbeats came in during the
+  outage: Hora then knows it does not need the internet, and reports the next
+  one that is missing;
 - asked by a peer to confirm a down, this node says it cannot tell.
 
 An answer is still an answer: an HTTP 500 or a missing keyword is a failure
@@ -108,7 +111,7 @@ check = true      # false: contact nothing, count every failure
 
 The default references are the public resolvers of Cloudflare (IPv4 and
 IPv6), Google and DNS4EU. Hora opens a TCP connection and closes it, sending
-nothing: once at start, after a failed check, and every 10 seconds while
+nothing: once at start, after a failed check (if they ever answered), and every 10 seconds while
 offline.
 
 **A Hora without internet access** needs no setting. References that never

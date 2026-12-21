@@ -500,7 +500,8 @@ subscribe again, so retained topics come back at once. A topic that is only
 published periodically has nothing cached for a while after a start, a
 reconnect or a change to the broker's topic list: for `max_age_secs` (one
 interval when it is not set) such a monitor gets no verdict and nothing is
-recorded, instead of reading as down. A broker that cannot be reached is told
+recorded, instead of reading as down. That wait is counted over reconnections
+and restarts, so a publisher that died is told once it is used up. A broker that cannot be reached is told
 after one interval. A JSON or jq assertion's verdict is kept
 for an unchanged message, so a frequently checked topic is parsed once per
 message. Two broker entries for the same endpoint and user are refused:
@@ -560,7 +561,9 @@ The watcher reads the certificate without verifying it, so expiry and pin
 work the same on a monitor with `ignore_tls`: a self-signed certificate is
 warned about before it expires, and its pin is checked. The server must prove
 it holds the certificate's key: replaying a public certificate does not
-satisfy a pin.
+satisfy a pin. An old appliance's certificate (X.509 v1, or RSA under 2048
+bits) does not allow that proof: its expiry is watched all the same, and a
+`cert_pin` on it is reported as impossible to check.
 
 Mail servers get the same watch: set `starttls = "smtp"` (or `"imap"`) on a
 tcp monitor and the watcher negotiates STARTTLS before reading the
