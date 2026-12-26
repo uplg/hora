@@ -643,7 +643,7 @@ fn outage_note(m: &MonitorView, incidents: &[Incident], now: i64) -> String {
             let total: i64 = many
                 .iter()
                 .map(|incident| {
-                    minutes_of(incident).unwrap_or_else(|| (now - incident.started_at).max(0) / 60)
+                    minutes_of(incident).unwrap_or((now - incident.started_at).max(0) / 60)
                 })
                 .sum();
             let so_far = if many.iter().any(|incident| incident.ended_at.is_none()) {
