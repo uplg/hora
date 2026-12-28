@@ -3392,6 +3392,25 @@ fn the_display_zone_is_an_iana_name() {
     assert_eq!(berlin.iana_name(), Some("Europe/Berlin"));
     let noon = hora_core_noon();
     assert_eq!(berlin.to_datetime(noon).to_string(), "2026-12-28T13:00:00");
+    // The host's zone, whatever it is here; and before the load, from the
+    // text alone.
+    assert!(at("system").is_ok());
+    assert_eq!(
+        super::peek_zone("[server]\ntimezone = \"Europe/Berlin\"\n").iana_name(),
+        Some("Europe/Berlin")
+    );
+    for unsaid in [
+        "",
+        "[server]\n",
+        "[server]\ntimezone = \"${TZ}\"\n",
+        "[server",
+    ] {
+        assert_eq!(
+            super::peek_zone(unsaid),
+            jiff::tz::TimeZone::UTC,
+            "{unsaid}"
+        );
+    }
     for bad in ["Europe/Atlantis", "", "+01:00", "local"] {
         let error = at(bad).expect_err(bad).to_string();
         assert!(error.contains("server.timezone"), "{error}");

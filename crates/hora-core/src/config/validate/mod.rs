@@ -552,8 +552,9 @@ fn validate_tuning(config: &Config) -> anyhow::Result<()> {
     );
     if let Some(zone) = &config.server.timezone {
         anyhow::ensure!(
-            jiff::tz::TimeZone::get(zone).is_ok(),
-            "server.timezone: unknown time zone {zone:?} (an IANA name like \"Europe/Berlin\")"
+            super::zone_named(zone).is_some(),
+            "server.timezone: unknown time zone {zone:?} (an IANA name like \"Europe/Berlin\", \
+             or \"system\" for the host's)"
         );
     }
     if let Some(database) = &config.server.database {

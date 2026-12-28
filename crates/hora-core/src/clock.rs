@@ -33,15 +33,21 @@ pub fn zone() -> TimeZone {
         .clone()
 }
 
-/// The display zone as a page names it: `UTC`, or its IANA name
-/// (`Europe/Berlin`).
+/// The display zone as a page names it: `UTC`, its IANA name
+/// (`Europe/Berlin`), or `local time` for a host's zone that has none.
 #[must_use]
 pub fn zone_name() -> String {
-    name_of(&zone())
+    zone_label(&zone())
 }
 
-fn name_of(zone: &TimeZone) -> String {
-    zone.iana_name().unwrap_or("UTC").to_owned()
+/// [`zone_name`] for a zone given by hand.
+#[must_use]
+pub fn zone_label(zone: &TimeZone) -> String {
+    match zone.iana_name() {
+        Some(name) => name.to_owned(),
+        None if *zone == TimeZone::UTC => "UTC".to_owned(),
+        None => "local time".to_owned(),
+    }
 }
 
 /// `at` on the wall clock of the display zone, for what a person reads.
@@ -426,8 +432,8 @@ mod tests {
         };
         assert_eq!(read(&berlin, "%H:%M %Z"), "10:03 CEST");
         assert_eq!(read(&TimeZone::UTC, "%H:%M %Z"), "08:03 UTC");
-        assert_eq!(name_of(&berlin), "Europe/Berlin");
-        assert_eq!(name_of(&TimeZone::UTC), "UTC");
+        assert_eq!(zone_label(&berlin), "Europe/Berlin");
+        assert_eq!(zone_label(&TimeZone::UTC), "UTC");
         // The default, which no test changes.
         assert_eq!(zone_name(), "UTC");
         assert_eq!(local(summer).strftime("%H:%M %Z").to_string(), "08:03 UTC");

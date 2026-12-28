@@ -15,10 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `[server] timezone = "Europe/Berlin"` writes the hours a person reads in
   that zone, daylight saving time included: on the pages (`13:47 CET`), in
   the messages, in the CLI's output and at the start of each log line
-  (`2026-12-28T13:47:44.621433+01:00`). An IANA name, from the database
-  built into the binary, so a container needs no `TZ`. Without it, UTC as
-  before. What Hora counts stays in UTC: the days of the uptime bar and of
-  the heatmap, the months of the reports, cron schedules.
+  (`2026-12-28T13:47:44.621433+01:00`). The heatmap is drawn on that clock
+  too. An IANA name, from the database built into the binary, so a
+  container needs no `TZ`; `"system"` follows the host instead (`TZ`, else
+  `/etc/localtime`). Without the key, UTC as before. What Hora counts stays
+  in UTC: the days of the uptime bar, the months of the reports, cron
+  schedules.
 
 ### Changed
 

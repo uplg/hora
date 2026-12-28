@@ -207,7 +207,11 @@ async fn load_initial(
     loop {
         let loaded = std::fs::read_to_string(path)
             .with_context(|| format!("reading config {}", path.display()))
-            .and_then(|text| Ok((config::parse_lenient_at(&text, path)?, text)));
+            .and_then(|text| {
+                // Before the load: what it warns about is logged in the zone.
+                hora_core::clock::set_zone(config::peek_zone(&text));
+                Ok((config::parse_lenient_at(&text, path)?, text))
+            });
         match loaded {
             Ok((config, text)) => {
                 tokio::select! {
