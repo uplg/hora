@@ -1,10 +1,79 @@
 //! The conversions between what Hora stores (unix seconds) and what a
-//! calendar question needs (an instant, a UTC wall clock). Everything here is
-//! UTC: Hora never reads the host's time zone.
+//! calendar question needs (an instant, a UTC wall clock). What Hora
+//! computes is UTC: its days, its months, the crons of heartbeats and of the
+//! digest. Only what a person reads (the hour on a page, in a message, in
+//! the log) is written in the [display zone](zone), `[server] timezone`,
+//! UTC unless the config names another. Hora never reads the host's time
+//! zone.
+
+use std::sync::RwLock;
 
 use jiff::civil::{Date, DateTime};
-use jiff::tz::Offset;
-use jiff::{SignedDuration, Timestamp};
+use jiff::tz::{Offset, TimeZone};
+use jiff::{SignedDuration, Timestamp, ZonedDateTime};
+
+/// The zone the hours a person reads are written in. One for the process:
+/// the pages, the messages, the CLI and the log all tell the same hour.
+static ZONE: RwLock<TimeZone> = RwLock::new(TimeZone::UTC);
+
+/// Write the hours in `zone` from now on: at startup and on every reload of
+/// the config (`[server] timezone`).
+pub fn set_zone(zone: TimeZone) {
+    // A poisoned lock still holds a whole zone: a writer only assigns.
+    *ZONE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = zone;
+}
+
+/// The display zone: UTC until [`set_zone`] says otherwise.
+#[must_use]
+pub fn zone() -> TimeZone {
+    ZONE.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// The display zone as a page names it: `UTC`, or its IANA name
+/// (`Europe/Berlin`).
+#[must_use]
+pub fn zone_name() -> String {
+    name_of(&zone())
+}
+
+fn name_of(zone: &TimeZone) -> String {
+    zone.iana_name().unwrap_or("UTC").to_owned()
+}
+
+/// `at` on the wall clock of the display zone, for what a person reads.
+/// `%Z` then writes the zone's abbreviation at that instant: `UTC`, `CET`,
+/// `CEST`.
+#[must_use]
+pub fn local(at: Timestamp) -> ZonedDateTime {
+    at.to_zoned_datetime(zone())
+}
+
+/// The calendar day `at` falls on in the display zone: whether two hours
+/// read as the same day. A day Hora counts (a bar's cell, a report's month)
+/// is [`date`]'s, the UTC one.
+#[must_use]
+pub fn local_date(at: Timestamp) -> Date {
+    local(at).date()
+}
+
+/// `"2026-05-14T10:03:12.123456+02:00"`: an instant in `zone` to the
+/// microsecond, as a log line starts. UTC is written `Z`.
+#[must_use]
+pub fn log_time(at: Timestamp, zone: &TimeZone) -> String {
+    let offset = zone.to_offset(at);
+    let pattern = if offset == Offset::UTC {
+        "%Y-%m-%dT%H:%M:%S%.6fZ"
+    } else {
+        "%Y-%m-%dT%H:%M:%S%.6f%:z"
+    };
+    at.to_zoned_datetime(zone.clone())
+        .strftime(pattern)
+        .to_string()
+}
 
 /// The instant `seconds` after the Unix epoch. `None` outside the years
 /// -9999 to 9999, which no stored time is.
@@ -340,6 +409,47 @@ mod tests {
         assert!(
             cron.find_next_occurrence(&CronTime(i64::MAX), false)
                 .is_err()
+        );
+    }
+
+    /// In a zone given by hand: the process's own belongs to whoever runs,
+    /// and the tests share one process.
+    #[test]
+    fn an_hour_is_read_in_its_zone() {
+        let berlin = TimeZone::get("Europe/Berlin").expect("bundled");
+        let summer = at(1_778_745_792).expect("in range");
+        let read = |zone: &TimeZone, pattern: &str| {
+            summer
+                .to_zoned_datetime(zone.clone())
+                .strftime(pattern)
+                .to_string()
+        };
+        assert_eq!(read(&berlin, "%H:%M %Z"), "10:03 CEST");
+        assert_eq!(read(&TimeZone::UTC, "%H:%M %Z"), "08:03 UTC");
+        assert_eq!(name_of(&berlin), "Europe/Berlin");
+        assert_eq!(name_of(&TimeZone::UTC), "UTC");
+        // The default, which no test changes.
+        assert_eq!(zone_name(), "UTC");
+        assert_eq!(local(summer).strftime("%H:%M %Z").to_string(), "08:03 UTC");
+        assert_eq!(local_date(summer), date(summer));
+    }
+
+    #[test]
+    fn a_log_line_carries_its_offset() {
+        let berlin = TimeZone::get("Europe/Berlin").expect("bundled");
+        let precise: Timestamp = "2026-05-14T08:03:12.25Z".parse().expect("a date");
+        assert_eq!(
+            log_time(precise, &TimeZone::UTC),
+            "2026-05-14T08:03:12.250000Z"
+        );
+        assert_eq!(
+            log_time(precise, &berlin),
+            "2026-05-14T10:03:12.250000+02:00"
+        );
+        let winter: Timestamp = "2026-12-28T12:30:22Z".parse().expect("a date");
+        assert_eq!(
+            log_time(winter, &berlin),
+            "2026-12-28T13:30:22.000000+01:00"
         );
     }
 

@@ -3378,6 +3378,30 @@ fn summary_idle_refresh_is_bounded() {
     }
 }
 
+/// The display zone: UTC by default, an IANA name when set, refused when
+/// the built-in database does not know it.
+#[test]
+fn the_display_zone_is_an_iana_name() {
+    let server = load(MINIMAL).unwrap().server;
+    assert_eq!(server.timezone, None);
+    assert_eq!(server.zone(), jiff::tz::TimeZone::UTC);
+    let at = |zone: &str| {
+        load(&MINIMAL.replace("[server]", &format!("[server]\ntimezone = \"{zone}\"")))
+    };
+    let berlin = at("Europe/Berlin").unwrap().server.zone();
+    assert_eq!(berlin.iana_name(), Some("Europe/Berlin"));
+    let noon = hora_core_noon();
+    assert_eq!(berlin.to_datetime(noon).to_string(), "2026-12-28T13:00:00");
+    for bad in ["Europe/Atlantis", "", "+01:00", "local"] {
+        let error = at(bad).expect_err(bad).to_string();
+        assert!(error.contains("server.timezone"), "{error}");
+    }
+}
+
+fn hora_core_noon() -> jiff::Timestamp {
+    "2026-12-28T12:00:00Z".parse().expect("a date")
+}
+
 /// The database sizing: unset by default, read inline, bounded when set.
 #[test]
 fn database_sizing_is_bounded() {

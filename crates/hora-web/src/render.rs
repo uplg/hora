@@ -429,7 +429,7 @@ fn chart_labels(svg: &Html, top: i64, first: i64, last: i64) -> Html {
             }
             (svg)
             div.chart-x {
-                @for (third, at) in times { span class={ "x" (third) } { (at.strftime("%H:%M")) } }
+                @for (third, at) in times { span class={ "x" (third) } { (hora_core::clock::local(at).strftime("%H:%M").to_string()) } }
             }
         }
     }
@@ -510,7 +510,9 @@ pub(crate) fn sparkline(
         });
         if let Some(at) = hora_core::clock::at(event.created_at) {
             listed.push(ChartEvent {
-                at: at.strftime("%a %H:%M UTC").to_string(),
+                at: hora_core::clock::local(at)
+                    .strftime("%a %H:%M %Z")
+                    .to_string(),
                 iso: hora_core::clock::rfc3339(at),
                 title: event.title.clone(),
             });

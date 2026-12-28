@@ -55,6 +55,11 @@ rate_limit_burst = 30
 # client_ip_header is set (every connection then comes from your proxy).
 # 0 turns it off. Read once at startup.
 # max_connections_per_ip = 256
+# The time zone the hours are written in for a person: pages, messages, CLI
+# output, log lines. An IANA name, from the database built into the binary
+# (the host's zone and TZ are not read). Default UTC. Days, months and cron
+# schedules stay in UTC. Read on reload.
+# timezone = "Europe/Berlin"
 # While nobody reads the status summary (pages, /api/summary, /metrics, the
 # peers' poll), it is rebuilt every this many seconds (default 30; 5..3600).
 # A request after a quiet stretch still waits up to 2 s for a fresh build once

@@ -209,6 +209,7 @@ pub fn start(
         client.clone()
     });
     let notifier = notifications::shared(&initial, &notify_client);
+    crate::clock::set_zone(initial.server.zone());
     let (tx, rx) = watch::channel(Arc::new(initial));
     let (alerts_tx, alerts_rx) = mpsc::unbounded_channel();
     let coalescer = coalesce::spawn(
@@ -350,6 +351,7 @@ fn apply_reload(
                 client,
                 Some(health),
             )));
+            crate::clock::set_zone(config.server.zone());
             // The supervisor holds a receiver of its own, so nobody is ever
             // missing to hear this.
             tx.send_replace(Arc::clone(&config));

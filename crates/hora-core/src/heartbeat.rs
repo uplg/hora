@@ -55,7 +55,7 @@ impl Cadence {
                 let due = cron_missed(cron, since, *grace_secs, early_ok, now)?;
                 let due_label = crate::clock::at(due).map_or_else(
                     || due.to_string(),
-                    |at| at.strftime("%H:%M UTC").to_string(),
+                    |at| crate::clock::local(at).strftime("%H:%M %Z").to_string(),
                 );
                 Some((
                     FailureKind::MissedSchedule,

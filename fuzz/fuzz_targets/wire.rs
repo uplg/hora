@@ -19,7 +19,7 @@ fuzz_target!(|data: &[u8]| {
     }
     if let Ok(body) = serde_json::from_slice::<HeartbeatBody>(data) {
         for window in &body.maintenance {
-            let _ = hora_core::fmt::utc(window.starts_at);
+            let _ = hora_core::fmt::instant(window.starts_at);
             let _ = hora_core::bounded(&window.reason, hora_core::MAX_SILENCE_REASON_CHARS);
         }
         let _ = serde_json::to_vec(&body);

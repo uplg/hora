@@ -153,6 +153,7 @@ fn parse_args(args: &[String]) -> anyhow::Result<(String, Option<String>, Durati
     } else {
         let config = hora_core::config::load_from(&hora_core::config::path())
             .context("no --url given and the local config did not load")?;
+        hora_core::clock::set_zone(config.server.zone());
         // A wildcard bind (the Docker default, HORA_BIND=0.0.0.0:8787) is a
         // listen address, not a place to connect to: talk to loopback.
         let bind = config

@@ -284,9 +284,12 @@ fn require_database(path: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The configuration the daemon would load.
+/// The configuration the daemon would load. The hours this command prints
+/// are then in its `[server] timezone`, like the daemon's pages.
 pub(crate) fn load_config() -> anyhow::Result<hora_core::config::Config> {
-    config::load_from(&config::path()).context("loading configuration")
+    let config = config::load_from(&config::path()).context("loading configuration")?;
+    hora_core::clock::set_zone(config.server.zone());
+    Ok(config)
 }
 
 /// Open the database for `hora compact`, which already holds both of its

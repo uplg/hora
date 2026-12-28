@@ -525,8 +525,8 @@ fn spells(untold: &[(i64, i64)]) -> String {
         .map(|&(since, until)| {
             format!(
                 "from {} to {} ({})",
-                crate::fmt::utc(since),
-                crate::fmt::utc(until),
+                crate::fmt::instant(since),
+                crate::fmt::instant(until),
                 crate::fmt::duration(until.saturating_sub(since))
             )
         })

@@ -501,11 +501,30 @@ pub struct Server {
     /// one left open without reloading. Read on every rebuild.
     #[serde(default)]
     pub summary_idle_refresh_secs: Option<u64>,
+    /// The time zone the hours are written in for a person: on the pages, in
+    /// the messages, in the CLI's output and at the start of each log line.
+    /// An IANA name (`Europe/Berlin`), from the database built into the
+    /// binary. Unset: UTC. What Hora computes stays UTC: its days and
+    /// months, the crons of heartbeats and of the digest. Read on reload.
+    #[serde(default)]
+    pub timezone: Option<String>,
     /// SQLite sizing: `{ cache_kib, max_connections }` (see
     /// `db::PoolSizing::from_settings`). Unset: 4000 KiB of page cache for
     /// each of 3 + 6 connections. Read at startup.
     #[serde(default)]
     pub database: Option<DatabaseSettings>,
+}
+
+impl Server {
+    /// The zone of [`Server::timezone`]: UTC when unset, and for a name
+    /// validation refuses.
+    #[must_use]
+    pub fn zone(&self) -> jiff::tz::TimeZone {
+        self.timezone
+            .as_deref()
+            .and_then(|name| jiff::tz::TimeZone::get(name).ok())
+            .unwrap_or(jiff::tz::TimeZone::UTC)
+    }
 }
 
 /// `[server] database = { cache_kib = 2048, max_connections = 4 }`.

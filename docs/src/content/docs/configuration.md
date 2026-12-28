@@ -197,6 +197,30 @@ If the host itself runs out of descriptors or memory, checks are skipped
 rather than recorded as failures, and the node reports itself degraded on
 `/healthz` until they run again.
 
+### Time zone
+
+```toml
+[server]
+timezone = "Europe/Berlin"
+```
+
+The hours a person reads are written in this zone: on the status page, the
+monitor pages, the history and the timeline, in the messages, in the output
+of the CLI (`hora incidents`, `hora postmortem`, `hora timeline`...) and at
+the start of each log line. Each hour carries the zone's abbreviation
+(`13:47 CET`), a log line its offset (`2026-12-28T13:47:44.621433+01:00`),
+and daylight saving time is followed. An IANA name, from the database built
+into the binary: the host's own zone and `TZ` are never read, so a container
+needs nothing more. Unset: UTC, as before. Read on reload; the log lines
+written before the config is loaded are in UTC.
+
+What Hora counts stays in UTC, whatever the zone: the days of the uptime
+bar and of the hour-by-hour heatmap, the months of the reports and of the
+SLO, the `schedule` of a push monitor and of the digest, the time of day
+given to `--until`. The JSON API, the feeds and `/metrics` carry instants
+(unix seconds, RFC 3339), not hours to read. A recurring `[[maintenance]]`
+window has its own `timezone`.
+
 ### Summary refresh
 
 ```toml

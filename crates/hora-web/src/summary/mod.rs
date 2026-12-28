@@ -324,8 +324,10 @@ fn recent_view(incident: &db::Incident, config: &Config) -> RecentIncident {
     RecentIncident {
         id: incident.id,
         monitor_id: incident.monitor_id.clone(),
-        date: started.map_or_default(|at| at.strftime("%Y-%m-%d").to_string()),
-        day: started.map_or_default(|at| at.strftime("%-d %b").to_string()),
+        date: started
+            .map_or_default(|at| hora_core::clock::local(at).strftime("%Y-%m-%d").to_string()),
+        day: started
+            .map_or_default(|at| hora_core::clock::local(at).strftime("%-d %b").to_string()),
         title,
         note,
         resolved: incident.ended_at.is_some(),
@@ -705,8 +707,11 @@ async fn announcement_banners(store: &Store, now: i64) -> Vec<IncidentView> {
             title: announcement.title,
             body: announcement.body,
             severity: announcement.severity.as_str(),
-            at: hora_core::clock::at(announcement.created_at)
-                .map(|at| at.strftime("%Y-%m-%d %H:%M UTC").to_string()),
+            at: hora_core::clock::at(announcement.created_at).map(|at| {
+                hora_core::clock::local(at)
+                    .strftime("%Y-%m-%d %H:%M %Z")
+                    .to_string()
+            }),
         })
         .collect()
 }
@@ -720,9 +725,11 @@ fn build_incident_banners(config: &Config) -> Vec<IncidentView> {
             title: incident.title.clone(),
             body: incident.body.clone(),
             severity: incident.severity.as_str(),
-            at: incident
-                .at
-                .map(|at| at.strftime("%Y-%m-%d %H:%M UTC").to_string()),
+            at: incident.at.map(|at| {
+                hora_core::clock::local(at)
+                    .strftime("%Y-%m-%d %H:%M %Z")
+                    .to_string()
+            }),
         })
         .collect()
 }

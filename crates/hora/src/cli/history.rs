@@ -114,7 +114,7 @@ pub(crate) async fn timeline(args: &[String]) -> Result<(), CliError> {
         let link = entry.incident_id.map_or_default(|id| format!("  (#{id})"));
         println!(
             "{}  {:<9}  {}{link}",
-            fmt::utc(entry.at),
+            fmt::instant(entry.at),
             entry.kind.as_str(),
             entry.title
         );
@@ -156,11 +156,11 @@ pub(crate) async fn list_incidents(limit: i64) -> Result<(), CliError> {
         let span = match incident.ended_at {
             Some(ended) => format!(
                 "{} -> {} ({})",
-                fmt::utc(incident.started_at),
-                fmt::utc(ended),
+                fmt::instant(incident.started_at),
+                fmt::instant(ended),
                 fmt::duration(incident.duration_s.unwrap_or(0))
             ),
-            None => format!("{} -> ongoing", fmt::utc(incident.started_at)),
+            None => format!("{} -> ongoing", fmt::instant(incident.started_at)),
         };
         println!("#{}  {name}  {span}", incident.id);
         if let Some(error) = &incident.error {

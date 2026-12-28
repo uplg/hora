@@ -165,7 +165,7 @@ pub(crate) fn findings(config: &Config, seen: &Observed, now: i64) -> Vec<String
     if let Some(since) = seen.offline_since {
         found.push(format!(
             "this host has been offline since {}: checks of what is on the internet are skipped",
-            crate::fmt::utc(since)
+            crate::fmt::instant(since)
         ));
     }
     for task in &seen.deaths {

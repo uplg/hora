@@ -814,8 +814,8 @@ pub async fn apply_announcement(
             info!(
                 peer = %peer.id,
                 window = row.remote_id,
-                starts = %crate::fmt::utc(row.starts_at),
-                ends = %crate::fmt::utc(row.ends_at),
+                starts = %crate::fmt::instant(row.starts_at),
+                ends = %crate::fmt::instant(row.ends_at),
                 covers = %row.selector,
                 reason = %row.reason,
                 "maintenance window accepted from the peer"

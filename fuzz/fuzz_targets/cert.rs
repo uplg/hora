@@ -12,7 +12,7 @@ fuzz_target!(|data: &[u8]| {
         let now = 1_800_000_000_i64;
         let secs_left = not_after - now;
         let _ = secs_left / hora_core::SECONDS_PER_DAY;
-        let _ = hora_core::fmt::utc(not_after);
+        let _ = hora_core::fmt::instant(not_after);
         let _ = hora_notify::fuzz::render_all(hora_notify::Event::CertExpiring {
             monitor: "m",
             secs_left,

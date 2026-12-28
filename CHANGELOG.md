@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-28
+
+### Added
+
+- **Hours in your time zone** ([#78](https://github.com/uplg/hora/issues/78)).
+  `[server] timezone = "Europe/Berlin"` writes the hours a person reads in
+  that zone, daylight saving time included: on the pages (`13:47 CET`), in
+  the messages, in the CLI's output and at the start of each log line
+  (`2026-12-28T13:47:44.621433+01:00`). An IANA name, from the database
+  built into the binary, so a container needs no `TZ`. Without it, UTC as
+  before. What Hora counts stays in UTC: the days of the uptime bar and of
+  the heatmap, the months of the reports, cron schedules.
+
 ## [0.15.0] - 2026-12-21
 
 The result of a complete review of the project, security included. Two
@@ -2353,7 +2366,8 @@ Initial release.
   amd64/arm64), with GitHub Actions for CI (fmt, clippy, tests, cargo-deny) and
   publishing to GHCR.
 
-[Unreleased]: https://github.com/uplg/hora/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/uplg/hora/compare/v0.15.1...HEAD
+[0.15.1]: https://github.com/uplg/hora/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/uplg/hora/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/uplg/hora/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/uplg/hora/compare/v0.13.0...v0.13.1

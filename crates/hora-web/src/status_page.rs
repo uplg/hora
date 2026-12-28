@@ -365,11 +365,13 @@ pub(crate) fn build<'a>(summary: &'a Summary, config: &Config, ask: &Ask) -> Sta
             title: "Next".to_owned(),
             body: format!(
                 "{} to {}: {}.",
-                window.start.strftime("%A %-d %B, %H:%M"),
-                if clock::date(window.end) == clock::date(window.start) {
-                    window.end.strftime("%H:%M UTC").to_string()
+                clock::local(window.start).strftime("%A %-d %B, %H:%M"),
+                if clock::local_date(window.end) == clock::local_date(window.start) {
+                    clock::local(window.end).strftime("%H:%M %Z").to_string()
                 } else {
-                    window.end.strftime("%A %-d %B, %H:%M UTC").to_string()
+                    clock::local(window.end)
+                        .strftime("%A %-d %B, %H:%M %Z")
+                        .to_string()
                 },
                 if window.reason.is_empty() {
                     "planned maintenance"
@@ -494,14 +496,14 @@ fn hero_window(start: jiff::Timestamp, end: jiff::Timestamp, now: jiff::Timestam
     let length = ((end.as_second() - start.as_second()) / 60).max(1);
     let done = ((now.as_second() - start.as_second()) / 60).clamp(0, length);
     // An hour alone says today: a window over several days names them.
-    let pattern = if clock::date(start) == clock::date(end) {
+    let pattern = if clock::local_date(start) == clock::local_date(end) {
         "%H:%M"
     } else {
         "%-d %b, %H:%M"
     };
     Window {
-        start: start.strftime(pattern).to_string(),
-        end: end.strftime(pattern).to_string(),
+        start: clock::local(start).strftime(pattern).to_string(),
+        end: clock::local(end).strftime(pattern).to_string(),
         progress: format!(
             "{} of {}",
             crate::layout::minutes(done),
@@ -568,12 +570,15 @@ fn sentence(
         }
     } else if counts.maint > 0 {
         match windows.first() {
-            Some((_, end)) if clock::date(*end) == clock::date(now) => {
-                format!("Planned maintenance, until {}.", end.strftime("%H:%M"))
+            Some((_, end)) if clock::local_date(*end) == clock::local_date(now) => {
+                format!(
+                    "Planned maintenance, until {}.",
+                    clock::local(*end).strftime("%H:%M")
+                )
             }
             Some((_, end)) => format!(
                 "Planned maintenance, until {}.",
-                end.strftime("%a %-d %b, %H:%M")
+                clock::local(*end).strftime("%a %-d %b, %H:%M")
             ),
             None => "Planned maintenance.".to_owned(),
         }
@@ -713,7 +718,10 @@ fn chips(
         chips.push(Chip {
             state: DisplayState::Maint.class(),
             icon: "",
-            text: format!("Planned: {}", next.start.strftime("%a %-d %b, %H:%M UTC")),
+            text: format!(
+                "Planned: {}",
+                clock::local(next.start).strftime("%a %-d %b, %H:%M %Z")
+            ),
             href: Some("#next".to_owned()),
         });
     }

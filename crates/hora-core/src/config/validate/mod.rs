@@ -550,6 +550,12 @@ fn validate_tuning(config: &Config) -> anyhow::Result<()> {
             .is_none_or(|secs| (5..=3600).contains(&secs)),
         "server.summary_idle_refresh_secs must be between 5 and 3600"
     );
+    if let Some(zone) = &config.server.timezone {
+        anyhow::ensure!(
+            jiff::tz::TimeZone::get(zone).is_ok(),
+            "server.timezone: unknown time zone {zone:?} (an IANA name like \"Europe/Berlin\")"
+        );
+    }
     if let Some(database) = &config.server.database {
         anyhow::ensure!(
             database
