@@ -15,9 +15,11 @@ pub(crate) enum Cadence {
     /// At least one heartbeat every this many seconds.
     Every(u64),
     /// One per scheduled run of a cron expression, late by at most `grace_secs`.
+    /// The cron is read on the wall clock of `zone`.
     Cron {
         cron: Box<croner::Cron>,
         grace_secs: u64,
+        zone: jiff::tz::TimeZone,
     },
 }
 
@@ -29,7 +31,11 @@ impl Cadence {
     pub(crate) fn late_at(&self, since: i64, seen: bool) -> Option<i64> {
         let deadline = match self {
             Self::Every(interval_secs) => since.checked_add(i64::try_from(*interval_secs).ok()?)?,
-            Self::Cron { cron, grace_secs } => cron_due(cron, since, seen.then_some(*grace_secs))?
+            Self::Cron {
+                cron,
+                grace_secs,
+                zone,
+            } => cron_due(cron, zone, since, seen.then_some(*grace_secs))?
                 .checked_add(i64::try_from(*grace_secs).ok()?)?,
         };
         deadline.checked_add(1)
@@ -50,12 +56,16 @@ impl Cadence {
                     )
                 })
             }
-            Self::Cron { cron, grace_secs } => {
+            Self::Cron {
+                cron,
+                grace_secs,
+                zone,
+            } => {
                 let early_ok = seen.then_some(*grace_secs);
-                let due = cron_missed(cron, since, *grace_secs, early_ok, now)?;
+                let due = cron_missed(cron, zone, since, *grace_secs, early_ok, now)?;
                 let due_label = crate::clock::at(due).map_or_else(
                     || due.to_string(),
-                    |at| at.strftime("%H:%M UTC").to_string(),
+                    |at| crate::clock::local(at).strftime("%H:%M %Z").to_string(),
                 );
                 Some((
                     FailureKind::MissedSchedule,
@@ -114,6 +124,7 @@ impl HeartbeatWatch {
             Some(schedule) => Cadence::Cron {
                 cron: Box::new((*schedule.cron).clone()),
                 grace_secs: schedule.grace_secs,
+                zone: schedule.timezone.clone(),
             },
         };
         let now = jiff::Timestamp::now().as_second();
@@ -164,12 +175,13 @@ pub(crate) async fn heartbeat_expected_since(store: &Store, id: &str, now: i64) 
 /// than alerting forever.
 fn cron_missed(
     cron: &croner::Cron,
+    zone: &jiff::tz::TimeZone,
     last: i64,
     grace_secs: u64,
     early_secs: Option<u64>,
     now: i64,
 ) -> Option<i64> {
-    let due = cron_due(cron, last, early_secs)?;
+    let due = cron_due(cron, zone, last, early_secs)?;
     let deadline = due.saturating_add(i64::try_from(grace_secs).unwrap_or(i64::MAX));
     (now > deadline).then_some(due)
 }
@@ -181,13 +193,17 @@ fn cron_missed(
 /// at 02:59:59 for a `0 3 * * *` job reads as "missed 03:00". "Slightly" is
 /// the grace (`early_secs`), capped at half the gap between runs so a frequent
 /// schedule can never skip a real run this way.
-fn cron_due(cron: &croner::Cron, last: i64, early_secs: Option<u64>) -> Option<i64> {
-    use crate::clock::CronTime;
-    let next = cron.find_next_occurrence(&CronTime(last), false).ok()?.0;
+fn cron_due(
+    cron: &croner::Cron,
+    zone: &jiff::tz::TimeZone,
+    last: i64,
+    early_secs: Option<u64>,
+) -> Option<i64> {
+    let next = crate::clock::next_run(cron, zone, last)?;
     let Some(early_secs) = early_secs else {
         return Some(next);
     };
-    let Ok(CronTime(after)) = cron.find_next_occurrence(&CronTime(next), false) else {
+    let Some(after) = crate::clock::next_run(cron, zone, next) else {
         return Some(next);
     };
     let early = i64::try_from(early_secs)
@@ -384,6 +400,7 @@ pub mod fuzz {
     #[must_use]
     pub fn cron_overdue(
         cron: &croner::Cron,
+        zone: &jiff::tz::TimeZone,
         grace_secs: u64,
         since: i64,
         seen: bool,
@@ -392,6 +409,7 @@ pub mod fuzz {
         let cadence = Cadence::Cron {
             cron: Box::new(cron.clone()),
             grace_secs,
+            zone: zone.clone(),
         };
         cadence.overdue(since, seen, now).map(|(_, reason)| reason)
     }
@@ -447,7 +465,50 @@ mod tests {
         Cadence::Cron {
             cron: Box::new("0 3 * * *".parse().expect("valid cron")),
             grace_secs: 1800,
+            zone: jiff::tz::TimeZone::UTC,
         }
+    }
+
+    /// A job run at 03:00 by a cron in Berlin: with the schedule read there,
+    /// the heartbeat is due at 03:00 local in winter as in summer, where
+    /// the same schedule in UTC is an hour off for half the year.
+    #[test]
+    fn a_schedule_in_a_zone_follows_its_clock() {
+        let at = |text: &str| crate::clock::parse_rfc3339(text).expect("a date");
+        let nightly = |zone: jiff::tz::TimeZone| Cadence::Cron {
+            cron: Box::new("0 3 * * *".parse().expect("valid cron")),
+            grace_secs: 1800,
+            zone,
+        };
+        let berlin = jiff::tz::TimeZone::get("Europe/Berlin").expect("bundled");
+        // Summer: the job pinged at 03:00 CEST (01:00 UTC) the night
+        // before. The next is due at 03:00 CEST, late from 03:30.
+        let pinged = at("2026-07-01T01:00:05Z");
+        let local = nightly(berlin.clone());
+        assert_eq!(
+            local.late_at(pinged, true),
+            Some(at("2026-07-02T01:30:01Z"))
+        );
+        assert!(
+            local
+                .overdue(pinged, true, at("2026-07-02T01:30:00Z"))
+                .is_none()
+        );
+        assert!(
+            local
+                .overdue(pinged, true, at("2026-07-02T01:30:01Z"))
+                .is_some()
+        );
+        // In UTC the same ping is two hours before a run it never answers.
+        assert_eq!(
+            nightly(jiff::tz::TimeZone::UTC).late_at(pinged, true),
+            Some(at("2026-07-01T03:30:01Z"))
+        );
+        // Winter: 03:00 CET is 02:00 UTC.
+        assert_eq!(
+            nightly(berlin).late_at(at("2026-12-28T02:00:05Z"), true),
+            Some(at("2026-12-29T02:30:01Z"))
+        );
     }
 
     #[test]
@@ -462,16 +523,50 @@ mod tests {
 
         for early in [None, Some(grace)] {
             // Before the next run, and within the grace window: on time.
-            assert_eq!(cron_missed(&cron, last, grace, early, due - 3600), None);
-            assert_eq!(cron_missed(&cron, last, grace, early, deadline), None);
+            assert_eq!(
+                cron_missed(
+                    &cron,
+                    &jiff::tz::TimeZone::UTC,
+                    last,
+                    grace,
+                    early,
+                    due - 3600
+                ),
+                None
+            );
+            assert_eq!(
+                cron_missed(
+                    &cron,
+                    &jiff::tz::TimeZone::UTC,
+                    last,
+                    grace,
+                    early,
+                    deadline
+                ),
+                None
+            );
             // Past due + grace: missed, reporting the due time.
             assert_eq!(
-                cron_missed(&cron, last, grace, early, deadline + 1),
+                cron_missed(
+                    &cron,
+                    &jiff::tz::TimeZone::UTC,
+                    last,
+                    grace,
+                    early,
+                    deadline + 1
+                ),
                 Some(due)
             );
             // A heartbeat long dead stays missed until a fresh ping moves `last`.
             assert_eq!(
-                cron_missed(&cron, last, grace, early, due + 30 * day),
+                cron_missed(
+                    &cron,
+                    &jiff::tz::TimeZone::UTC,
+                    last,
+                    grace,
+                    early,
+                    due + 30 * day
+                ),
                 Some(due)
             );
         }
@@ -487,20 +582,51 @@ mod tests {
         // today is *not* a miss - tomorrow's run is the one due.
         let last = run - 1;
         assert_eq!(
-            cron_missed(&cron, last, grace, Some(grace), run + 1801),
+            cron_missed(
+                &cron,
+                &jiff::tz::TimeZone::UTC,
+                last,
+                grace,
+                Some(grace),
+                run + 1801
+            ),
             None
         );
         assert_eq!(
-            cron_missed(&cron, last, grace, Some(grace), run + day + 1801),
+            cron_missed(
+                &cron,
+                &jiff::tz::TimeZone::UTC,
+                last,
+                grace,
+                Some(grace),
+                run + day + 1801
+            ),
             Some(run + day)
         );
         // Without the early allowance (only a "first expected" time, not a
         // real ping) the 03:00 run is still due.
-        assert_eq!(cron_missed(&cron, last, grace, None, run + 1801), Some(run));
+        assert_eq!(
+            cron_missed(
+                &cron,
+                &jiff::tz::TimeZone::UTC,
+                last,
+                grace,
+                None,
+                run + 1801
+            ),
+            Some(run)
+        );
         // Far ahead of the run (more than the grace) is not "slightly early".
         let last = run - 3600;
         assert_eq!(
-            cron_missed(&cron, last, grace, Some(grace), run + 1801),
+            cron_missed(
+                &cron,
+                &jiff::tz::TimeZone::UTC,
+                last,
+                grace,
+                Some(grace),
+                run + 1801
+            ),
             Some(run)
         );
     }
@@ -511,9 +637,15 @@ mod tests {
         // must not be taken as the 03:15 run (half the gap caps the allowance).
         let cron: croner::Cron = "*/15 * * * *".parse().expect("valid cron");
         let run = 86_400 + 3 * 3600; // 03:00
-        assert_eq!(cron_due(&cron, run + 5, Some(1800)), Some(run + 900));
+        assert_eq!(
+            cron_due(&cron, &jiff::tz::TimeZone::UTC, run + 5, Some(1800)),
+            Some(run + 900)
+        );
         // 02:59:00 is within half the gap of 03:00: it answers 03:00.
-        assert_eq!(cron_due(&cron, run - 60, Some(1800)), Some(run + 900));
+        assert_eq!(
+            cron_due(&cron, &jiff::tz::TimeZone::UTC, run - 60, Some(1800)),
+            Some(run + 900)
+        );
     }
 
     #[test]

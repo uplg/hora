@@ -174,7 +174,8 @@ pub(crate) struct RawMonitor {
     /// proxy logs and shell histories.
     #[serde(default)]
     pub(crate) kuma_push: Option<bool>,
-    /// Push monitor only: a five-field cron expression (UTC) for when heartbeats
+    /// Push monitor only: a five-field cron expression (on the wall clock of
+    /// `timezone`, UTC unless set) for when heartbeats
     /// are expected (e.g. `"0 3 * * *"` for a nightly job). The monitor goes
     /// down only when a scheduled run misses its `grace_secs`
     /// window - `interval_secs` then merely sets how often Hora re-evaluates.
@@ -185,6 +186,10 @@ pub(crate) struct RawMonitor {
     /// Default 1800 (30 minutes).
     #[serde(default)]
     pub(crate) grace_secs: Option<u64>,
+    /// Push monitor with a `schedule`: the time zone its cron is read in,
+    /// as `[server] timezone` names one. Default UTC.
+    #[serde(default)]
+    pub(crate) timezone: Option<String>,
     /// Override TLS certificate checking. Defaults to on for `https://` HTTP
     /// monitors, and for tcp monitors with `starttls` set.
     #[serde(default)]
@@ -321,6 +326,7 @@ impl Default for RawMonitor {
             kuma_push: None,
             schedule: None,
             grace_secs: None,
+            timezone: None,
             check_cert: None,
             starttls: None,
             ehlo_name: None,

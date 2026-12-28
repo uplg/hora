@@ -550,6 +550,13 @@ fn validate_tuning(config: &Config) -> anyhow::Result<()> {
             .is_none_or(|secs| (5..=3600).contains(&secs)),
         "server.summary_idle_refresh_secs must be between 5 and 3600"
     );
+    if let Some(zone) = &config.server.timezone {
+        anyhow::ensure!(
+            super::zone_named(zone).is_some(),
+            "server.timezone: unknown time zone {zone:?} (an IANA name like \"Europe/Berlin\", \
+             or \"system\" for the host's)"
+        );
+    }
     if let Some(database) = &config.server.database {
         anyhow::ensure!(
             database
@@ -726,6 +733,13 @@ fn validate_digest(config: &Config, channel_names: &Channels<'_>) -> anyhow::Res
         parse_cron(&digest.schedule).map_err(|err| {
             anyhow::anyhow!("digest: invalid schedule {:?}: {err}", digest.schedule)
         })?;
+        if let Some(zone) = &digest.timezone {
+            anyhow::ensure!(
+                super::zone_named(zone).is_some(),
+                "digest: unknown timezone {zone:?} (an IANA name like \"Europe/Berlin\", \
+                 or \"system\" for the host's)"
+            );
+        }
         validate_routes("digest", digest.notify.as_deref(), channel_names)?;
     }
     Ok(())

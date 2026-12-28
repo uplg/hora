@@ -100,7 +100,7 @@ async fn tick(
         now
     };
 
-    let Some(due) = next_occurrence(&cron, last_sent) else {
+    let Some(due) = crate::clock::next_run(&cron, &digest.zone(), last_sent) else {
         warn!(
             "digest schedule {:?} has no next occurrence",
             digest.schedule
@@ -140,12 +140,6 @@ async fn tick(
     *sent = Some(now);
     store_last_sent(store, now).await;
     60
-}
-
-/// The first scheduled occurrence strictly after `last_sent`.
-fn next_occurrence(cron: &croner::Cron, last_sent: i64) -> Option<i64> {
-    let from = crate::clock::CronTime(last_sent);
-    Some(cron.find_next_occurrence(&from, false).ok()?.0)
 }
 
 async fn store_last_sent(store: &Store, now: i64) {
@@ -281,7 +275,7 @@ mod tests {
         let cron: croner::Cron = "0 8 * * 1".parse().unwrap(); // Mondays 08:00
         // 2026-06-08 was a Monday; sent exactly at 08:00 UTC.
         let sent = crate::clock::parse_rfc3339("2026-06-08T08:00:00Z").unwrap();
-        let next = next_occurrence(&cron, sent).unwrap();
+        let next = crate::clock::next_run(&cron, &jiff::tz::TimeZone::UTC, sent).unwrap();
         let expected = crate::clock::parse_rfc3339("2026-06-15T08:00:00Z").unwrap();
         assert_eq!(next, expected);
     }

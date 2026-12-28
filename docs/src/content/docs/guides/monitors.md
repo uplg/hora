@@ -378,16 +378,21 @@ name = "Nightly backup"
 kind = "push"
 interval_secs = 60           # with `schedule`, just the re-evaluation cadence
 push_token = "${BACKUP_TOKEN}"
-schedule = "0 3 * * *"       # five-field cron, UTC
+schedule = "0 3 * * *"       # five-field cron
+timezone = "Europe/Paris"    # the clock the cron is read on (default UTC)
 grace_secs = 1800            # how late a ping may be (default 30 min)
 ```
 
-:::caution[The schedule is UTC]
-`schedule` is read in **UTC**, not in the server's local time. A job run by
-a local-time crontab (`0 3 * * *` in Europe/Paris) moves by an hour against
-UTC twice a year with daylight saving time: write the schedule in UTC and
-give `grace_secs` an hour of slack, or run the job itself on UTC
-(`CRON_TZ=UTC`, a `TZ=UTC` systemd timer) so both clocks agree.
+:::caution[The schedule is UTC unless it names a zone]
+Without `timezone`, `schedule` is read in **UTC**, not in the server's
+local time, whatever `[server] timezone` says. A job run by a local-time
+crontab (`0 3 * * *` in Europe/Paris) moves by an hour against UTC twice a
+year with daylight saving time: give the monitor the job's zone,
+`timezone = "Europe/Paris"` (an IANA name, or `"system"` for the zone of
+the host Hora runs on), and the schedule follows the same clock as the job.
+The night the clocks go back, a time that happens twice is one run, the
+first; the night they go forward, a time that does not exist falls on the
+moment they jump.
 :::
 
 An unknown push id answers 401, exactly like a wrong token, so the ids

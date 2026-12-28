@@ -29,7 +29,7 @@ fuzz_target!(|data: &[u8]| {
     match op % 20 {
         0 => drop(fmt::duration(a)),
         1 => drop(fmt::period(unsigned)),
-        2 => drop((fmt::utc(a), fmt::date(a), fmt::short_date(a))),
+        2 => drop((fmt::instant(a), fmt::date(a), fmt::short_date(a))),
         3 => drop(fmt::latency(a)),
         4 => drop(fmt::bytes(unsigned)),
         5 => drop(fmt::elapsed(unsigned)),

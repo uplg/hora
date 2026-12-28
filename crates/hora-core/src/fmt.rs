@@ -56,20 +56,22 @@ pub fn period(seconds: u64) -> String {
 /// crate), under the name the rest of the code reads.
 pub use hora_notify::human_duration as elapsed;
 
-/// `"2026-05-14 08:03:12 UTC"`. An out-of-range timestamp prints as the raw
-/// number rather than vanishing.
+/// `"2026-05-14 08:03:12 UTC"`: an instant on the wall clock of the display
+/// zone ([`crate::clock::zone`]), with the zone's abbreviation
+/// (`"2026-05-14 10:03:12 CEST"` in Europe/Berlin). An out-of-range
+/// timestamp prints as the raw number rather than vanishing.
 #[must_use]
-pub fn utc(timestamp: i64) -> String {
-    format_timestamp(timestamp, "%Y-%m-%d %H:%M:%S UTC")
+pub fn instant(timestamp: i64) -> String {
+    format_timestamp(timestamp, "%Y-%m-%d %H:%M:%S %Z")
 }
 
-/// `"2026-05-14"` (UTC).
+/// `"2026-05-14"`, the day in the display zone.
 #[must_use]
 pub fn date(timestamp: i64) -> String {
     format_timestamp(timestamp, "%Y-%m-%d")
 }
 
-/// `"May 14"` (UTC): the short form for a period that never spans years.
+/// `"May 14"`, in the display zone: the short form for a period that never spans years.
 #[must_use]
 pub fn short_date(timestamp: i64) -> String {
     format_timestamp(timestamp, "%b %d")
@@ -78,7 +80,7 @@ pub fn short_date(timestamp: i64) -> String {
 fn format_timestamp(timestamp: i64, pattern: &str) -> String {
     crate::clock::at(timestamp).map_or_else(
         || timestamp.to_string(),
-        |at| at.strftime(pattern).to_string(),
+        |at| crate::clock::local(at).strftime(pattern).to_string(),
     )
 }
 
@@ -317,12 +319,12 @@ mod tests {
     }
 
     #[test]
-    fn timestamps_are_utc() {
-        assert_eq!(utc(1_700_000_540), "2023-11-14 22:22:20 UTC");
+    fn timestamps_are_utc_by_default() {
+        assert_eq!(instant(1_700_000_540), "2023-11-14 22:22:20 UTC");
         assert_eq!(date(1_700_000_540), "2023-11-14");
         assert_eq!(short_date(1_700_000_540), "Nov 14");
         // Out of the calendar's range: the raw number, not an empty string.
-        assert_eq!(utc(i64::MAX), i64::MAX.to_string());
+        assert_eq!(instant(i64::MAX), i64::MAX.to_string());
     }
 
     #[test]

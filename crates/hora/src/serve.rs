@@ -207,7 +207,11 @@ async fn load_initial(
     loop {
         let loaded = std::fs::read_to_string(path)
             .with_context(|| format!("reading config {}", path.display()))
-            .and_then(|text| Ok((config::parse_lenient_at(&text, path)?, text)));
+            .and_then(|text| {
+                // Before the load: what it warns about is logged in the zone.
+                hora_core::clock::set_zone(config::peek_zone(&text));
+                Ok((config::parse_lenient_at(&text, path)?, text))
+            });
         match loaded {
             Ok((config, text)) => {
                 tokio::select! {
@@ -499,7 +503,20 @@ pub(crate) fn init_tracing() {
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_ansi(ansi)
+        .with_timer(ZoneTimer)
         .init();
+}
+
+/// The time at the start of each log line, in the display zone (`[server]
+/// timezone`) with its offset: `2026-05-14T10:03:12.123456+02:00`. In UTC,
+/// and until the config is loaded, the `...Z` these lines always started with.
+struct ZoneTimer;
+
+impl tracing_subscriber::fmt::time::FormatTime for ZoneTimer {
+    fn format_time(&self, w: &mut tracing_subscriber::fmt::format::Writer<'_>) -> std::fmt::Result {
+        let zone = hora_core::clock::zone();
+        w.write_str(&hora_core::clock::log_time(jiff::Timestamp::now(), &zone))
+    }
 }
 
 /// Whether the log lines carry ANSI colours: only when standard output (where

@@ -27,9 +27,9 @@ pub fn render(incident: &Incident, monitor_name: &str) -> String {
     };
     let _ = writeln!(out, "- **Incident:** #{} ({status})", incident.id);
     let _ = writeln!(out, "- **Monitor:** {monitor_name}");
-    let _ = writeln!(out, "- **Started:** {}", fmt::utc(incident.started_at));
+    let _ = writeln!(out, "- **Started:** {}", fmt::instant(incident.started_at));
     if let Some(ended) = incident.ended_at {
-        let _ = writeln!(out, "- **Ended:** {}", fmt::utc(ended));
+        let _ = writeln!(out, "- **Ended:** {}", fmt::instant(ended));
     }
     if let Some(duration) = incident.duration_s {
         let _ = writeln!(out, "- **Duration:** {}", fmt::duration(duration));
@@ -79,12 +79,12 @@ pub fn render(incident: &Incident, monitor_name: &str) -> String {
     }
 
     let _ = writeln!(out);
-    let _ = writeln!(out, "## Timeline (UTC)");
+    let _ = writeln!(out, "## Timeline ({})", crate::clock::zone_name());
     let _ = writeln!(out);
     let _ = writeln!(
         out,
         "- {} - {}{}",
-        fmt::utc(incident.started_at),
+        fmt::instant(incident.started_at),
         if incident.seen_here_only() {
             "unreachable from one checkpoint"
         } else {
@@ -96,7 +96,7 @@ pub fn render(incident: &Incident, monitor_name: &str) -> String {
             .map_or_default(|error| format!(" ({})", inline_code(error)))
     );
     if let Some(ended) = incident.ended_at {
-        let _ = writeln!(out, "- {} - recovered", fmt::utc(ended));
+        let _ = writeln!(out, "- {} - recovered", fmt::instant(ended));
     } else {
         let _ = writeln!(out, "- ongoing at generation time");
     }

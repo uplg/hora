@@ -387,7 +387,8 @@ seven days, sent on a cron schedule through your channels:
 
 ```toml
 [digest]
-schedule = "0 8 * * 1"     # five-field cron, UTC (default: Monday 08:00)
+schedule = "0 8 * * 1"     # five-field cron (default: Monday 08:00)
+timezone = "Europe/Paris"  # optional: the clock of the cron (default UTC)
 notify = ["ops-telegram"]  # optional; default: every configured channel
 ```
 

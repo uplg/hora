@@ -246,7 +246,7 @@ pub(crate) fn event_rows(events: &[EventMarker]) -> Vec<EventRow> {
         .iter()
         .map(|event| EventRow {
             title: event.title.clone(),
-            at: fmt::utc(event.created_at),
+            at: fmt::instant(event.created_at),
             iso: iso(event.created_at),
         })
         .collect()
@@ -434,7 +434,7 @@ impl TimelineTemplate {
                     p.lede {
                         "The last 7 days, newest first: outages and recoveries, announcements"
                         @if chrome.operator { ", changes, alerts and silences" }
-                        ". Times in UTC."
+                        ". Times in " (hora_core::clock::zone_name()) "."
                     }
                 }
                 section.section.near aria-label="Timeline entries" {
@@ -507,8 +507,12 @@ pub(crate) fn timeline_rows(entries: &[hora_core::timeline::Entry]) -> Vec<Timel
             };
             TimelineRow {
                 at: hora_core::clock::at(entry.at).map_or_else(
-                    || fmt::utc(entry.at),
-                    |at| at.strftime("%a %-d %b, %H:%M").to_string(),
+                    || fmt::instant(entry.at),
+                    |at| {
+                        hora_core::clock::local(at)
+                            .strftime("%a %-d %b, %H:%M")
+                            .to_string()
+                    },
                 ),
                 iso: iso(entry.at),
                 state,
@@ -555,7 +559,7 @@ pub(crate) fn alert_rows(
             },
             title: alert.title.clone(),
             message: (!alert.message.is_empty()).then(|| alert.message.clone()),
-            at: fmt::utc(alert.created_at),
+            at: fmt::instant(alert.created_at),
             iso: iso(alert.created_at),
         })
         .collect()
@@ -570,7 +574,7 @@ pub(crate) fn incident_rows(
     let at = |timestamp: i64, pattern: &str| {
         hora_core::clock::at(timestamp).map_or_else(
             || timestamp.to_string(),
-            |at| at.strftime(pattern).to_string(),
+            |at| hora_core::clock::local(at).strftime(pattern).to_string(),
         )
     };
     incidents
@@ -587,16 +591,16 @@ pub(crate) fn incident_rows(
                 Some(ended) if at(ended, "%Y-%m-%d") == start_day => format!(
                     "{} to {}",
                     at(incident.started_at, "%A %-d %B %Y, %H:%M"),
-                    at(ended, "%H:%M UTC")
+                    at(ended, "%H:%M %Z")
                 ),
                 Some(ended) => format!(
                     "{} to {}",
-                    at(incident.started_at, "%A %-d %B %Y, %H:%M UTC"),
-                    at(ended, "%A %-d %B, %H:%M UTC")
+                    at(incident.started_at, "%A %-d %B %Y, %H:%M %Z"),
+                    at(ended, "%A %-d %B, %H:%M %Z")
                 ),
                 None => format!(
                     "Since {}",
-                    at(incident.started_at, "%A %-d %B %Y, %H:%M UTC")
+                    at(incident.started_at, "%A %-d %B %Y, %H:%M %Z")
                 ),
             };
             (monitor, length, headline, span)
@@ -613,10 +617,8 @@ pub(crate) fn incident_rows(
                 started_iso: iso(incident.started_at),
                 ended_iso: incident.ended_at.map(iso),
                 now_iso: iso(jiff::Timestamp::now().as_second()),
-                started_short: at(incident.started_at, "%-d %b, %H:%M UTC"),
-                ended_short: incident
-                    .ended_at
-                    .map(|ended| at(ended, "%-d %b, %H:%M UTC")),
+                started_short: at(incident.started_at, "%-d %b, %H:%M %Z"),
+                ended_short: incident.ended_at.map(|ended| at(ended, "%-d %b, %H:%M %Z")),
                 length,
                 verdict: incident.vantage.as_deref().and_then(humanize_verdict),
                 resolved: incident.ended_at.is_some(),

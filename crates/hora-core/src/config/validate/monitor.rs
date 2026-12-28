@@ -142,6 +142,12 @@ fn spec_of(raw: &mut RawMonitor) -> anyhow::Result<MonitorKind> {
                         .compiled()
                         .ok_or_else(|| compiled("schedule"))?,
                     grace_secs: raw.grace_secs.unwrap_or(DEFAULT_PUSH_GRACE_SECS),
+                    timezone: match raw.timezone.take() {
+                        Some(zone) => {
+                            crate::config::zone_named(&zone).ok_or_else(|| compiled("timezone"))?
+                        }
+                        None => jiff::tz::TimeZone::UTC,
+                    },
                 }),
                 None => None,
             },
@@ -760,6 +766,19 @@ fn validate_schedule_and_slo(monitor: &RawMonitor) -> anyhow::Result<()> {
         "monitor {}: grace_secs requires a schedule",
         monitor.id
     );
+    anyhow::ensure!(
+        monitor.schedule.is_some() || monitor.timezone.is_none(),
+        "monitor {}: timezone requires a schedule",
+        monitor.id
+    );
+    if let Some(zone) = &monitor.timezone {
+        anyhow::ensure!(
+            crate::config::zone_named(zone).is_some(),
+            "monitor {}: unknown timezone {zone:?} (an IANA name like \"Europe/Berlin\", \
+             or \"system\" for the host's)",
+            monitor.id
+        );
+    }
     if let Some(window) = monitor.slo_window_days {
         anyhow::ensure!(
             window > 0,

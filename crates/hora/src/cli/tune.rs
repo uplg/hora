@@ -104,7 +104,7 @@ fn print_tuning(t: &hora_core::tune::MonitorTuning) {
     );
 
     let window = t.window.map_or_else(String::new, |(first, last)| {
-        format!("{} -> {}, ", fmt::utc(first), fmt::utc(last))
+        format!("{} -> {}, ", fmt::instant(first), fmt::instant(last))
     });
     println!(
         "  {} checks, {window}{} down  [fail_threshold={}]",

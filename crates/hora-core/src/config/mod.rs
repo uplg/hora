@@ -189,9 +189,14 @@ impl Config {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Digest {
-    /// When to send, five-field cron, UTC. Default: Monday 08:00.
+    /// When to send, five-field cron, on the wall clock of `timezone`.
+    /// Default: Monday 08:00.
     #[serde(default = "default_digest_schedule")]
     pub schedule: String,
+    /// The time zone the cron is read in, as `[server] timezone` names
+    /// one. Unset: UTC.
+    #[serde(default)]
+    pub timezone: Option<String>,
     /// Channels to send through; absent = every configured channel.
     #[serde(default)]
     pub notify: Option<Vec<String>>,
@@ -501,11 +506,72 @@ pub struct Server {
     /// one left open without reloading. Read on every rebuild.
     #[serde(default)]
     pub summary_idle_refresh_secs: Option<u64>,
+    /// The time zone the hours are written in for a person: on the pages, in
+    /// the messages, in the CLI's output and at the start of each log line.
+    /// An IANA name (`Europe/Berlin`), from the database built into the
+    /// binary, or `system` for the host's own ([`SYSTEM_ZONE`]). Unset: UTC.
+    /// What Hora computes stays UTC: its days and
+    /// months, the crons of heartbeats and of the digest. Read on reload.
+    #[serde(default)]
+    pub timezone: Option<String>,
     /// SQLite sizing: `{ cache_kib, max_connections }` (see
     /// `db::PoolSizing::from_settings`). Unset: 4000 KiB of page cache for
     /// each of 3 + 6 connections. Read at startup.
     #[serde(default)]
     pub database: Option<DatabaseSettings>,
+}
+
+/// `timezone = "system"`: the host's zone, the `TZ` variable when it is set
+/// and `/etc/localtime` otherwise. UTC on a host that has neither, as a
+/// bare container.
+pub const SYSTEM_ZONE: &str = "system";
+
+/// The zone `[server] timezone` names: [`SYSTEM_ZONE`], or an IANA name of
+/// the built-in database. `None` for anything else.
+#[must_use]
+pub fn zone_named(name: &str) -> Option<jiff::tz::TimeZone> {
+    if name == SYSTEM_ZONE {
+        return Some(jiff::tz::TimeZone::try_system().unwrap_or(jiff::tz::TimeZone::UTC));
+    }
+    jiff::tz::TimeZone::get(name).ok()
+}
+
+/// The `[server] timezone` of a config text, read before the config is
+/// loaded so that what the load itself logs is already in that zone. UTC
+/// when the text does not say, or not yet (a `${VAR}`, a text that does not
+/// parse): the load then settles it.
+#[must_use]
+pub fn peek_zone(text: &str) -> jiff::tz::TimeZone {
+    text.parse::<toml::Table>()
+        .ok()
+        .as_ref()
+        .and_then(|table| table.get("server")?.get("timezone")?.as_str())
+        .and_then(zone_named)
+        .unwrap_or(jiff::tz::TimeZone::UTC)
+}
+
+impl Digest {
+    /// The zone of [`Digest::timezone`]: UTC when unset, and for a name
+    /// validation refuses.
+    #[must_use]
+    pub fn zone(&self) -> jiff::tz::TimeZone {
+        self.timezone
+            .as_deref()
+            .and_then(zone_named)
+            .unwrap_or(jiff::tz::TimeZone::UTC)
+    }
+}
+
+impl Server {
+    /// The zone of [`Server::timezone`]: UTC when unset, and for a name
+    /// validation refuses.
+    #[must_use]
+    pub fn zone(&self) -> jiff::tz::TimeZone {
+        self.timezone
+            .as_deref()
+            .and_then(zone_named)
+            .unwrap_or(jiff::tz::TimeZone::UTC)
+    }
 }
 
 /// `[server] database = { cache_kib = 2048, max_connections = 4 }`.

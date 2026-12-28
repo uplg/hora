@@ -83,7 +83,7 @@ impl MonitorTemplate {
             section.panel.spaced aria-labelledby="rt" {
                 div.panel-head {
                     h2 id="rt" { "Response time" }
-                    span.aside { "Last 24 h, times in UTC" }
+                    span.aside { "Last 24 h, times in " (clock::zone_name()) }
                 }
                 div role="img" aria-label=(label) { (chart.html) }
                 div.key {
@@ -410,7 +410,7 @@ pub(crate) fn build(
                     .or_else(|| incident.error.clone())
                     .unwrap_or_default(),
                 date: hora_core::clock::at(incident.started_at)
-                    .map_or_default(|at| at.strftime("%-d %b").to_string()),
+                    .map_or_default(|at| clock::local(at).strftime("%-d %b").to_string()),
             }
         })
         .collect();
@@ -475,11 +475,12 @@ pub(crate) fn down_for(m: &MonitorView, now: i64) -> Option<i64> {
 pub(crate) fn since_line(m: &MonitorView, now: i64) -> Option<String> {
     let length = down_for(m, now)?;
     let since = hora_core::clock::at(m.down_since?)?;
-    let today = clock::date(clock::at(now)?);
-    let at = if clock::date(since) == today {
-        since.strftime("%H:%M UTC").to_string()
+    let today = clock::local_date(clock::at(now)?);
+    let since = clock::local(since);
+    let at = if since.date() == today {
+        since.strftime("%H:%M %Z").to_string()
     } else {
-        since.strftime("%a %-d %b, %H:%M UTC").to_string()
+        since.strftime("%a %-d %b, %H:%M %Z").to_string()
     };
     Some(format!("Since {at} ({}).", minutes(length)))
 }
@@ -633,7 +634,7 @@ fn outage_note(m: &MonitorView, incidents: &[Incident], now: i64) -> String {
         }
         [one] => {
             let on = hora_core::clock::at(one.started_at)
-                .map_or_default(|at| at.strftime("%-d %b").to_string());
+                .map_or_default(|at| clock::local(at).strftime("%-d %b").to_string());
             match minutes_of(one) {
                 Some(length) => format!("One outage, {}, on {on}", minutes(length)),
                 None => format!("One outage, ongoing, since {on}"),
@@ -708,11 +709,19 @@ fn incidents_by_day(
         let over = incident.ended_at.unwrap_or(now) - 1;
         let from = day_of(incident.started_at);
         let to = day_of(over).max(from);
+        // The bar's days are UTC ones, the hour is the display zone's: where
+        // the two disagree on the day, the hour comes with its own.
+        let local = clock::local(started);
+        let hour = if local.date() == clock::date(started) {
+            "%H:%M %Z"
+        } else {
+            "%-d %b, %H:%M %Z"
+        };
         for index in from.max(0)..=to.min(last) {
             let text = if index == from {
-                format!("{what} at {}, {length}", started.strftime("%H:%M UTC"))
+                format!("{what} at {}, {length}", local.strftime(hour))
             } else {
-                format!("{what} since {}, {length}", started.strftime("%-d %b"))
+                format!("{what} since {}, {length}", local.strftime("%-d %b"))
             };
             by_day
                 .entry(usize::try_from(index).unwrap_or_default())

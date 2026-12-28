@@ -414,7 +414,7 @@ fn render_report(
         .map(crate::report::ReportGroup::len)
         .sum::<usize>();
     let lede = format!(
-        "{}, times in UTC. {services} service{}.",
+        "{}, days in UTC. {services} service{}.",
         crate::report::span(&report.month),
         if services == 1 { "" } else { "s" }
     );
@@ -424,8 +424,8 @@ fn render_report(
         title,
         label: report.label.clone(),
         lede,
-        generated: jiff::Timestamp::now()
-            .strftime("%-d %B %Y, %H:%M UTC")
+        generated: hora_core::clock::local(jiff::Timestamp::now())
+            .strftime("%-d %B %Y, %H:%M %Z")
             .to_string(),
         kpis,
         groups,

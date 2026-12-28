@@ -201,7 +201,9 @@ pub(super) fn apply(app: &mut App, fetched: Fetched) -> FollowUp {
             }
             app.summary = Some(summary);
             app.error = None;
-            app.updated = jiff::Timestamp::now().strftime("%H:%M:%S UTC").to_string();
+            app.updated = hora_core::clock::local(jiff::Timestamp::now())
+                .strftime("%H:%M:%S %Z")
+                .to_string();
             app.selected_id().map_or(FollowUp::Nothing, FollowUp::Spark)
         }
         Fetched::Summary(Err(err)) => {

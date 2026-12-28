@@ -344,11 +344,15 @@ pub(crate) struct DayCell {
 
 impl Summary {
     /// When the summary was built, as the page's eyebrow says the hour:
-    /// "Saturday 3 October, 14:32 UTC".
+    /// "Saturday 3 October, 14:32 UTC", in the display zone.
     pub(crate) fn when(&self) -> String {
         self.generated_at.parse::<jiff::Timestamp>().map_or_else(
             |_| self.updated_utc.clone(),
-            |at| at.strftime("%A %-d %B, %H:%M UTC").to_string(),
+            |at| {
+                hora_core::clock::local(at)
+                    .strftime("%A %-d %B, %H:%M %Z")
+                    .to_string()
+            },
         )
     }
 

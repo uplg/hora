@@ -201,7 +201,7 @@ async fn drop_future_hours(store: &Store, end: i64) -> sqlx::Result<()> {
         tracing::warn!(
             "the clock went back: {dropped} hourly bucket(s) from {} on were in the future and \
              were dropped; their checks are kept and rolled up again when those hours end",
-            crate::fmt::utc(end)
+            crate::fmt::instant(end)
         );
     }
     Ok(())
@@ -894,7 +894,7 @@ pub(super) async fn delete_orphans(
             tracing::warn!(
                 monitor = %id,
                 "deleted the history of a monitor missing from the config since {}",
-                crate::fmt::utc(since.unwrap_or(now))
+                crate::fmt::instant(since.unwrap_or(now))
             );
         } else if since.is_none() {
             meta_set(store, &key, &now.to_string()).await?;
@@ -923,7 +923,7 @@ pub(super) async fn delete_orphans(
             "monitors no longer in the config: {}; their history will be deleted after {} \
              unless they are restored",
             scheduled.join(", "),
-            crate::fmt::utc(now + ORPHAN_GRACE_SECS)
+            crate::fmt::instant(now + ORPHAN_GRACE_SECS)
         );
     }
     Ok(())

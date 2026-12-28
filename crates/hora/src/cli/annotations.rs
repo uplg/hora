@@ -25,7 +25,7 @@ pub(crate) async fn announce(args: &[String]) -> Result<(), CliError> {
             for item in pinned {
                 let until = item.until.map_or_else(
                     || "until cleared".to_owned(),
-                    |ts| format!("until {}", fmt::utc(ts)),
+                    |ts| format!("until {}", fmt::instant(ts)),
                 );
                 println!("#{} [{}] {} ({until})", item.id, item.severity, item.title);
                 if !item.body.is_empty() {
@@ -58,7 +58,7 @@ async fn pin_announcement(args: &[String]) -> anyhow::Result<()> {
     announcement.pin(&store).await?;
     let expiry = announcement.until.map_or_else(
         || "until `hora announce clear`".to_owned(),
-        |ts| format!("until {}", fmt::utc(ts)),
+        |ts| format!("until {}", fmt::instant(ts)),
     );
     println!(
         "Pinned [{}] {:?} ({expiry}).",
@@ -98,7 +98,7 @@ pub(crate) async fn event(args: &[String]) -> Result<(), CliError> {
                 println!("No events recorded.");
             }
             for event in events {
-                println!("{}  {}", fmt::utc(event.created_at), event.title);
+                println!("{}  {}", fmt::instant(event.created_at), event.title);
             }
         }
         EventCommand::Record(title) => {
@@ -174,7 +174,7 @@ pub(crate) async fn silence(args: &[String]) -> Result<(), CliError> {
                     .map_or_default(|reason| format!(" - {reason}"));
                 println!(
                     "{target}: until {} ({} left){reason}",
-                    fmt::utc(silence.until),
+                    fmt::instant(silence.until),
                     fmt::duration(silence.until - now)
                 );
             }
@@ -208,7 +208,7 @@ pub(crate) async fn silence(args: &[String]) -> Result<(), CliError> {
             let until = silenced.until;
             let all = silenced.ids == [hora_core::silence::ALL];
             let target = hora_core::planned::covered(all, &silenced.ids);
-            println!("Silenced {target} until {}.", fmt::utc(until));
+            println!("Silenced {target} until {}.", fmt::instant(until));
         }
         _ => return Err(usage(SILENCE_USAGE)),
     }
@@ -352,8 +352,8 @@ async fn plan_maintenance(args: &[String]) -> Result<(), CliError> {
             "Already planned,"
         },
         window.id,
-        fmt::utc(window.starts_at),
-        fmt::utc(window.ends_at),
+        fmt::instant(window.starts_at),
+        fmt::instant(window.ends_at),
         fmt::duration(window.ends_at - window.starts_at),
     );
     println!("  {}", covered(&config, window));
@@ -379,8 +379,8 @@ async fn list_maintenance() -> Result<(), CliError> {
         println!(
             "#{}  {} to {}  ({state})  {}",
             window.id,
-            fmt::utc(window.starts_at),
-            fmt::utc(window.ends_at),
+            fmt::instant(window.starts_at),
+            fmt::instant(window.ends_at),
             window.reason
         );
         let origin = match hora_core::planned::announcing_peer(&window.origin) {

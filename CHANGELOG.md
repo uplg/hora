@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-28
+
+### Added
+
+- **Hours in your time zone** ([#78](https://github.com/uplg/hora/issues/78)).
+  `[server] timezone = "Europe/Berlin"` writes the hours a person reads in
+  that zone, daylight saving time included: on the pages (`13:47 CET`), in
+  the messages, in the CLI's output and at the start of each log line
+  (`2026-12-28T13:47:44.621433+01:00`). The heatmap is drawn on that clock
+  too. An IANA name, from the database built into the binary, so a
+  container needs no `TZ`; `"system"` follows the host instead (`TZ`, else
+  `/etc/localtime`). Without the key, UTC as before. What Hora counts stays
+  in UTC: the days of the uptime bar, the months of the reports.
+- **A schedule in the job's time zone.** A push monitor's `schedule` and
+  the `[digest]` one take a `timezone` (an IANA name, or `"system"`): the
+  cron is read on that clock and follows daylight saving time, so a backup
+  run at 03:00 by a local crontab is expected at 03:00 all year, without an
+  hour of slack on `grace_secs`. Without it, UTC as before.
+
+### Changed
+
+- **The first heartbeat leaves at startup**
+  ([#79](https://github.com/uplg/hora/issues/79)). A node with `[health]`
+  sent its first heartbeat one `interval_secs` after it started; it now
+  sends it as soon as its first check has run, a few seconds in, so the
+  peers and the dead-man service (`heartbeat_url`) see a restart end at
+  once. The cadence then runs from that heartbeat.
+- Dependencies to their latest: tokio 1.55.1, croner 5.1.2, lettre 0.11.27,
+  mqtt-glide 0.6.1, async-trait 0.1.95 and the lockfiles (crates, fuzz
+  targets, docs), the musl build images and install-action 2.91.11.
+
 ## [0.15.0] - 2026-12-21
 
 The result of a complete review of the project, security included. Two
@@ -2353,7 +2384,8 @@ Initial release.
   amd64/arm64), with GitHub Actions for CI (fmt, clippy, tests, cargo-deny) and
   publishing to GHCR.
 
-[Unreleased]: https://github.com/uplg/hora/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/uplg/hora/compare/v0.15.1...HEAD
+[0.15.1]: https://github.com/uplg/hora/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/uplg/hora/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/uplg/hora/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/uplg/hora/compare/v0.13.0...v0.13.1

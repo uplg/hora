@@ -240,7 +240,7 @@ fn maintenance_entry(window: &MaintenanceWindow, name: &impl Fn(&str) -> String)
         title: format!(
             "maintenance planned for {target}: {} from {}",
             fmt::duration(window.ends_at - window.starts_at),
-            fmt::utc(window.starts_at)
+            fmt::instant(window.starts_at)
         ),
         detail: Some(detail),
         incident_id: None,
