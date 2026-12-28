@@ -4,10 +4,10 @@
 # Per-arch builder images run natively on the build host and cross-compile.
 # Pinned by digest, like the Actions in CI: these images compile and carry the
 # published binary, and a tag can be moved. `just deps` says when one is behind.
-FROM --platform=$BUILDPLATFORM ghcr.io/blackdex/rust-musl:x86_64-musl-stable@sha256:d9adb48ff8da0a57b2f3630008b061482ed797e6dfac17b7fe2cb78709a04430 AS build-amd64
+FROM --platform=$BUILDPLATFORM ghcr.io/blackdex/rust-musl:x86_64-musl-stable@sha256:f702abf16d8b0d77f9f32e32aa6366e9cf37e9cf2b8213453b34f5241ed15a62 AS build-amd64
 ENV CARGO_BUILD_TARGET=x86_64-unknown-linux-musl
 
-FROM --platform=$BUILDPLATFORM ghcr.io/blackdex/rust-musl:aarch64-musl-stable@sha256:d9b0223f471988eed2cdf422e91f65b57e4b71ed05f2913ba4a8203bb0fc978e AS build-arm64
+FROM --platform=$BUILDPLATFORM ghcr.io/blackdex/rust-musl:aarch64-musl-stable@sha256:83de354f9bd3ab163d59c5cd8fc6332757bc1d98f28873cb3d30173012319f5a AS build-arm64
 ENV CARGO_BUILD_TARGET=aarch64-unknown-linux-musl
 
 FROM build-${TARGETARCH} AS builder
