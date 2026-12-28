@@ -20,6 +20,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before. What Hora counts stays in UTC: the days of the uptime bar and of
   the heatmap, the months of the reports, cron schedules.
 
+### Changed
+
+- **The first heartbeat leaves at startup**
+  ([#79](https://github.com/uplg/hora/issues/79)). A node with `[health]`
+  sent its first heartbeat one `interval_secs` after it started; it now
+  sends it as soon as its first check has run, a few seconds in, so the
+  peers and the dead-man service (`heartbeat_url`) see a restart end at
+  once. The cadence then runs from that heartbeat.
+- Dependencies to their latest: tokio 1.55.1, croner 5.1.2, lettre 0.11.27,
+  mqtt-glide 0.6.1, async-trait 0.1.95 and the lockfiles (crates, fuzz
+  targets, docs), the musl build images and install-action 2.91.11.
+
 ## [0.15.0] - 2026-12-21
 
 The result of a complete review of the project, security included. Two

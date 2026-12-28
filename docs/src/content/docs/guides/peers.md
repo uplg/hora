@@ -29,6 +29,10 @@ The node POSTs to each peer's `ping_url` every `interval_secs` - but **only
 while it is locally healthy** (its scheduler is ticking and its database is
 writable). A hung process stops pinging, and the receiver notices.
 
+The first heartbeat does not wait for an interval: it leaves as soon as the
+node's first check has run, a few seconds after startup, so a restart is
+seen to end at once. The following ones are `interval_secs` apart.
+
 Healthy also means "able to alert": the heartbeat stops while checks are
 being skipped for lack of file descriptors or memory, while every
 notification channel is failing, while the alert coalescer (the task that

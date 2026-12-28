@@ -48,6 +48,11 @@ const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
 const HEARTBEAT_ROUND_DEADLINE: Duration = Duration::from_secs(12);
 const _: () = assert!(HEARTBEAT_ROUND_DEADLINE.as_secs() > HEARTBEAT_TIMEOUT.as_secs());
 
+/// How often the first heartbeat is tried after startup, until it goes out
+/// or one `interval_secs` has passed: a node that is back says so as soon as
+/// its first check has run, not one interval later.
+const STARTUP_RETRY: Duration = Duration::from_secs(2);
+
 /// How often the channels are tried again while the heartbeat is withheld
 /// because all of them fail (see [`retest_channels`]).
 const CHANNEL_RETEST: Duration = Duration::from_mins(10);
@@ -217,10 +222,43 @@ async fn retest_channels(notifier: &Notifiers) {
         .await;
 }
 
+/// Whether this node watches what it is asked to (its scheduler ticks, its
+/// database answers, its checks run), with the age of the last tick. When
+/// not, the reason is logged, unless `quiet`.
+async fn watching(
+    config: &Config,
+    store: &Store,
+    last_tick: &AtomicU64,
+    now: i64,
+    quiet: bool,
+) -> Option<i64> {
+    let (scheduler_ok, age) = scheduler_liveness(config, last_tick, now);
+    let db_ok = db_ok(store).await;
+    // Checks skipped for lack of descriptors or memory: this node
+    // watches nothing for now, and must not say it is fine.
+    let probes_ok = !crate::probe::local::recent(now);
+    if scheduler_ok && db_ok && probes_ok {
+        return Some(age);
+    }
+    if !quiet {
+        warn!(
+            scheduler_ok,
+            db_ok, probes_ok, "heartbeat skipped: node unhealthy"
+        );
+    }
+    None
+}
+
 /// Spawn the outbound heartbeat: every `health.interval_secs`, when this node is
 /// locally healthy, `POST` a heartbeat to each peer's `ping_url` and to the
 /// optional `heartbeat_url`. When unhealthy it stays silent - that silence is the
 /// down signal the receiver detects. A shutdown signal stops it between ticks.
+///
+/// The first one does not wait for an interval: from startup it is tried
+/// every [`STARTUP_RETRY`] and leaves as soon as the node is healthy (its
+/// first check has run), so the receiver sees a restart end at once. The
+/// cadence then runs from that heartbeat. A node still not healthy one
+/// interval after startup is where it always was: silent, and saying why.
 ///
 /// Unhealthy includes "no alert can get out": a node whose every notification
 /// channel is failing still probes and still writes its history, but it can no
@@ -244,6 +282,9 @@ pub fn spawn_heartbeat(
         let mut due = Instant::now();
         // When to try the channels again, while all of them fail.
         let mut retest_at: Option<Instant> = None;
+        let started = Instant::now();
+        // Whether a round has gone out since startup.
+        let mut sent = false;
         loop {
             // Re-read the interval each cycle so a changed `interval_secs` (or a
             // newly added/removed `[health]`) applies live without a restart.
@@ -254,7 +295,13 @@ pub fn spawn_heartbeat(
                 .map_or_else(|| Duration::from_mins(1), Health::interval);
             // From when the last round was due: what it took (up to its
             // deadline, with a dead receiver) must not stretch the cadence.
-            due = (due + interval).max(Instant::now());
+            let starting = |interval: Duration| !sent && started.elapsed() < interval;
+            let wait = if starting(interval) {
+                interval.min(STARTUP_RETRY)
+            } else {
+                interval
+            };
+            due = (due + wait).max(Instant::now());
             tokio::select! {
                 () = tokio::time::sleep_until(due) => {}
                 _ = shutdown.changed() => break,
@@ -265,18 +312,12 @@ pub fn spawn_heartbeat(
             };
 
             let now = jiff::Timestamp::now().as_second();
-            let (scheduler_ok, age) = scheduler_liveness(&snapshot, &last_tick, now);
-            let db_ok = db_ok(&store).await;
-            // Checks skipped for lack of descriptors or memory: this node
-            // watches nothing for now, and must not say it is fine.
-            let probes_ok = !crate::probe::local::recent(now);
-            if !(scheduler_ok && db_ok && probes_ok) {
-                warn!(
-                    scheduler_ok,
-                    db_ok, probes_ok, "heartbeat skipped: node unhealthy"
-                );
+            // Not being healthy yet is no news while the node starts: it is
+            // said from the moment a heartbeat was due before this release.
+            let starting = starting(health.interval());
+            let Some(age) = watching(&snapshot, &store, &last_tick, now, starting).await else {
                 continue;
-            }
+            };
             let threshold = snapshot.alerts.channel_fail_threshold;
             let can_leave = || alerts_can_leave(&notifier.load().health_snapshot(), threshold);
             if !can_leave() {
@@ -295,7 +336,9 @@ pub fn spawn_heartbeat(
             }
             retest_at = None;
             if let Some(reason) = cannot_alert(&snapshot, &self_health) {
-                warn!("heartbeat skipped: {reason}");
+                if !starting {
+                    warn!("heartbeat skipped: {reason}");
+                }
                 continue;
             }
 
@@ -337,6 +380,7 @@ pub fn spawn_heartbeat(
             {
                 warn!("heartbeat round abandoned past its deadline");
             }
+            sent = true;
         }
     })
 }
@@ -1042,6 +1086,80 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         task.abort();
+    }
+
+    /// A node that starts sends its first heartbeat once its first check
+    /// has run, not one interval later; the next one is an interval away.
+    #[tokio::test]
+    async fn the_first_heartbeat_does_not_wait_for_an_interval() {
+        let (hook, _json) = crate::testing::webhook_sink().await;
+        let (peer_hook, posts) = crate::testing::webhook_sink().await;
+        let config = cfg(&format!(
+            r#"
+            [page]
+            [server]
+            [health]
+            id = "hora-frank"
+            host = "frank"
+            interval_secs = 3600
+            heartbeat_url = "{hook}"
+            [[peers]]
+            id = "hora-yuki"
+            name = "Yuki"
+            ping_url = "{peer_hook}"
+            ping_token = "a-long-enough-ping-token"
+            [[monitors]]
+            id = "api"
+            name = "API"
+            target = "https://e.com"
+            interval_secs = 60
+            "#
+        ));
+        let store = Store::in_memory().await;
+        let client = crate::http::client(None).unwrap();
+        // Something planned, so that the heartbeat has a body the sink records.
+        let now = jiff::Timestamp::now().as_second();
+        crate::planned::plan(
+            &store,
+            &config,
+            crate::planned::Plan {
+                host: Some("frank"),
+                starts_at: Some(&(now + 3600).to_string()),
+                duration: "10m",
+                reason: "kernel reboot",
+                ..crate::planned::Plan::default()
+            },
+            now,
+        )
+        .await
+        .unwrap();
+
+        let (_config_tx, config_rx) = watch::channel(Arc::new(config.clone()));
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let last_tick = Arc::new(AtomicU64::new(0));
+        let task = spawn_heartbeat(
+            config_rx,
+            store.clone(),
+            client.clone(),
+            crate::notifications::shared(&config, &client),
+            Arc::clone(&last_tick),
+            Arc::default(),
+            shutdown_rx,
+        );
+        // No check has run yet: nothing leaves, however often it is tried.
+        tokio::time::sleep(STARTUP_RETRY * 2 + Duration::from_millis(500)).await;
+        assert!(posts.lock().unwrap().is_empty());
+        // The first check: the heartbeat follows within a retry.
+        last_tick.store(u64::try_from(now).unwrap(), Ordering::Relaxed);
+        let deadline = tokio::time::Instant::now() + STARTUP_RETRY * 3;
+        while posts.lock().unwrap().is_empty() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(posts.lock().unwrap().len(), 1);
+        // And then at its cadence, not at the startup's.
+        tokio::time::sleep(STARTUP_RETRY * 2).await;
+        task.abort();
+        assert_eq!(posts.lock().unwrap().len(), 1);
     }
 
     /// The heartbeat a node sends while something is planned carries it, to
