@@ -189,9 +189,14 @@ impl Config {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Digest {
-    /// When to send, five-field cron, UTC. Default: Monday 08:00.
+    /// When to send, five-field cron, on the wall clock of `timezone`.
+    /// Default: Monday 08:00.
     #[serde(default = "default_digest_schedule")]
     pub schedule: String,
+    /// The time zone the cron is read in, as `[server] timezone` names
+    /// one. Unset: UTC.
+    #[serde(default)]
+    pub timezone: Option<String>,
     /// Channels to send through; absent = every configured channel.
     #[serde(default)]
     pub notify: Option<Vec<String>>,
@@ -543,6 +548,18 @@ pub fn peek_zone(text: &str) -> jiff::tz::TimeZone {
         .and_then(|table| table.get("server")?.get("timezone")?.as_str())
         .and_then(zone_named)
         .unwrap_or(jiff::tz::TimeZone::UTC)
+}
+
+impl Digest {
+    /// The zone of [`Digest::timezone`]: UTC when unset, and for a name
+    /// validation refuses.
+    #[must_use]
+    pub fn zone(&self) -> jiff::tz::TimeZone {
+        self.timezone
+            .as_deref()
+            .and_then(zone_named)
+            .unwrap_or(jiff::tz::TimeZone::UTC)
+    }
 }
 
 impl Server {

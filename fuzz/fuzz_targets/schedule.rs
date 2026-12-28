@@ -22,7 +22,11 @@ fuzz_target!(|data: &[u8]| {
     let _ = hora_core::parse_duration(&text);
     let _ = hora_core::planned::parse_start(&text);
     if let Ok(cron) = hora_core::config::parse_cron(&text) {
-        let _ = heartbeat::cron_overdue(&cron, grace_secs, since, seen, now);
+        // On the UTC clock and on one with daylight saving time.
+        let _ = heartbeat::cron_overdue(&cron, &jiff::tz::TimeZone::UTC, grace_secs, since, seen, now);
+        if let Ok(zone) = jiff::tz::TimeZone::get("Europe/Berlin") {
+            let _ = heartbeat::cron_overdue(&cron, &zone, grace_secs, since, seen, now);
+        }
     }
     let _ = heartbeat::interval_overdue(grace_secs, since, now);
 });

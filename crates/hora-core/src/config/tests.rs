@@ -1543,6 +1543,22 @@ fn digest_validates_schedule_and_routes() {
         .to_string();
     assert!(err.contains("invalid schedule"), "{err}");
 
+    // Its cron is read in UTC, or in the zone it names.
+    assert_eq!(
+        config.digest.as_ref().unwrap().zone(),
+        jiff::tz::TimeZone::UTC
+    );
+    let local = super::parse(&base.replace("{digest}", "timezone = \"Europe/Berlin\""))
+        .expect("valid digest");
+    assert_eq!(
+        local.digest.as_ref().unwrap().zone().iana_name(),
+        Some("Europe/Berlin")
+    );
+    let err = super::parse(&base.replace("{digest}", "timezone = \"Europe/Atlantis\""))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("digest: unknown timezone"), "{err}");
+
     let err = super::parse(&base.replace("{digest}", "notify = [\"typo\"]"))
         .unwrap_err()
         .to_string();
@@ -2535,7 +2551,35 @@ fn accepts_scheduled_push_monitor() {
     let MonitorKind::Push(push) = &config.monitors[0].spec else {
         panic!("not a push monitor");
     };
-    assert_eq!(push.schedule.as_ref().map(|s| s.grace_secs), Some(1800));
+    let schedule = push.schedule.as_ref().expect("a schedule");
+    assert_eq!(schedule.grace_secs, 1800);
+    // UTC unless the monitor names a zone.
+    assert_eq!(schedule.timezone, jiff::tz::TimeZone::UTC);
+}
+
+/// A push `schedule` is read in its `timezone`: the job's own clock.
+#[test]
+fn a_schedule_names_its_time_zone() {
+    let config = load(
+        r#"
+            [page]
+            [server]
+            [[monitors]]
+            id = "backup"
+            name = "Backup"
+            kind = "push"
+            allow_unauthenticated = true
+            interval_secs = 60
+            schedule = "0 3 * * *"
+            timezone = "Europe/Berlin"
+        "#,
+    )
+    .expect("valid scheduled push monitor");
+    let MonitorKind::Push(push) = &config.monitors[0].spec else {
+        panic!("not a push monitor");
+    };
+    let schedule = push.schedule.as_ref().expect("a schedule");
+    assert_eq!(schedule.timezone.iana_name(), Some("Europe/Berlin"));
 }
 
 #[test]
@@ -2549,6 +2593,14 @@ fn rejects_bad_schedule_combinations() {
         (
             "kind = \"push\"\ngrace_secs = 600",
             "grace_secs requires a schedule",
+        ),
+        (
+            "kind = \"push\"\ntimezone = \"Europe/Berlin\"",
+            "timezone requires a schedule",
+        ),
+        (
+            "kind = \"push\"\nschedule = \"0 3 * * *\"\ntimezone = \"Europe/Atlantis\"",
+            "unknown timezone",
         ),
     ] {
         let error = load(&format!(

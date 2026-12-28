@@ -733,6 +733,13 @@ fn validate_digest(config: &Config, channel_names: &Channels<'_>) -> anyhow::Res
         parse_cron(&digest.schedule).map_err(|err| {
             anyhow::anyhow!("digest: invalid schedule {:?}: {err}", digest.schedule)
         })?;
+        if let Some(zone) = &digest.timezone {
+            anyhow::ensure!(
+                super::zone_named(zone).is_some(),
+                "digest: unknown timezone {zone:?} (an IANA name like \"Europe/Berlin\", \
+                 or \"system\" for the host's)"
+            );
+        }
         validate_routes("digest", digest.notify.as_deref(), channel_names)?;
     }
     Ok(())

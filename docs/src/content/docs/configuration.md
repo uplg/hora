@@ -219,8 +219,9 @@ UTC on a host that has neither (a bare container). Unset: UTC, as before,
 whatever the host's zone. Read on reload.
 
 What Hora counts stays in UTC, whatever the zone: the days of the uptime
-bar, the months of the reports and of the SLO, the `schedule` of a push
-monitor and of the digest, the time of day given to `--until`. The JSON API, the feeds and `/metrics` carry instants
+bar, the months of the reports and of the SLO, the time of day given to
+`--until`. The `schedule` of a push monitor and of the digest is read in
+UTC too, unless it names its own `timezone`. The JSON API, the feeds and `/metrics` carry instants
 (unix seconds, RFC 3339), not hours to read. A recurring `[[maintenance]]`
 window has its own `timezone`.
 

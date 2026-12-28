@@ -264,6 +264,22 @@ impl croner::CronDateTime for LocalCronTime {
     }
 }
 
+/// The first run of `cron` strictly after `after` (unix seconds), the cron
+/// being read on the wall clock of `zone`: the UTC one, or a local one that
+/// follows daylight saving time (see [`LocalCronTime`]). `None` when there
+/// is none left in the calendar.
+#[must_use]
+pub fn next_run(cron: &croner::Cron, zone: &TimeZone, after: i64) -> Option<i64> {
+    if *zone == TimeZone::UTC {
+        return Some(cron.find_next_occurrence(&CronTime(after), false).ok()?.0);
+    }
+    let from = LocalCronTime {
+        at: after,
+        tz: zone.clone(),
+    };
+    Some(cron.find_next_occurrence(&from, false).ok()?.at)
+}
+
 /// `at` moved by `seconds`, stopping at the ends of the supported range
 /// instead of overflowing.
 #[must_use]
@@ -457,6 +473,42 @@ mod tests {
             log_time(winter, &berlin),
             "2026-12-28T13:30:22.000000+01:00"
         );
+    }
+
+    /// 03:00 in Berlin is 02:00 UTC in winter and 01:00 in summer: a
+    /// schedule read there moves with the clocks, one read in UTC does not.
+    #[test]
+    fn a_cron_runs_on_the_clock_of_its_zone() {
+        let berlin = TimeZone::get("Europe/Berlin").expect("bundled");
+        let cron: croner::Cron = "0 3 * * *".parse().expect("valid cron");
+        let run = |zone: &TimeZone, after: &str| {
+            next_run(&cron, zone, parse_rfc3339(after).expect("a date"))
+        };
+        assert_eq!(
+            run(&berlin, "2026-12-28T12:00:00Z"),
+            parse_rfc3339("2026-12-29T02:00:00Z")
+        );
+        assert_eq!(
+            run(&berlin, "2026-07-01T12:00:00Z"),
+            parse_rfc3339("2026-07-02T01:00:00Z")
+        );
+        assert_eq!(
+            run(&TimeZone::UTC, "2026-07-01T12:00:00Z"),
+            parse_rfc3339("2026-07-02T03:00:00Z")
+        );
+        // The night the clocks go forward (29 March 2026, 02:00 to 03:00)
+        // and the one they go back (25 October): one run each.
+        assert_eq!(
+            run(&berlin, "2026-03-28T12:00:00Z"),
+            parse_rfc3339("2026-03-29T01:00:00Z")
+        );
+        assert_eq!(
+            run(&berlin, "2026-10-24T12:00:00Z"),
+            parse_rfc3339("2026-10-25T02:00:00Z")
+        );
+        // Past the end of the calendar there is no next run, and no panic.
+        assert_eq!(next_run(&cron, &berlin, i64::MAX), None);
+        assert_eq!(next_run(&cron, &TimeZone::UTC, i64::MAX), None);
     }
 
     #[test]

@@ -451,8 +451,11 @@ pub struct PushSpec {
 /// `schedule` / `grace_secs` on a push monitor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PushSchedule {
-    /// Five-field cron, UTC.
+    /// Five-field cron, on the wall clock of `timezone`.
     pub cron: Compiled<croner::Cron>,
+    /// Where the cron's clock hangs (`timezone`, UTC unless set): a job run
+    /// by a local cron keeps its hour through daylight saving time.
+    pub timezone: jiff::tz::TimeZone,
     /// How late a heartbeat may be after its scheduled time (default 1800).
     pub grace_secs: u64,
 }

@@ -19,8 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   too. An IANA name, from the database built into the binary, so a
   container needs no `TZ`; `"system"` follows the host instead (`TZ`, else
   `/etc/localtime`). Without the key, UTC as before. What Hora counts stays
-  in UTC: the days of the uptime bar, the months of the reports, cron
-  schedules.
+  in UTC: the days of the uptime bar, the months of the reports.
+- **A schedule in the job's time zone.** A push monitor's `schedule` and
+  the `[digest]` one take a `timezone` (an IANA name, or `"system"`): the
+  cron is read on that clock and follows daylight saving time, so a backup
+  run at 03:00 by a local crontab is expected at 03:00 all year, without an
+  hour of slack on `grace_secs`. Without it, UTC as before.
 
 ### Changed
 
